@@ -125,3 +125,57 @@ async def test_anthropic_final_prompt_applies_to_only_one_request(tmp_path, monk
         finally:
             await session.aclose()
             await environment.cleanup()
+
+
+@pytest.mark.parametrize("renewed", [True, False], ids=["same-prompt", "changed-prompt"])
+async def test_anthropic_tool_continuation_with_final_prompt(tmp_path, monkeypatch, renewed):
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    (tmp_path / "source.txt").write_text("There are 27 items.\n")
+    first_prompt = "Finish by reporting the inventory total."
+    second_prompt = first_prompt if renewed else "Report the regional breakdown as well."
+    requests = []
+    thinking = {"type": "thinking", "thinking": "", "signature": "tool-turn-signature"}
+    tool_use = {"type": "tool_use", "id": "read-inventory", "name": "file_read", "input": {"path": "source.txt"}}
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            return http_response(request, 200, json={
+                "id": "msg_read", "type": "message", "role": "assistant", "model": body["model"],
+                "content": [thinking, tool_use], "stop_reason": "tool_use", "stop_sequence": None,
+                "usage": {"input_tokens": 60, "output_tokens": 10},
+            })
+        assistant, tool_result = body["messages"][-2:]
+        assert assistant["content"] == ([thinking, tool_use] if renewed else [tool_use])
+        result, = tool_result["content"]
+        assert result["tool_use_id"] == "read-inventory"
+        assert "There are 27 items." in result["content"]
+        return completion_http_response(request, text="27 items.")
+
+    def decide(snapshot):
+        prompt = second_prompt if requests else first_prompt
+        return BudgetDecision(
+            snapshot.soft_budget_tokens, final_prompt=prompt if snapshot.reason == "request" else None,
+        )
+
+    install_sdk_transport(monkeypatch, "anthropic", respond)
+    control = RunControl(decide_budget=decide)
+    environment = LocalEnvironment(str(tmp_path))
+    async with _client() as model:
+        session = build_session(
+            agent=_agent(), llm=model, env=environment, run_control=control, max_budget_tokens=10_000,
+        )
+        try:
+            await session.add_user_message("Read the inventory.")
+            assert await session.run_loop() == "27 items."
+            assert session.used_tokens == 74
+        finally:
+            await session.aclose()
+            await environment.cleanup()
+    initial, followup = requests
+    assert initial["system"].endswith(first_prompt)
+    assert followup["system"].endswith(second_prompt)
+    assert initial["tools"] == followup["tools"]
