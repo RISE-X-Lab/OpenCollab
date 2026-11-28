@@ -63,6 +63,7 @@ async def test_older_claude_snapshots_send_sampling_and_manual_thinking(monkeypa
 async def test_claude_4_6_thinking_sends_supported_top_p(
     monkeypatch, tmp_path, top_p, public_agent, model, thinking_params,
 ):
+    monkeypatch.setenv("OPENCOLLAB_TOP_P", "0.81")
     requests = []
 
     async def handler(request):
@@ -77,6 +78,7 @@ async def test_claude_4_6_thinking_sends_supported_top_p(
         config={"llm_max_retries": 0, "thinking": True, "thinking_params": thinking_params,
                 "top_p": top_p, "max_output_tokens": 2048},
     )
+    assert app.configuration["top_p"] == top_p
     if public_agent:
         result = await app.agent("Return ok", tools=(), trace=False, budget=10000, max_steps=1)
         assert result.status == "completed"

@@ -158,6 +158,8 @@ For native Claude 4 models that support sampling, an explicit `top_p` takes
 precedence over `temperature`, following the
 [Anthropic sampling requirements](https://github.com/anthropics/skills/blob/main/skills/claude-api/shared/model-migration.md#sampling-parameters---temperature--top_p--top_k).
 With `top_p` unset, ordinary requests retain the configured temperature.
+Use `OpenCollab(config={"top_p": None})` to select provider-default sampling
+for one SDK client when the environment or env file sets a global value.
 
 ## Thinking
 
