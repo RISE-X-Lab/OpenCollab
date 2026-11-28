@@ -269,6 +269,7 @@ class ToolExecutionRuntimeMixin:
             if execution_task is None:
                 result = timeout_result
             else:
+                self._track_pending_cleanup(execution_task)
                 cleanup_task = asyncio.create_task(self._cleanup_timed_out_execution(execution_task))
                 try:
                     quiesced, revoke_error, abort_error = await asyncio.shield(cleanup_task)
@@ -289,6 +290,7 @@ class ToolExecutionRuntimeMixin:
                     result = timeout_result + " " + "; ".join(details) + "."
         except asyncio.CancelledError:
             if execution_task is not None and not execution_task.done():
+                self._track_pending_cleanup(execution_task)
                 cleanup_task = asyncio.create_task(self._cleanup_caller_cancelled_execution(execution_task))
                 await self._await_owned_cleanup_despite_cancellation(cleanup_task)
             # The tool can finish before this waiter resumes, including during cleanup.
@@ -335,8 +337,6 @@ class ToolExecutionRuntimeMixin:
                 cleanup_error = self._task_failure(task, label="tool cancellation cleanup")
             if cleanup_error is None:
                 return True, None, None
-        else:
-            self._track_pending_cleanup(task)
         revoke_error = self._revoke_environment()
         abort_error = await self._abort_environment_bounded()
         if cleanup_error:

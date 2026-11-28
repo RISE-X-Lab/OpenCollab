@@ -63,7 +63,9 @@ async def test_cleanup_event_follows_real_tool_finally(tmp_path, monkeypatch, de
     owner = asyncio.create_task(OpenCollab(tmp_path, model="fixture").agent2(
         "run the tool", system_prompt="sys", tools=[Tool("cleanup_tool")],
         llm=model, trace=False, timeout=0.1, cleanup_timeout=0.01,
-        run_control=RunControl(on_event=observe, tool_cancellation_cleanup_timeout=0.01),
+        run_control=RunControl(
+            on_event=observe, tool_cancellation_cleanup_timeout=0.25 if delayed_cleanup else 0.01,
+        ),
     ))
     try:
         await asyncio.wait_for(started.wait(), 1)
