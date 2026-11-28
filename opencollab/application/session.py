@@ -158,6 +158,7 @@ class Session:
         self._owns_llm = runtime.owns_llm
         self._shared_llm_ownership: _SharedLLMOwnership | None = None
         self._llm_closed = False
+        self._llm_close_lock = asyncio.Lock()
         self._llm_close_error: BaseException | None = None
         self._terminal_checkpoint_error: Exception | None = None
         self._completed_turn_output: tuple[float, str] | None = None
@@ -290,30 +291,31 @@ class Session:
     async def aclose(self) -> None:
         """Release the owned model transport after its last session snapshot closes."""
         await self._close_owned_runtimes()
-        if self._llm_close_error is not None:
-            raise self._llm_close_error
-        if not self._owns_llm or self._llm_closed:
-            self._finish_run_control()
-            return
-        self._llm_closed = True
-        if self._shared_llm_ownership is not None:
-            self._shared_llm_ownership.owners -= 1
-            if self._shared_llm_ownership.owners:
+        async with self._llm_close_lock:
+            if self._llm_close_error is not None:
+                raise self._llm_close_error
+            if not self._owns_llm or self._llm_closed:
                 self._finish_run_control()
                 return
-        close = getattr(self._llm, "close", None)
-        if not callable(close):
-            close = getattr(self._llm, "aclose", None)
-        if callable(close):
-            try:
-                outcome = close()
-                if inspect.isawaitable(outcome):
-                    await outcome
-            except BaseException as exc:
-                self._llm_close_error = exc
-                self.runner._emit_run_event("error", error_type=type(exc).__name__, message=str(exc))
-                raise
-        self._finish_run_control()
+            self._llm_closed = True
+            if self._shared_llm_ownership is not None:
+                self._shared_llm_ownership.owners -= 1
+                if self._shared_llm_ownership.owners:
+                    self._finish_run_control()
+                    return
+            close = getattr(self._llm, "close", None)
+            if not callable(close):
+                close = getattr(self._llm, "aclose", None)
+            if callable(close):
+                try:
+                    outcome = close()
+                    if inspect.isawaitable(outcome):
+                        await outcome
+                except BaseException as exc:
+                    self._llm_close_error = exc
+                    self.runner._emit_run_event("error", error_type=type(exc).__name__, message=str(exc))
+                    raise
+            self._finish_run_control()
 
     def _finish_run_control(self) -> None:
         with self._auto_save_lock:

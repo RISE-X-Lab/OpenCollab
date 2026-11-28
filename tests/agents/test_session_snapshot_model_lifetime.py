@@ -15,6 +15,7 @@ import httpx
 import openai
 import pytest
 
+from opencollab import RunControl
 from opencollab.adapters.env import LocalEnvironment
 from opencollab.adapters.llm.client import LLMClient
 from opencollab.application.event_bus import EventBus
@@ -190,13 +191,14 @@ class _Model:
             raise self.error
 
 
-def _owned_source(tmp_path, monkeypatch, model):
+def _owned_source(tmp_path, monkeypatch, model, *, run_control=None):
     monkeypatch.setattr(container, "LLMClient", lambda **_kwargs: model)
     workspace = tmp_path / "source"
     workspace.mkdir()
     return build_session(
         agent=Agent(name="worker", system_prompt="Return the marker."),
         env=_ForkableEnvironment(workspace),
+        run_control=run_control,
     )
 
 
@@ -232,6 +234,44 @@ async def test_concurrent_snapshot_closes_release_each_owner_once(tmp_path, monk
         assert model.close_calls == 1
     finally:
         await _cleanup(descendant, branch, source)
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_concurrent_close_reports_the_final_transport_outcome(tmp_path, monkeypatch, close_fails):
+    closing, release_close, second_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    events = []
+    error = OSError("close failed") if close_fails else None
+
+    class HeldCloseModel(_Model):
+        async def close(self):
+            closing.set()
+            await release_close.wait()
+            await super().close()
+
+    model = HeldCloseModel(error=error)
+    session = _owned_source(tmp_path, monkeypatch, model, run_control=RunControl(on_event=events.append))
+    await _turn(session, "BEFORE_CLOSE")
+
+    async def close_again():
+        second_started.set()
+        await session.aclose()
+
+    first = asyncio.create_task(session.aclose())
+    second = None
+    try:
+        await asyncio.wait_for(closing.wait(), 2)
+        second = asyncio.create_task(close_again())
+        await asyncio.wait_for(second_started.wait(), 2)
+        assert not second.done()
+        assert all(event.type != "cleanup_completed" for event in events)
+    finally:
+        release_close.set()
+        results = await asyncio.gather(first, *(() if second is None else (second,)), return_exceptions=True)
+        await session.env.cleanup()
+
+    assert model.close_calls == 1
+    assert len(results) == 2 and all(result is error for result in results)
+    assert sum(event.type == "cleanup_completed" for event in events) == (0 if close_fails else 1)
 
 
 @pytest.mark.parametrize("failure", ["fork", "context"])
