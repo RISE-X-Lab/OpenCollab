@@ -19,7 +19,20 @@ from opencollab.application.structured_output import StructuredOutputTool
 from opencollab.application.submit_findings import SubmitFindingsTool
 from opencollab.bootstrap.authored_workflow_bridge import BridgeClient, BridgeLLM
 from opencollab.bootstrap.session_factory import build_session
-from opencollab.bootstrap.workflow_runtime import run_workflow
+from opencollab.bootstrap.workflow_runtime import WorkflowRuntimeResult, run_workflow
+
+
+class _WorkflowOutputError(ValueError):
+    runtime_result: WorkflowRuntimeResult
+
+
+def _format_workflow_output(output: Any) -> Any:
+    try:
+        # Validate the output inside the UTF-8 envelope written to result.json.
+        payload = json.dumps({"output": output}, ensure_ascii=False, allow_nan=False)
+        return json.loads(payload.encode("utf-8"))["output"]
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise _WorkflowOutputError(f"workflow output is not JSON serializable: {exc}") from exc
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -100,6 +113,7 @@ async def _run(request: dict[str, Any]) -> dict[str, Any]:
                 max_steps=request["max_steps"], max_concurrency=request["concurrency"],
                 save_dir=str(artifacts), trace=False, run_id=request["id"],
                 session_builder=build_child, return_details=True, limit_mode="explicit",
+                format_output=_format_workflow_output,
                 cleanup_timeout=request.get("cleanup_timeout", 2.0),
                 **({"isolation": request["bridge"]["isolation"],
                     "environment_providers": {name: partial(bridge.provider, name)
@@ -139,6 +153,8 @@ async def _run(request: dict[str, Any]) -> dict[str, Any]:
         notes = tuple(getattr(exc, "__notes__", ()))
         result.update(status="failed" if notes else "stopped", output=None,
                       reason="cancelled", cleanup_errors=notes)
+    except _WorkflowOutputError as exc:
+        result.update(status="failed", output=None, reason=str(exc), agent_failures=exc.runtime_result.agent_failures)
     except Exception as exc:
         result.update(status="failed", output=None, reason=f"{type(exc).__name__}: {exc}")
     finally:

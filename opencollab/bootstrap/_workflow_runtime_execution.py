@@ -100,7 +100,7 @@ async def run_workflow(
     deadline_monotonic: float | None = None,
     deadline_margin_seconds: float = 120.0,
     return_details: bool = False,
-    format_output: Callable[[Any], str] | None = None,
+    format_output: Callable[[Any], Any] | None = None,
     cleanup_environment: bool = True,
     defer_manifest_completion: bool = False,
     candidate_workspace: Any | None = None,
