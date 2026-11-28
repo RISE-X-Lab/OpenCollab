@@ -13,6 +13,7 @@ from opencollab import OpenCollab
 from opencollab.adapters.llm.types import LLMResponse, Usage
 from opencollab.application.workflow import WorkflowBudgetExceeded
 from opencollab.bootstrap import _workflow_runtime_session as wiring
+from opencollab.bootstrap import container
 from opencollab.bootstrap.single2_prompt import SINGLE2_SYSTEM_PROMPT
 from opencollab.sdk import BudgetDecision, RunControl
 from opencollab.tools import builtin_tools
@@ -304,6 +305,43 @@ async def test_call_result_includes_cleanup_observer_failure_and_finishes_receiv
     assert result.ok and result.output.cleanup_complete
     assert received.count("cleanup_completed") == 1
     assert llm.closed == 0
+
+@pytest.mark.asyncio
+async def test_stage_cleanup_deadline_leaves_owned_model_close_pending(tmp_path, monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    receipt = tmp_path / "close-receipt.txt"
+    events = []
+
+    class LateClose(ReplyLLM):
+        async def close(self):
+            started.set()
+            await release.wait()
+            receipt.write_text("closed", encoding="utf-8")
+            super().close()
+
+    llm = LateClose()
+    monkeypatch.setattr(container, "LLMClient", lambda **_kwargs: llm)
+    control = RunControl(on_event=lambda event: events.append(event.type))
+
+    async def flow(ctx, _args):
+        try:
+            stage = await ctx.agent_run("finish", tools=[], run_control=control, cleanup_timeout=0.03)
+            assert started.is_set()
+            assert not stage.cleanup_complete and not stage.workspace_ready
+            assert ctx.pending_cleanup_tasks
+            assert not receipt.exists() and "cleanup_completed" not in events
+        finally:
+            release.set()
+        await ctx.wait_for_pending_cleanup()
+        return stage
+
+    result = await asyncio.wait_for(client(tmp_path).workflow(flow, budget=10_000, trace=False), 5)
+    assert result.ok and result.tokens == 6
+    assert result.output.output == "finished"
+    assert result.output.status == "failed" and result.output.reason == "cleanup incomplete"
+    assert receipt.read_text(encoding="utf-8") == "closed"
+    assert llm.closed == len(llm.calls) == events.count("cleanup_completed") == 1
 
 @pytest.mark.asyncio
 async def test_named_tools_work_without_a_workflow_profile(tmp_path):
