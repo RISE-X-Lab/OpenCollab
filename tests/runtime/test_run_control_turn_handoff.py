@@ -29,6 +29,7 @@ async def test_new_user_turn_discards_previous_final_prompt(tmp_path, monkeypatc
 
     class Model:
         async def complete(self, messages, tools=None, **kwargs):
+            assert all("_opencollab_run_final_prompt" not in row for row in messages)
             requests.append(copy.deepcopy(messages))
             if finishing and first_outcome == "provider_error":
                 raise ConnectionError("local fixture provider unavailable")

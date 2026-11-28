@@ -12,6 +12,7 @@ from typing import Any, Awaitable, Callable
 
 from opencollab.application._anthropic_history import (
     _RUN_FINAL_PROMPT_FIELD,
+    _anthropic_completion_messages,
     _anthropic_history_input,
     _capture_anthropic_snips,
     _edited_anthropic_history,
@@ -688,11 +689,15 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             extra.update(thinking=thinking, thinking_params=params)
         else:
             params = None
-        messages = await self._prepare_request_budget(messages, tools, thinking=thinking, thinking_params=params)
-        if self._requires_thinking_prefix():
+        preserve_history = self._requires_thinking_prefix()
+        messages = await self._prepare_request_budget(
+            messages, tools, thinking=thinking, thinking_params=params, mark_final_prompt=preserve_history,
+        )
+        if preserve_history:
             messages = _remember_anthropic_history(self.state, messages, tools, snipped_exchanges)
+        request = _anthropic_completion_messages(messages) if preserve_history and self._run_control else messages
         max_output_tokens = self._request_output_limit(
-            messages, tools, thinking=thinking, thinking_params=params,
+            request, tools, thinking=thinking, thinking_params=params,
         )
         reasoning_effort = getattr(self.agent, "reasoning_effort", None)
         if reasoning_effort is not None:
@@ -701,7 +706,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             extra["response_session_id"] = self._response_session_id
         try:
             return await self._invoke_with_budget_recovery(
-                messages=messages,
+                messages=request,
                 tools=tools,
                 temperature=self.agent.temperature,
                 max_output_tokens=max_output_tokens,
@@ -710,16 +715,19 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         except Exception as exc:
             recovery = (
                 _recover_anthropic_history(self.state, messages, tools, exc)
-                if self._requires_thinking_prefix() else None
+                if preserve_history else None
             )
             if recovery is None:
                 raise
             rejected_by = type(exc).__name__
         messages, removed = recovery
-        messages = await self._prepare_request_budget(messages, tools, thinking=thinking, thinking_params=params)
+        messages = await self._prepare_request_budget(
+            messages, tools, thinking=thinking, thinking_params=params, mark_final_prompt=True,
+        )
         messages = _remember_anthropic_history(self.state, messages, tools)
+        request = _anthropic_completion_messages(messages) if self._run_control else messages
         max_output_tokens = self._request_output_limit(
-            messages, tools, thinking=thinking, thinking_params=params,
+            request, tools, thinking=thinking, thinking_params=params,
         )
         payload = {
             "reason": "prefix_binding_mismatch", "removed_blocks": removed, "retry": 1,
@@ -736,7 +744,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
                 payload={"aid": self.state.aid, "session_step": self.state.step_count, **payload},
             )
         return await self._invoke_with_budget_recovery(
-            messages=messages,
+            messages=request,
             tools=tools,
             temperature=self.agent.temperature,
             max_output_tokens=max_output_tokens,
@@ -779,7 +787,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
 
     async def _prepare_request_budget(
         self, messages: list[dict], tools: list[dict] | None, *, thinking: bool,
-        thinking_params: dict[str, Any] | None = None,
+        thinking_params: dict[str, Any] | None = None, mark_final_prompt: bool = False,
     ) -> list[dict]:
         if self._run_control is None:
             return messages
@@ -795,7 +803,9 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         if self._run_final_prompt is not None:
             prompt = {"role": "system", "content": self._run_final_prompt}
             if prompt not in messages:
-                return [*messages, {**prompt, _RUN_FINAL_PROMPT_FIELD: True}]
+                if mark_final_prompt:
+                    prompt[_RUN_FINAL_PROMPT_FIELD] = True
+                return [*messages, prompt]
         return messages
 
     def _request_output_limit(

@@ -639,6 +639,14 @@ def _anthropic_history_input(state: SessionState, *, include_final_prompt: bool 
         messages = [message for message in messages if message.get(_RUN_FINAL_PROMPT_FIELD) is not True]
     return copy.deepcopy(messages)
 
+def _anthropic_completion_messages(messages: list[dict]) -> list[dict]:
+    """Project the kept history into model-port messages."""
+    return [
+        {key: value for key, value in message.items() if key != _RUN_FINAL_PROMPT_FIELD}
+        if _RUN_FINAL_PROMPT_FIELD in message else message
+        for message in messages
+    ]
+
 def _remember_anthropic_history(
     state: SessionState, messages: list[dict], tools: list[dict] | None,
     snipped_exchanges: set[int] | None = None,
