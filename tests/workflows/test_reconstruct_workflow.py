@@ -576,7 +576,9 @@ async def test_evaluated_candidate_survives_edit_to_live_program(tmp_path: Path)
 
 
 @pytest.mark.parametrize("relative", [False, True], ids=["absolute-workspace", "relative-workspace"])
-@pytest.mark.parametrize("sidecar", [False, True], ids=["plain-module", "same-stem-resource"])
+@pytest.mark.parametrize(
+    "sidecar", [None, ".json", ".resources"], ids=["plain-module", "resource-file", "resource-directory"],
+)
 async def test_reconstruct_evaluator_can_run_the_candidate_as_a_module(tmp_path, monkeypatch, relative, sidecar):
     monkeypatch.chdir(tmp_path.parent)
     workspace = Path(tmp_path.name) if relative else tmp_path
@@ -585,15 +587,20 @@ async def test_reconstruct_evaluator_can_run_the_candidate_as_a_module(tmp_path,
     package.mkdir()
     (package / "__init__.py").touch()
     (package / "helper.py").write_text("def measure(xs):\n    return sum(abs(x) for x in xs)\n")
-    if sidecar:
-        (package / "candidate.json").write_text('{"offset": 5}', encoding="utf-8")
     source = "from .helper import measure\n"
     if sidecar:
+        resource_path = package / f"candidate{sidecar}"
+        lookup = f"Path(__file__).with_suffix({sidecar!r})"
+        if sidecar == ".resources":
+            resource_path.mkdir()
+            resource_path /= "offset.json"
+            lookup += " / 'offset.json'"
+        resource_path.write_text('{"offset": 5}', encoding="utf-8")
         source += (
             "from pathlib import Path\n"
             "import json\n"
             "def solve(value):\n"
-            "    offset = json.loads(Path(__file__).with_suffix('.json').read_text())['offset']\n"
+            f"    offset = json.loads(({lookup}).read_text())['offset']\n"
             "    return measure(value) + offset\n"
         )
     else:
@@ -625,9 +632,13 @@ async def test_reconstruct_evaluator_can_run_the_candidate_as_a_module(tmp_path,
         {"task": register_task(task), "early_stop": 1},
     )
     assert result["promotions"] == 1 and result["stop_reason"] == "early_stop"
+    assert result["final_score"] == result["events"][-1]["score"]
     assert len(evaluated) == 2
     assert all(not path.exists() for path in evaluated)
-    assert all(not path.with_suffix(".json").is_symlink() for path in evaluated)
+    if sidecar:
+        aliases = [path.with_suffix(sidecar) for path in evaluated]
+        assert all(not path.exists() and not path.is_symlink() for path in aliases)
+        assert resource_path.read_text(encoding="utf-8") == '{"offset": 5}'
     assert (workspace / candidate_file).read_text(encoding="utf-8") == source
     assert (workspace / ".oc_candidates" / result["final_program"]).read_text(encoding="utf-8") == source
 

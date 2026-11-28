@@ -317,10 +317,13 @@ def _evaluation_copy(archive: Path, program: Path) -> Iterator[Path]:
             # A candidate may derive a resource path from its own filename.
             prefix = f"{program.stem}."
             for sibling in program.parent.glob(f"{escape(prefix)}*"):
-                if sibling == program or sibling.is_symlink() or not sibling.is_file():
+                if sibling == program or sibling.is_symlink():
+                    continue
+                is_directory = sibling.is_dir()
+                if not is_directory and not sibling.is_file():
                     continue
                 alias = path.with_name(f"{path.stem}.{sibling.name.removeprefix(prefix)}")
-                alias.symlink_to(sibling.name)
+                alias.symlink_to(sibling.name, target_is_directory=is_directory)
                 cleanup.callback(remove, alias, "evaluation sidecar")
             yield program.parent / path.name
         except BaseException as exc:
