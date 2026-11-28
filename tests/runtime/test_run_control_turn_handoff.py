@@ -10,6 +10,7 @@ import pytest
 from opencollab import BudgetDecision, RunControl
 from opencollab.adapters.env import LocalEnvironment
 from opencollab.adapters.llm.types import LLMResponse, Usage
+from opencollab.application._anthropic_history import _RUN_FINAL_PROMPT_FIELD, _edited_anthropic_history
 from opencollab.bootstrap import build_session, load_session
 from opencollab.domain.agent import Agent
 from tests.runtime.test_anthropic_preserved_history import _agent, _client
@@ -179,3 +180,52 @@ async def test_anthropic_tool_continuation_with_final_prompt(tmp_path, monkeypat
     assert initial["system"].endswith(first_prompt)
     assert followup["system"].endswith(second_prompt)
     assert initial["tools"] == followup["tools"]
+
+
+@pytest.mark.parametrize("reordered", [False, True], ids=["same-system", "developer-reordered"])
+async def test_anthropic_final_prompt_renewal_checks_wire_system_order(tmp_path, monkeypatch, reordered):
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    requests = []
+    thinking = {"type": "thinking", "thinking": "", "signature": "system-order-signature"}
+    tool_use = {"type": "tool_use", "id": "read-total", "name": "file_read", "input": {"path": "source.txt"}}
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            return http_response(request, 200, json={
+                "id": "msg_system_order", "type": "message", "role": "assistant", "model": body["model"],
+                "content": [thinking, tool_use], "stop_reason": "tool_use", "stop_sequence": None,
+                "usage": {"input_tokens": 60, "output_tokens": 10},
+            })
+        return completion_http_response(request, text="The total is 27.")
+
+    system = {"role": "system", "content": "Report the total."}
+    user = {"role": "user", "content": "Read the inventory."}
+    developer = {"role": "developer", "content": "Include the units."}
+    prompt = {"role": "system", "content": "Finish the inventory report.", _RUN_FINAL_PROMPT_FIELD: True}
+    initial_messages = [system, user, prompt, developer] if reordered else [system, user, developer, prompt]
+    options = {"tools": _agent().tool_schemas(), "thinking": True,
+               "thinking_params": {"thinking": {"type": "adaptive"}}}
+    install_sdk_transport(monkeypatch, "anthropic", respond)
+    async with _client() as model:
+        first = await model.complete(initial_messages, **options)
+        assistant = {"role": "assistant", "content": first.content, "tool_calls": first.tool_calls,
+                     "provider_state": first.provider_state}
+        tool_result = {"role": "tool", "tool_call_id": "read-total", "content": "27 items."}
+        continuation = _edited_anthropic_history(
+            [*initial_messages, assistant, tool_result],
+            [system, user, developer, assistant, tool_result, prompt],
+        )
+        assert (await model.complete(continuation, **options)).content == "The total is 27."
+
+    initial, followup = requests
+    assert followup["system"] == "\n\n".join(row["content"] for row in (system, developer, prompt))
+    if reordered:
+        assert initial["system"] == "\n\n".join(row["content"] for row in (system, prompt, developer))
+    else:
+        assert initial["system"] == followup["system"]
+    assert followup["messages"][1]["content"] == ([tool_use] if reordered else [thinking, tool_use])
+    assert followup["messages"][2]["content"] == [
+        {"type": "tool_result", "tool_use_id": "read-total", "content": "27 items."},
+    ]

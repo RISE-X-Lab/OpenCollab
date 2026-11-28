@@ -43,13 +43,17 @@ def _is_run_final_prompt(message: dict) -> bool:
         and not message.get("compacted")
     )
 
+def _anthropic_system_instructions(messages: list[dict]) -> list[dict]:
+    return [
+        message for message in messages
+        if message.get("role") in {"system", "developer"} and not message.get("compacted")
+    ]
+
 def _edited_anthropic_history(before: list[dict], after: list[dict]) -> list[dict]:
     """Drop thinking bound to a changed prefix, keeping the valid older run."""
-    before_system = [message for message in before if message.get("role") == "system" and not message.get("compacted")]
-    after_system = [message for message in after if message.get("role") == "system" and not message.get("compacted")]
-    if not same_snapshot_value(before_system, after_system):
+    if not same_snapshot_value(_anthropic_system_instructions(before), _anthropic_system_instructions(after)):
         return _strip_anthropic_thinking(after)
-    # The provider hoists system messages. Renewing the same final prompt can move
+    # The provider hoists global instructions. Renewing the same final prompt can move
     # its row past new tool results while leaving the native prefix intact.
     old_prefix = (message for message in before if not _is_run_final_prompt(message))
     new_prefix = ((index, message) for index, message in enumerate(after) if not _is_run_final_prompt(message))
