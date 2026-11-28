@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+from collections.abc import Iterator
 from typing import Any, Literal, TypeVar
 
 from opencollab.application.async_timeout import consume_task_result
@@ -87,7 +88,8 @@ async def _wait_for_context_cleanup(ctx: WorkflowContext, *, timeout: float) -> 
     deadline = loop.time() + timeout
     saw_empty = False
     while True:
-        pending = set(ctx.pending_cleanup_tasks)
+        # Candidate finalizers keep their own worktrees until the close phase.
+        pending = set(ctx.pending_cleanup_tasks) - ctx._deferred_candidate_cleanups
         if pending:
             saw_empty = False
             remaining = deadline - loop.time()
@@ -105,7 +107,7 @@ async def _wait_for_context_cleanup(ctx: WorkflowContext, *, timeout: float) -> 
 def _session_environments(ctx: WorkflowContext) -> tuple[Any, ...]:
     environments: list[Any] = []
     seen: set[int] = set()
-    for session in ctx.sessions:
+    for session in _workflow_owned_sessions(ctx):
         environment = getattr(session, "env", None)
         if environment is None:
             environment = getattr(getattr(session, "tool_execution", None), "environment", None)
@@ -118,7 +120,7 @@ def _session_persistence_succeeded(ctx: WorkflowContext) -> bool:
     return all(not getattr(session, "persistence_errors", ()) for session in ctx.sessions)
 
 async def _abort_session_environments(ctx: WorkflowContext, *, timeout: float) -> bool:
-    for task in ctx.pending_cleanup_tasks:
+    for task in set(ctx.pending_cleanup_tasks) - ctx._deferred_candidate_cleanups:
         task.cancel()
     if not getattr(ctx, "_cleanup_environment", True):
         return True
@@ -146,13 +148,17 @@ async def _quiesce_workflow_context(
     quiesced = await _wait_for_context_cleanup(ctx, timeout=timeout)
     return quiesced, abort_succeeded and quiesced and _session_persistence_succeeded(ctx)
 
-async def _close_workflow_sessions(ctx: WorkflowContext) -> bool:
+def _workflow_owned_sessions(ctx: WorkflowContext) -> Iterator[Any]:
     # Candidate sessions remain in the run's evidence after their owner closes them.
-    sessions = (session for session in ctx.sessions if id(session) not in ctx._candidate_owned_session_ids)
-    closed = await close_session_resources(sessions, timeout=None)
-    if ctx._deferred_candidate_cleanups:
-        await asyncio.gather(*ctx._deferred_candidate_cleanups, return_exceptions=True)
-    return closed and not ctx._candidate_session_close_failed
+    return (session for session in ctx.sessions if id(session) not in ctx._candidate_owned_session_ids)
+
+async def _close_workflow_sessions(ctx: WorkflowContext) -> bool:
+    closed = await close_session_resources(_workflow_owned_sessions(ctx), timeout=None)
+    deferred = await asyncio.gather(*ctx._deferred_candidate_cleanups, return_exceptions=True)
+    return (
+        closed and not ctx._candidate_session_close_failed
+        and all(result is None for result in deferred) and _session_persistence_succeeded(ctx)
+    )
 
 async def _quiesce_and_finalize_workflow_context(
     ctx: WorkflowContext,
@@ -163,7 +169,7 @@ async def _quiesce_and_finalize_workflow_context(
     if not quiesced:
         return False, False, (_defer_workspace_release(ctx),)
     enqueued = True
-    for session in ctx.sessions:
+    for session in _workflow_owned_sessions(ctx):
         enqueue = getattr(session, "enqueue_auto_save", None)
         if not callable(enqueue):
             continue

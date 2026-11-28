@@ -496,6 +496,8 @@ class WorkflowContext(
             current = None
         subscriber_tasks: set[asyncio.Task[Any]] = set()
         for session in self._sessions:
+            if id(session) in self._candidate_owned_session_ids:
+                continue
             for task in getattr(session, "pending_cleanup_tasks", ()):
                 if isinstance(task, asyncio.Task):
                     subscriber_tasks.add(task)
@@ -503,6 +505,7 @@ class WorkflowContext(
             self._pending_cleanup_tasks
             | self._active_call_tasks
             | self._active_session_tasks
+            | self._deferred_candidate_cleanups
             | subscriber_tasks
         )
         return tuple(

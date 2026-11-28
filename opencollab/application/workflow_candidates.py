@@ -594,9 +594,18 @@ class WorkflowCandidatesMixin:
                         assert budget_lease is not None
 
                         async def finish_child() -> None:
+                            errors: list[BaseException] = []
                             try:
-                                closed = await close_owner
-                                self._candidate_session_close_failed |= not closed
+                                closed = await close_session_resources(sessions, timeout=None, errors=errors)
+                                await child.wait_for_pending_cleanup()
+                                for session in sessions:
+                                    enqueue = getattr(session, "enqueue_auto_save", None)
+                                    if callable(enqueue):
+                                        try:
+                                            enqueue()
+                                        except Exception as exc:
+                                            errors.append(exc)
+                                self._candidate_session_close_failed |= not closed or bool(errors)
                                 await child.wait_for_pending_cleanup()
                                 await _wait_for_candidate_cleanup(budget_lease)
                                 try:
@@ -630,18 +639,13 @@ class WorkflowCandidatesMixin:
                             await wait_owned(child.wait_for_pending_cleanup())
                             sessions = child.sessions
                             self._candidate_owned_session_ids.update(map(id, sessions))
-                            errors: list[BaseException] = []
-                            close_owner = asyncio.create_task(close_session_resources(
-                                sessions, timeout=None, errors=errors,
-                            ))
+                            cleanup = asyncio.create_task(finish_child())
                             timeout = self._candidate_cleanup_timeout
                             if timeout is not None:
-                                await wait_owned(asyncio.wait({close_owner}, timeout=timeout))
-                                deferred = not close_owner.done()
-                            cleanup = asyncio.create_task(finish_child())
+                                await wait_owned(asyncio.wait({cleanup}, timeout=timeout))
+                                deferred = not cleanup.done()
                             if deferred:
                                 preserve_lease = True
-                                self._candidate_session_close_failed = True
                                 self._deferred_candidate_cleanups.add(cleanup)
                                 cleanup.add_done_callback(consume_task_result)
                                 raise TimeoutError("candidate workflow cleanup exceeded its deadline")
