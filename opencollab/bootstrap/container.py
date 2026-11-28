@@ -231,6 +231,7 @@ def _build_summarizer(
         return output_limit(
             request, None, thinking=summary_extra.get("thinking", False),
             thinking_params=summary_extra.get("thinking_params"),
+            allow_budget_recovery=False,
         )
 
     context_window = getattr(resolved_llm, "context_window", lambda: None)()

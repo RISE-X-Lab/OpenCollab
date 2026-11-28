@@ -11,6 +11,7 @@ from opencollab.adapters.candidate_workspace import EnvCandidateWorkspace
 from opencollab.adapters.env import LocalEnvironment
 from opencollab.adapters.llm.types import LLMResponse, Usage
 from opencollab.adapters.tools.fs import FileReadTool
+from opencollab.bootstrap import _workflow_runtime_session
 
 
 @pytest.fixture
@@ -141,6 +142,145 @@ async def test_mixed_collection_claims_only_necessary_budget(
         ("Footer", min(output_limit, 2500 - 55)),
     ]
     assert result.tokens == 23575 + input_cost
+
+
+@pytest.mark.parametrize("needs_recovery", [False, True], ids=["discarded-size-probe", "executed-summary"])
+async def test_summary_sizing_does_not_claim_sibling_budget(repository, monkeypatch, needs_recovery):
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", "")
+    preparing, release_prepare, collection_entered, begin_summary = (asyncio.Event() for _ in range(4))
+    summary_started, release_summary, blocker_started, release_blocker = (asyncio.Event() for _ in range(4))
+    calls, grant = [], {}
+    system_prompt = "Compact earlier records."
+
+    def request_name(messages):
+        prompt = messages[-1]["content"]
+        return "summary" if "Your task is to create a detailed summary" in prompt else prompt
+
+    def earlier_records(messages):
+        return sum((row.get("content") or "").startswith("Earlier record ") for row in messages)
+
+    class Model:
+        def context_window(self):
+            return 5000
+
+        def minimum_output_tokens(self, **kwargs):
+            return 100
+
+        def estimate_request_tokens(self, messages, tools=None, **kwargs):
+            name = request_name(messages)
+            records = earlier_records(messages)
+            if name == "summary":
+                if records > 2:
+                    return 4600
+                return 4200 if needs_recovery else 800 + 950 * records
+            if name == "compact":
+                return 4500 if records > 2 else 900
+            return {"prepare": 2600, "blocker": 200, "review": 3900}.get(name, 20)
+
+        async def complete(self, messages, *, max_output_tokens, **kwargs):
+            name = request_name(messages)
+            estimated_input = self.estimate_request_tokens(messages)
+            calls.append((name, estimated_input, max_output_tokens))
+            if name == "prepare":
+                preparing.set()
+                await release_prepare.wait()
+            elif name == "summary":
+                assert estimated_input + max_output_tokens <= self.context_window()
+                summary_started.set()
+                await release_summary.wait()
+                return LLMResponse(
+                    content="<summary>Earlier records extracted.</summary>",
+                    usage=Usage(300, 20), finish_reason="stop",
+                )
+            elif name == "blocker":
+                blocker_started.set()
+                await release_blocker.wait()
+            return LLMResponse(
+                content=name, usage=Usage(2980, 20) if name == "prepare" else Usage(150, 20), finish_reason="stop",
+            )
+
+    build_session = _workflow_runtime_session.build_session
+
+    def seed_history(**kwargs):
+        session = build_session(**kwargs)
+        if kwargs["agent"].system_prompt == system_prompt:
+            history = session.messages[:]
+            for index in range(6):
+                history.extend([
+                    {"role": "user", "content": f"Earlier record {index}\n" + "item detail " * 500},
+                    {"role": "assistant", "content": f"Recorded {index}."},
+                ])
+            session.messages = history
+        return session
+
+    monkeypatch.setattr(_workflow_runtime_session, "build_session", seed_history)
+
+    async def flow(ctx, _inputs):
+        async def compact():
+            collection_entered.set()
+            await begin_summary.wait()
+            row = await ctx.agent_run("compact", tools=[], system_prompt=system_prompt)
+            return row.output
+
+        async def review():
+            blocker = None
+            try:
+                await asyncio.wait_for(summary_started.wait(), 5)
+                grant["summary"] = ctx.sessions[-1].max_budget_tokens
+                blocker_budget = 7500 if needs_recovery else 8000
+                blocker = asyncio.create_task(ctx.agent_run("blocker", tools=[], budget=blocker_budget))
+                await asyncio.wait_for(blocker_started.wait(), 5)
+                row = await ctx.agent_run("review", tools=[], budget=4600)
+                grant["review"] = row.hard_budget_tokens
+                return row.output
+            finally:
+                release_summary.set()
+                release_blocker.set()
+                if blocker is not None:
+                    await blocker
+
+        prepare = asyncio.create_task(ctx.agent_run("prepare", tools=[], budget=12000))
+        collection = None
+        try:
+            await asyncio.wait_for(preparing.wait(), 5)
+            assert ctx.tokens_remaining() == 8000
+            collection = asyncio.create_task(ctx.parallel([compact, review]))
+            await asyncio.wait_for(collection_entered.wait(), 5)
+            release_prepare.set()
+            assert (await prepare).output == "prepare"
+            assert ctx.tokens_remaining() == 17000
+            begin_summary.set()
+            return await collection
+        finally:
+            release_prepare.set()
+            begin_summary.set()
+            release_summary.set()
+            release_blocker.set()
+            await asyncio.gather(prepare, *([collection] if collection is not None else []), return_exceptions=True)
+
+    environment = LocalEnvironment(str(repository))
+    try:
+        result = await OpenCollab(
+            repository, environment=environment, model="offline", config={"max_output_tokens": 1000},
+        ).workflow(
+            flow, llm=Model(), candidate_workspace=EnvCandidateWorkspace(environment), budget=20000,
+            concurrency=4, task_concurrency=4, limit_mode="explicit", timeout=12, trace=False,
+        )
+    finally:
+        await environment.cleanup()
+    assert result.status == "completed"
+    assert result.output == ["compact", "review"]
+    if needs_recovery:
+        assert grant == {"summary": 5200, "review": 4300}
+        assert calls[1] == ("summary", 4200, 800)
+        assert result.tokens == 4150
+    else:
+        assert grant == {"summary": 4000, "review": 4600}
+        assert [estimated for name, estimated, _ in calls if name == "summary"] == [2700, 2700, 2700]
+        assert result.tokens == 4470
+    assert sum(name == "review" for name, _, _ in calls) == 1
 
 
 @pytest.mark.parametrize("explicit_child", [False, True])
