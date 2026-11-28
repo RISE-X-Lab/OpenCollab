@@ -6,10 +6,12 @@ import json
 import pytest
 
 from opencollab import OpenCollab, RunControl
+from opencollab.adapters.llm.client import LLMClient
 from opencollab.adapters.llm.types import LLMResponse, Usage
 from opencollab.adapters.tools.fs import FileReadTool
 from opencollab.application.session_run import ENFORCEMENT_ON
 from opencollab.sdk import BudgetDecision
+from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 
 
 @pytest.fixture(autouse=True)
@@ -114,16 +116,18 @@ async def test_later_review_can_spend_immediately_free_tokens(tmp_path, first_co
 
 
 @pytest.mark.parametrize(
-    "review_input,prepare_tokens,configured_output,expected_output,expected_limits,review_tokens",
+    "review_input,prepare_tokens,configured_output,first_text,expected_output,expected_limits,review_tokens",
     [
-        (5750, 3000, 128, "Review complete", [128], 5774),
-        (5990, 3000, 128, "Review complete", [10, 128], 12014),
-        (5990, 3000, 8192, "Review complete", [10, 1510], 12014),
-        (5990, 10000, 128, None, [10], 6000),
+        (5750, 3000, 128, "", "Review complete", [128], 5774),
+        (5990, 3000, 128, "", "Review complete", [10, 128], 12014),
+        (5990, 3000, 8192, "", "Review complete", [10, 1510], 12014),
+        (5990, 10000, 128, "", "", [10], 6000),
+        (5990, 3000, 128, "Partial review", "Partial review", [10], 6000),
     ],
 )
 async def test_truncated_request_replays_only_with_full_budget(
-    tmp_path, review_input, prepare_tokens, configured_output, expected_output, expected_limits, review_tokens,
+    tmp_path, review_input, prepare_tokens, configured_output, first_text, expected_output, expected_limits,
+    review_tokens,
 ):
     preparing, release_prepare = asyncio.Event(), asyncio.Event()
     entered, start = asyncio.Event(), asyncio.Event()
@@ -142,7 +146,7 @@ async def test_truncated_request_replays_only_with_full_budget(
                 return LLMResponse(content="prepared", usage=Usage(prepare_tokens - 10, 10), finish_reason="stop")
             if max_output_tokens < 24:
                 return LLMResponse(
-                    content="Partial review", usage=Usage(review_input, max_output_tokens), finish_reason="length",
+                    content=first_text, usage=Usage(review_input, max_output_tokens), finish_reason="length",
                 )
             return LLMResponse(content="Review complete", usage=Usage(review_input, 24), finish_reason="stop")
 
@@ -178,13 +182,125 @@ async def test_truncated_request_replays_only_with_full_budget(
     )
     assert result.status == "completed", result.reason
     row_status, output = result.output[0][:2]
-    if expected_output is None:
+    assert output == expected_output
+    if len(expected_limits) == 1 and expected_limits[0] == 10:
         assert row_status == "stopped"
         assert "output truncated" in result.output[0][3]
     else:
-        assert (row_status, output) == ("completed", expected_output)
+        assert row_status == "completed"
     assert calls == [("prepare", configured_output), *(("review", limit) for limit in expected_limits)]
     assert result.tokens == prepare_tokens + review_tokens
+
+
+@pytest.mark.parametrize("kind", ["parallel", "pipeline"])
+@pytest.mark.parametrize("visible", [True, False], ids=["keep-partial", "recover-empty"])
+async def test_budget_replay_preserves_the_inventory_verification(tmp_path, monkeypatch, kind, visible):
+    ledger = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(ledger))
+    preparing, release_preparation, preparation_finished = (asyncio.Event() for _ in range(3))
+    requests = []
+    rows = {}
+    workflow_budget = 20_000 if visible else 24_000
+    inventory_total = "Reported total is 42."
+    verification = "Verified against the recorded rows. Total is 42."
+    estimates = {"Load inventory": 90, "Summarize inventory": 2990, "Verify totals": 15_000}
+
+    def prompt_for(messages):
+        return next((row["content"].splitlines()[0] for row in reversed(messages) if row["role"] == "user"), "")
+
+    def estimate(_client, messages, tools=None, **kwargs):
+        return estimates.get(prompt_for(messages), 50)
+
+    async def reply(request):
+        body = json.loads(request.content)
+        prompt = prompt_for(body["messages"])
+        limit = body["max_tokens"]
+        requests.append((prompt, limit))
+        finish = "stop"
+        if prompt == "Load inventory":
+            preparing.set()
+            await wait(release_preparation)
+            answer, output = "Inventory loaded.", 10
+        elif prompt == "Summarize inventory":
+            if limit == 10:
+                release_preparation.set()
+                await wait(preparation_finished)
+                answer, output, finish = (inventory_total if visible else ""), limit, "length"
+            elif visible:
+                answer, output, finish = "", limit, "length"
+            else:
+                answer, output = inventory_total, 24
+        else:
+            assert prompt == "Verify totals"
+            assert inventory_total in user_label(body["messages"])
+            answer, output = verification, 12
+        payload = completion_http_response(request, text=answer, output_tokens=output).json()
+        payload["choices"][0]["finish_reason"] = finish
+        inputs = estimates[prompt]
+        payload["usage"].update(prompt_tokens=inputs, total_tokens=inputs + output)
+        return http_response(request, 200, json=payload)
+
+    async def flow(ctx, _inputs):
+        async def load():
+            row = await ctx.agent_run("Load inventory", tools=[], budget=workflow_budget - 6000)
+            assert row.output == "Inventory loaded."
+            preparation_finished.set()
+
+        async def summarize():
+            row = await ctx.agent_run("Summarize inventory\n" + " inventory" * 2980, tools=[])
+            rows["summary"] = row
+            return row.output
+
+        async def record_date():
+            return "2026-11-29"
+
+        async def stage(_previous, item, _index):
+            return await item()
+
+        preparation = asyncio.create_task(load())
+        try:
+            await wait(preparing)
+            assert ctx.tokens_remaining() == 6000
+            operations = [summarize, record_date]
+            if kind == "pipeline":
+                summary, date = await ctx.pipeline(operations, stage)
+            else:
+                summary, date = await ctx.parallel(operations)
+            if summary:
+                prompt = "Verify totals\n" + summary + "\n" + " ledger" * 14_900
+                rows["verification"] = await ctx.agent_run(prompt, tools=[])
+            return {"date": date, "verification": rows["verification"].output if "verification" in rows else None}
+        finally:
+            release_preparation.set()
+            await preparation
+
+    monkeypatch.setattr(LLMClient, "estimate_request_tokens", estimate)
+    install_sdk_transport(monkeypatch, "openai", reply)
+    artifacts = tmp_path / "artifacts"
+    client = OpenCollab(
+        tmp_path, model="gpt-4o", provider="openai", api_key=tmp_path.name, base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False,
+                "llm_max_retries": 0, "max_output_tokens": 128},
+    )
+    result = await client.workflow(
+        flow, budget=workflow_budget, concurrency=2, task_concurrency=2, limit_mode="explicit",
+        artifacts=artifacts, trace=False, timeout=10,
+    )
+
+    attempts = [("Load inventory", 128), ("Summarize inventory", 10)]
+    if not visible:
+        attempts.append(("Summarize inventory", 128))
+    assert requests == [*attempts, ("Verify totals", 128)]
+    assert (result.status, result.output) == ("completed", {"date": "2026-11-29", "verification": verification})
+    assert rows["summary"].output == inventory_total
+    assert rows["summary"].hard_budget_tokens == (3000 if visible else 6118)
+    assert rows["summary"].status == ("stopped" if visible else "completed")
+    assert (rows["verification"].status, rows["verification"].tokens) == ("completed", 15_012)
+    billed = [json.loads(line)["usage"]["total_tokens"] for line in ledger.read_text().splitlines()]
+    manifest = json.loads((artifacts / "workflow.json").read_text())
+    assert sorted(billed) == ([100, 3000, 15_012] if visible else [100, 3000, 3014, 15_012])
+    assert result.tokens == manifest["tokens_spent"] == sum(billed)
+    assert manifest["status"] == "completed" and manifest["evidence_complete"]
 
 
 @pytest.mark.parametrize(

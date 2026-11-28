@@ -812,6 +812,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         self, messages: list[dict], tools: list[dict] | None, *, thinking: bool,
         thinking_params: dict[str, Any] | None = None,
         required_output_tokens: int = 0,
+        allow_budget_recovery: bool = True,
     ) -> int:
         if self._team_budget_exhausted is not None and self._team_budget_exhausted():
             raise _TeamBudgetStop
@@ -825,7 +826,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         remaining_budget = self._remaining_request_budget()
         if remaining_budget is not None:
             output_budget = remaining_budget - reserved_input_tokens
-            if self._request_budget_recovery is not None and self._reclaim_output_budget(
+            if allow_budget_recovery and self._request_budget_recovery is not None and self._reclaim_output_budget(
                 output_budget, minimum_output_tokens, max_output_tokens,
             ):
                 remaining_budget = self._remaining_request_budget()
@@ -897,25 +898,24 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         remaining = self._remaining_request_budget()
         if remaining is None or max_output_tokens >= configured:
             return response
-        # The clipped response has been billed. The next request must fit the
-        # prompt again and leave more output headroom than the first attempt.
-        retry_limit = min(configured, remaining + recovery.available() - reserved)
+        original_text = response.content.strip() if isinstance(response.content, str) else ""
+        visible_partial = bool(original_text) and not getattr(response, "content_from_reasoning", False)
+        # Keep shared capacity available for later roles once this one has text to deliver.
+        replay_room = remaining if visible_partial else remaining + recovery.available()
+        retry_limit = min(configured, replay_room - reserved)
         if retry_limit <= max_output_tokens or retry_limit < minimum:
             return response
         missing = reserved + retry_limit - remaining
         if missing > 0 and not self._claim_request_budget(missing, missing):
             return response
         retry_started = time.monotonic()
-        if (
-            isinstance(response.content, str) and response.content.strip()
-            and not getattr(response, "content_from_reasoning", False)
-        ):
+        if visible_partial:
             self._budget_replay_partial = (first_reply_at, response.content)
         try:
             self._raise_if_run_cancelled()
             replacement = await self._invoke_llm(
                 messages=messages, tools=tools, max_output_tokens=retry_limit,
-                required_output_tokens=retry_limit, **kwargs,
+                required_output_tokens=retry_limit, allow_budget_recovery=not visible_partial, **kwargs,
             )
         except BaseException as exc:
             if not isinstance(exc, asyncio.CancelledError):
@@ -939,10 +939,9 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
                 self._raise_if_run_cancelled()
             raise
         self._budget_replay_partial = None
-        original_text = response.content.strip() if isinstance(response.content, str) else ""
         replacement_text = replacement.content.strip() if isinstance(replacement.content, str) else ""
         replacement_has_text = bool(replacement_text)
-        if original_text and not getattr(response, "content_from_reasoning", False):
+        if visible_partial:
             replacement_has_text = replacement_has_text and not getattr(replacement, "content_from_reasoning", False)
             if replacement.finish_reason == _CONTEXT_WINDOW_LIMIT_REASON:
                 replacement_has_text = replacement_has_text and (
@@ -1045,11 +1044,12 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         self, messages: list[dict], tools: list[dict] | None, *, thinking: bool = False,
         thinking_params: dict[str, Any] | None = None,
         required_output_tokens: int = 0,
+        allow_budget_recovery: bool = True,
     ) -> int:
         self._raise_if_run_cancelled()
         return self._request_output_limit(
             messages, tools, thinking=thinking, thinking_params=thinking_params,
-            required_output_tokens=required_output_tokens,
+            required_output_tokens=required_output_tokens, allow_budget_recovery=allow_budget_recovery,
         )
 
     async def _invoke_summary(
@@ -1153,7 +1153,8 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         return response
 
     async def _invoke_llm(
-        self, *, max_output_tokens: int, required_output_tokens: int = 0, **kwargs: Any,
+        self, *, max_output_tokens: int, required_output_tokens: int = 0,
+        allow_budget_recovery: bool = True, **kwargs: Any,
     ) -> CompletionResponse:
         """Bound one provider generation by ``_per_call_timeout``.
 
@@ -1171,6 +1172,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             return self._revalidate_request(
                 kwargs["messages"], kwargs.get("tools"), thinking=kwargs.get("thinking", False),
                 thinking_params=kwargs.get("thinking_params"), required_output_tokens=required_output_tokens,
+                allow_budget_recovery=allow_budget_recovery,
             )
 
         admitted, scope = self._add_completion_controls(

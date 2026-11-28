@@ -8,6 +8,7 @@ import pytest
 from opencollab import OpenCollab
 from opencollab.adapters.llm.client import LLMClient
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
+from tests.support.workflow_context_test_support import reserve_request_tokens_until
 
 
 @pytest.mark.parametrize("scene", ["role_timeout", "reasoning_timeout", "workflow_cancel", "completed_replay"])
@@ -25,6 +26,10 @@ async def test_optional_budget_replay_at_a_workflow_role_deadline(tmp_path, monk
     hidden = "I should check the remaining rows."
     prepare_prompt = "Load the local inventory."
     review_prompt = "Review the inventory."
+    workflow_budget = 45_000
+    if scene != "reasoning_timeout":
+        workflow_budget = 59_000
+        reserve_request_tokens_until(monkeypatch, review_prompt, 7000, preparation_finished)
 
     def prompt_for(messages):
         return next((row["content"] for row in reversed(messages) if row["role"] == "user"), "")
@@ -100,7 +105,7 @@ async def test_optional_budget_replay_at_a_workflow_role_deadline(tmp_path, monk
     async def run():
         try:
             return await client.workflow(
-                flow, budget=45_000, concurrency=2, task_concurrency=2, limit_mode="explicit",
+                flow, budget=workflow_budget, concurrency=2, task_concurrency=2, limit_mode="explicit",
                 artifacts=artifacts, trace=True, timeout=12, cleanup_timeout=2,
             )
         except asyncio.CancelledError as error:

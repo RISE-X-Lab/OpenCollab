@@ -10,6 +10,7 @@ from opencollab import OpenCollab, RunControl
 from opencollab.adapters.llm.client import LLMClient
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 from tests.support.responses_provider_test_support import message_item
+from tests.support.workflow_context_test_support import reserve_request_tokens_until
 
 REASONING = "I will inspect the import and export paths, then design a test."
 
@@ -77,8 +78,9 @@ async def _wait(event):
     "protocol,outcome,sibling_tokens,review_limits,status,output,usage",
     [
         ("chat", "complete", 100, [10, 128], "completed", "Review complete", [6000, 6014]),
-        ("chat", "shortfall", 14950, [10], "stopped", "Useful partial", [6000]),
-        ("chat", "exhausted", 15050, [10], "stopped", "Useful partial", [6000]),
+        ("chat", "shortfall", 34950, [10], "stopped", "Useful partial", [6000]),
+        ("chat", "exhausted", 35050, [10], "stopped", "Useful partial", [6000]),
+        ("chat", "estimate_changed", 100, [10], "stopped", "Useful partial", [6000]),
         ("chat", "busy", 100, [10, 128], "stopped", "Useful partial", [6000]),
         ("chat", "context", 100, [10, 128], "stopped", "Useful partial", [6000]),
         ("chat", "empty", 100, [10, 128], "stopped", "Useful partial", [6000, 6118]),
@@ -124,6 +126,9 @@ async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
     monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(ledger))
     preparing, finish_prepare, collection_entered, start_review = (asyncio.Event() for _ in range(4))
     reviewing, sibling_admitted, finish_sibling, replay_pending, admit_replay = (asyncio.Event() for _ in range(5))
+    release_first_reservation = asyncio.Event()
+    workflow_budget, review_grant = 44000, 13000
+    reserve_request_tokens_until(monkeypatch, "review", review_grant - 6000, release_first_reservation)
     events, review_payloads, assistant_history = [], [], []
     model = {
         "chat_sse": "deepseek-reasoner", "chat_reasoning": "gpt-5",
@@ -151,7 +156,10 @@ async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
             return 10 * len(messages)
 
         def estimate_request_tokens(self, messages, tools=None, **kwargs):
-            return {"prepare": 2990, "review": review_inputs, "sibling": 90}[_prompt(messages)]
+            prompt = _prompt(messages)
+            if prompt == "review" and outcome == "estimate_changed" and admit_replay.is_set():
+                return 6990
+            return {"prepare": 2990, "review": review_inputs, "sibling": 90}[prompt]
 
         @wraps(LLMClient.complete)
         async def complete(self, messages, **kwargs):
@@ -179,6 +187,7 @@ async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
             if len(review_payloads) == 1:
                 reviewing.set()
                 await _wait(sibling_admitted)
+                release_first_reservation.set()
                 finish_reason = "length"
                 content, inputs, outputs = "Useful partial", review_inputs, limit
                 if outcome in {"decoded_context_after_empty", "decoded_context_after_reasoning"}:
@@ -269,7 +278,7 @@ async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
             admit_replay.set()
             result, note = await group
             assert note == "recorded"
-            assert ctx.tokens_remaining() == 30000 - ctx.budget.spent()
+            assert ctx.tokens_remaining() == workflow_budget - ctx.budget.spent()
             review_session = ctx.budget._sessions[1]
             assistant_history.extend(
                 message["content"] for message in review_session.messages if message["role"] == "assistant"
@@ -292,13 +301,14 @@ async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
         if protocol == "anthropic":
             config.update(thinking=True, thinking_params={"thinking": {"type": "adaptive"}})
         result = await OpenCollab(tmp_path, model=model, provider=provider, config=config).workflow(
-            workflow, llm=client, budget=30000, concurrency=3, task_concurrency=2, limit_mode="explicit",
+            workflow, llm=client, budget=workflow_budget, concurrency=3, task_concurrency=2, limit_mode="explicit",
             artifacts=tmp_path / "artifacts", trace=True, timeout=15,
         )
 
     assert result.status == "completed", result.reason
     row = result.output
     assert (row.status, row.output, row.steps) == (status, output, 1)
+    assert row.hard_budget_tokens == review_grant
     assert row.tokens == sum(usage)
     assert result.tokens == 3000 + sibling_tokens + row.tokens
     trace_path = tmp_path / "artifacts" / "orchestration.jsonl"

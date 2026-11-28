@@ -8,6 +8,7 @@ import pytest
 from opencollab import OpenCollab
 from opencollab.adapters.llm.client import LLMClient
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
+from tests.support.workflow_context_test_support import reserve_request_tokens_until
 from tests.support.worktree_delivery_support import make_repo
 
 PREPARE = "Load the local inventory."
@@ -33,6 +34,7 @@ async def test_workflow_agent_retains_settled_text_when_budget_replay_times_out(
     monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(ledger_path))
     prep_started, prep_release, prep_finished = (asyncio.Event() for _ in range(3))
     initial_started, replay_started, request_cancelled = (asyncio.Event() for _ in range(3))
+    reserve_request_tokens_until(monkeypatch, REVIEW, 7000, prep_finished)
     requests = []
     review_messages = []
 
@@ -129,7 +131,7 @@ async def test_workflow_agent_retains_settled_text_when_budget_replay_times_out(
     async def run_workflow():
         try:
             return await client.workflow(
-                workflow, budget=45_000, concurrency=2, task_concurrency=2, limit_mode="explicit",
+                workflow, budget=59_000, concurrency=2, task_concurrency=2, limit_mode="explicit",
                 artifacts=artifacts, trace=True, timeout=12, cleanup_timeout=2,
             )
         except asyncio.CancelledError as exc:
