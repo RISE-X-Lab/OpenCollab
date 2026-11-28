@@ -205,6 +205,8 @@ storage. Supply a saved snapshot as the JSON `state` input or through
 `WeaveState(saved_snapshot)` with `run_weave`. Reuse the saved `run_id`
 when calling the SDK or pass it as `workflow run weave --run-id RUN_ID` through
 the CLI. Generated groups and completed repair sessions continue at
-verification. Checked groups retain their generation results, and started
-repair rounds still count toward the limit. The saved group fields must
-agree with the supplied groups.
+verification. A repair round stays pending when any verification command is
+skipped. The next invocation uses the pre-repair check to measure progress.
+Checked groups retain their generation results, and started repair rounds
+still count toward the limit. The saved group fields must agree with the
+supplied groups.

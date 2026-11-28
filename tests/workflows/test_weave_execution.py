@@ -7,6 +7,7 @@ import copy
 import json
 import shlex
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +22,7 @@ from opencollab.builtin_workflows import (
     plan_weave_groups,
     run_weave,
 )
+from opencollab.builtin_workflows.weave import _execution as weave_execution
 from opencollab.tools import builtin_tools, has_pass_evidence
 from tests.support.installed_weave_smoke import exercise_weave
 
@@ -878,6 +880,100 @@ async def test_cancelled_repair_resumes_at_verification(tmp_path, repair_passes,
     )
     if not repair_passes:
         assert rounds[-1]["stagnant_rounds"] == 2
+
+@pytest.mark.parametrize("partial", [False, True])
+async def test_skipped_verification_keeps_the_completed_repair_pending(tmp_path, monkeypatch, partial):
+    entering_check = asyncio.Event()
+    config = _config(max_repair_rounds=3, stagnant_round_limit=1, final_check_time_reserve=5)
+    format_runs = tmp_path / "format-ran.txt"
+    value_runs = tmp_path / "checks-ran.txt"
+    (tmp_path / "check_format.py").write_text(
+        "from pathlib import Path\n"
+        "with Path('format-ran.txt').open('a') as stream: stream.write('executed\\n')\n"
+        "assert Path('result.txt').read_text().endswith('\\n')\n"
+        "print('FORMAT_OK')\n",
+        encoding="utf-8",
+    )
+
+    class Checks(FileChecks):
+        def __init__(self, mode=None):
+            super().__init__(tmp_path)
+            self.mode = mode
+            self.check_commands = ({
+                "command": f"{shlex.quote(sys.executable)} check_format.py", "expected_output": "FORMAT_OK",
+            }, *self.check_commands)
+
+        async def verify(self, ctx, targets, seconds):
+            if self.mode == "interrupt" and targets is None and len(self.checks) == 2:
+                first = WeaveAdapter(check_commands=self.check_commands[:1])
+                assert (await first.verify(ctx, targets, seconds)).passed
+                entering_check.set()
+                await asyncio.Event().wait()
+            if self.mode == "partial" and targets is None:
+                previous = format_runs.read_bytes()
+
+                def clock():
+                    return 0 if format_runs.read_bytes() == previous else 11
+
+                with monkeypatch.context() as scoped:
+                    scoped.setattr(weave_execution, "time", SimpleNamespace(monotonic=clock))
+                    return await super().verify(ctx, targets, 10)
+            return await super().verify(ctx, targets, seconds)
+
+    adapter = Checks("interrupt")
+    model = FileModel(initial="wrong", repaired="wrong\n")
+    options = dict(llm=model, budget=20_000, limit_mode="explicit", trace=False,
+                   run_id="resume-after-skipped-check", agent_profile="single2")
+
+    async def flow(ctx, args):
+        return await run_weave(
+            ctx, [WeaveGroup("result", "write-stage")], config=config, adapter=adapter,
+            state=WeaveState(args["state"]) if "state" in args else None,
+        )
+
+    running = asyncio.create_task(_client(tmp_path).workflow(flow, **options))
+    try:
+        await asyncio.wait_for(entering_check.wait(), 5)
+    finally:
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+    interrupted = json.loads(json.dumps(adapter.saved[-1]))
+    previous_verification = interrupted["verification"]
+    assert previous_verification["executed"] and previous_verification["progress_markers"] == []
+    pending, = interrupted["repair_rounds"]
+    assert pending["result"]["status"] == "completed"
+    assert len(model.calls) == 4
+
+    format_before, value_before = format_runs.read_bytes(), value_runs.read_bytes()
+    adapter = Checks("partial" if partial else None)
+    short = await _client(tmp_path).workflow(
+        flow, {"state": interrupted}, timeout=None if partial else 2, **options,
+    )
+    assert short.ok and short.output["status"] == "unverified"
+    assert short.output["repair_stop_reason"] == "environment_or_unverified"
+    assert short.tokens == 0 and short.output["total_tokens"] == 24 and len(model.calls) == 4
+    assert value_runs.read_bytes() == value_before
+    assert format_runs.read_bytes() == format_before + (b"executed\n" if partial else b"")
+    saved = json.loads(json.dumps(adapter.saved[-1]))
+    assert saved["verification"] == json.loads(json.dumps(short.output["verification"]))
+    assert [row["executed"] for row in saved["verification"]["report"]["checks"]] == [partial, False]
+    pending_after, = saved["repair_rounds"]
+    assert pending_after["status"] == "running" and pending_after["result"] == pending["result"]
+    assert "stagnant_rounds" not in pending_after
+
+    adapter = Checks()
+    model.repaired = "correct\n"
+    resumed = await _client(tmp_path).workflow(flow, {"state": saved}, **options)
+    assert resumed.ok and resumed.output["delivery_ok"] is True
+    assert resumed.tokens == 12 and resumed.output["total_tokens"] == 36 and len(model.calls) == 6
+    assert (tmp_path / "result.txt").read_text() == "correct\n"
+    assert len(adapter.checks) == 2 and all(check.executed for check in adapter.checks)
+    first, second = resumed.output["repair_rounds"]
+    assert first["session_id"] == pending["result"]["session_id"]
+    assert first["status"] == second["status"] == "completed"
+    assert first["observable_progress"] is True and first["stagnant_rounds"] == 0
 
 async def test_error_checkpoint_preserves_the_verifier_error(tmp_path):
     class Failing(FileChecks):

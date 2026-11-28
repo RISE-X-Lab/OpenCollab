@@ -503,9 +503,14 @@ class _WeaveRun:
         self, row: dict[str, Any], before: WeaveCheck, stagnant: int,
     ) -> tuple[WeaveCheck, int]:
         report = await self.full_check()
+        if not report.executed:
+            row.setdefault("before_verification", asdict(before))
+            self.record_full_check(report)
+            return report, stagnant
         advanced = self.adapter.improved(before, report)
         stagnant = 0 if advanced else stagnant + 1
         row.update(row.pop("result"), observable_progress=advanced, stagnant_rounds=stagnant)
+        row.pop("before_verification", None)
         self.record_full_check(report)
         self.persist("repair_finished", number=row["round"], result=row, check=report)
         return report, stagnant
@@ -518,8 +523,11 @@ class _WeaveRun:
                 row["status"] = "interrupted"
         stagnant = next((int(row["stagnant_rounds"]) for row in reversed(rounds) if "stagnant_rounds" in row), 0)
         if rounds and rounds[-1].get("status") == "running":
-            before = WeaveCheck(**self.state.data["verification"])
-            report, stagnant = await self.finish_repair(rounds[-1], before, stagnant)
+            pending = rounds[-1]
+            before = WeaveCheck(**pending.get("before_verification", self.state.data["verification"]))
+            report, stagnant = await self.finish_repair(pending, before, stagnant)
+            if not report.executed:
+                return report, "environment_or_unverified"
         else:
             report = await self.full_check()
             self.record_full_check(report)
@@ -553,6 +561,8 @@ class _WeaveRun:
             )
             self.persist()
             report, stagnant = await self.finish_repair(row, report, stagnant)
+            if not report.executed:
+                return report, "environment_or_unverified"
             if report.passed:
                 stop = "passed"
             elif stagnant >= config.stagnant_round_limit:
