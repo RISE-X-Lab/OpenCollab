@@ -17,8 +17,12 @@ from tests.support.paths import REPO_ROOT
 ANSWER = "The verified total is 1499."
 PREFACE = "I have checked the supplied totals."
 
-@pytest.mark.parametrize("mode", ["submit", "same_text", "same_text_whitespace", "preface", "plain"])
-def test_explicit_submit_team_prints_its_answer_once(tmp_path, mode):
+@pytest.mark.parametrize(
+    ("mode", "role_model"),
+    [("submit", None), ("same_text", None), ("same_text_whitespace", None),
+     ("preface", None), ("plain", None), ("plain", "local-lead")],
+)
+def test_explicit_submit_team_prints_its_answer_once(tmp_path, mode, role_model):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -51,15 +55,16 @@ def test_explicit_submit_team_prints_its_answer_once(tmp_path, mode):
             pass
 
     team = tmp_path / "team.yaml"
+    model_line = f"    model: {role_model}\n" if role_model else ""
     team.write_text(
         "entry: lead\nroles:\n  lead:\n    prompt: Return the verified total.\n"
-        "    tools: [submit]\ntopology:\n  lead: []\n",
+        f"    tools: [submit]\n{model_line}topology:\n  lead: []\n",
         encoding="utf-8",
     )
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("OPENCOLLAB_", "OPENAI_", "ANTHROPIC_", "DASHSCOPE_"))}
     env.update(PYTHONPATH=str(REPO_ROOT), PYTHONDONTWRITEBYTECODE="1", NO_PROXY="127.0.0.1,localhost",
-               OPENCOLLAB_API_USAGE_LOG=str(tmp_path / "usage.jsonl"))
+               OPENCOLLAB_API_USAGE_LOG=str(tmp_path / "usage.jsonl"), COLUMNS="160")
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
@@ -69,7 +74,7 @@ def test_explicit_submit_team_prints_its_answer_once(tmp_path, mode):
              "--team-config", str(team), "--no-worktrees", "--provider", "openai",
              "--model", "local-submit", "--api-key", "local-test",
              "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--budget", "100000",
-             "--prompt", "Return the verified total."],
+             "--prompt", "Return the verified total.", "--trace"],
             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
         )
     finally:
@@ -79,6 +84,12 @@ def test_explicit_submit_team_prints_its_answer_once(tmp_path, mode):
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(requests) == 1
+    expected_model = role_model or "local-submit"
+    assert requests[0]["model"] == expected_model
+    assert f"openai:{expected_model}" in result.stdout
+    trajectory, = (tmp_path / "trajectories").glob("*.jsonl")
+    events = [json.loads(line) for line in trajectory.read_text(encoding="utf-8").splitlines()]
+    assert [event["payload"]["model"] for event in events if event["type"] == "llm_call"] == [expected_model]
     assert [tool["function"]["name"] for tool in requests[0]["tools"]] == ["submit"]
     snapshots = list((tmp_path / ".opencollab" / "sessions").rglob("agent_0_*.json"))
     assert len(snapshots) == 1

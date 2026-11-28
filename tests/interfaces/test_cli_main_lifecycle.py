@@ -299,6 +299,7 @@ async def test_cli_run_passes_team_config_path_to_scheduler(monkeypatch, tmp_pat
     tracer = FakeTracer()
     install_cli_fakes(monkeypatch, object(), tracer)
     team_config = tmp_path / "custom-team.yaml"
+    team_config.write_text("roles:\n  custom:\n    prompt: Do work.\n", encoding="utf-8")
 
     def capture_build_scheduler(*args, **kwargs):
         captured.update(kwargs)
@@ -320,6 +321,7 @@ async def test_cli_run_passes_team_config_path_to_scheduler(monkeypatch, tmp_pat
         )
 
     assert captured["team_config_path"] == str(team_config)
+    assert captured["resolved_team_config"].entry == "custom"
     assert captured["allow_unisolated_child_shell"] is allow_child_shell
     assert captured["run_id"] == tracer.run_id
     assert tracer.closed is True

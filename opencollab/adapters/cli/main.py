@@ -355,7 +355,8 @@ async def _run(
     # and lines are read straight from stdin.
     has_screen = sys.stdin.isatty() and sys.stdout.isatty()
     prompt = LivePrompt(tui, console=console, interactive=has_screen)
-    model_cfg = _initial_model_config(cfg, team_config_path)
+    team = load_team_config(path=team_config_path)
+    model_cfg = resolve_model_route(cfg, team.role_for(team.entry).model)
     tui.print_welcome(
         model=model_cfg["model"],
         provider=model_cfg["provider"],
@@ -406,6 +407,7 @@ async def _run(
             ctx, builder=build_scheduler, use_worktrees=use_worktrees, interactive=True,
             session_file=session_file, auto_save=True,
             team_config_path=team_config_path,
+            resolved_team_config=team,
             allow_unisolated_child_shell=allow_local_child_shell,
             run_id=getattr(ctx.tracer, "run_id", None),
         )
