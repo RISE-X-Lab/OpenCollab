@@ -125,8 +125,12 @@ async def test_workflow_records_preparsed_arguments_as_text(tmp_path, finite):
 
 
 @pytest.mark.parametrize("external_change", [False, True])
-async def test_workflow_manifest_snapshots_args_before_execution(tmp_path, external_change):
-    inputs = {"samples": [2.5]}
+@pytest.mark.parametrize("depth", [0, 520], ids=["shallow", "deep"])
+async def test_workflow_manifest_snapshots_args_before_execution(tmp_path, external_change, depth):
+    samples = [2.5]
+    for _ in range(depth):
+        samples = [samples]
+    inputs = {"samples": samples}
     artifacts = tmp_path / "artifacts"
 
     async def flow(_ctx, args):
@@ -145,5 +149,8 @@ async def test_workflow_manifest_snapshots_args_before_execution(tmp_path, exter
     result = await pending
     assert result.ok and result.output == 2
     manifest = json.loads((artifacts / "workflow.json").read_text(), parse_constant=_reject_constant)
-    assert manifest["args"] == {"samples": [2.5]}
+    recorded = manifest["args"]["samples"]
+    for _ in range(depth):
+        recorded, = recorded
+    assert recorded == [2.5]
     assert manifest["evidence_complete"] is True

@@ -6,7 +6,6 @@ import asyncio
 import uuid
 from collections.abc import Callable
 from contextlib import ExitStack
-from copy import deepcopy
 from typing import Any, Literal
 
 from opencollab.adapters.trace import Tracer
@@ -25,6 +24,7 @@ from opencollab.bootstrap._workflow_runtime_cleanup import (
     _quiesce_and_finalize_workflow_context,
     _sticky_tracer_failure,
 )
+from opencollab.bootstrap._workflow_runtime_manifest import _snapshot_workflow_args
 from opencollab.bootstrap._workflow_runtime_session import _resolve_spec_fn, build_workflow_context
 from opencollab.bootstrap._workflow_runtime_state import (
     DEFAULT_WORKFLOW_CLEANUP_TIMEOUT_SECONDS,
@@ -114,7 +114,7 @@ async def run_workflow(
     """Run one workflow and return only after cleanup and evidence persistence."""
     cleanup_timeout = _positive_cleanup_timeout(cleanup_timeout)
     if save_dir is not None and manifest_args is None:
-        manifest_args = deepcopy(args)
+        manifest_args = _snapshot_workflow_args(args)
     fn = _resolve_spec_fn(spec_or_fn)
     metadata = (
         spec_or_fn

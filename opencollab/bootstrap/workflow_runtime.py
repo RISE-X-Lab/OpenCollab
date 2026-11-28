@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from copy import deepcopy
 from typing import Any
 
 from opencollab.adapters.llm.retry import _with_native_retry_budget_scope
@@ -21,6 +20,7 @@ from opencollab.bootstrap._workflow_runtime_discovery import (
 from opencollab.bootstrap._workflow_runtime_execution import (
     run_workflow as _run_workflow_with_integrity,
 )
+from opencollab.bootstrap._workflow_runtime_manifest import _snapshot_workflow_args
 from opencollab.bootstrap._workflow_runtime_session import (
     _WORKFLOW_ENV_OVERRIDE,
     WorkflowSessionFactory,
@@ -86,6 +86,7 @@ async def run_workflow(
     system_prompt: str = WORKFLOW_AGENT_PROMPT,
     agent_profile: Any | None = None,
     save_dir: str | None = None,
+    manifest_args: dict[str, Any] | None = None,
     trace: bool = True,
     env: Any | None = None,
     cleanup_timeout: float | None = None,
@@ -112,7 +113,8 @@ async def run_workflow(
         agent_profile = resolve_agent_profile(agent_profile)
     if cleanup_environment is None:
         cleanup_environment = env is None
-    manifest_args = deepcopy(args) if save_dir is not None else None
+    if save_dir is not None and manifest_args is None:
+        manifest_args = _snapshot_workflow_args(args)
     token = _WORKFLOW_ENV_OVERRIDE.set(env)
     terminal_result: WorkflowRuntimeResult | None = None
     cancelled_notes: tuple[str, ...] = ()

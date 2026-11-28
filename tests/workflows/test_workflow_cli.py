@@ -277,6 +277,40 @@ def test_workflow_run_reports_nonfinite_output(tmp_path, monkeypatch, save):
         assert manifest["reason"] == "output_format_failed"
         assert manifest["evidence_complete"] is True
 
+def test_workflow_run_saves_deep_json_inputs(tmp_path):
+    workflows = tmp_path / "workflows"
+    workflows.mkdir()
+    (workflows / "summarize.py").write_text(
+        "from opencollab import workflow\n\n"
+        "@workflow\n"
+        "async def summarize(ctx, args):\n"
+        "    current = args.pop('tree')\n"
+        "    depth = 0\n"
+        "    while isinstance(current, list):\n"
+        "        current, = current\n"
+        "        depth += 1\n"
+        "    return {'depth': depth, 'leaf': current}\n",
+        encoding="utf-8",
+    )
+    depth = 520
+    arguments = '{"tree":' + "[" * depth + '"shipment"' + "]" * depth + "}"
+
+    result = runner.invoke(workflow_cli.app, [
+        "run", "summarize", "--workspace", str(tmp_path), "--args", arguments,
+        "--provider", "openai", "--api-key", "offline-unused", "--save", "--no-trace",
+    ])
+
+    assert result.exit_code == 0, (result.stdout, result.exception)
+    assert json.loads(_last_json_block(result.stdout)) == {"depth": depth, "leaf": "shipment"}
+    path, = (tmp_path / ".opencollab/sessions").glob("*/workflow.json")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    assert manifest["status"] == "completed"
+    assert manifest["evidence_complete"] is True
+    recorded = manifest["args"]["tree"]
+    for _ in range(depth):
+        recorded, = recorded
+    assert recorded == "shipment"
+
 def _last_json_block(text: str) -> str:
     """Extract the trailing JSON object/array printed by the run command.
 

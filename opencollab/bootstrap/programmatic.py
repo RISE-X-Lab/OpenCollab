@@ -39,6 +39,7 @@ from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.ports import EnvironmentPort
 from opencollab.application.run_control import RunControl
 from opencollab.bootstrap._workflow_runtime_cleanup import _sticky_tracer_failure
+from opencollab.bootstrap._workflow_runtime_manifest import _snapshot_workflow_args
 from opencollab.bootstrap.agent_profiles import SingleAgentProfile, resolve_agent_profile
 from opencollab.bootstrap.agent_runtime import (
     AgentRuntimeLifecycleError,
@@ -217,15 +218,6 @@ def _verify_artifact_claim(path: Path | None) -> None:
         raise ProgrammaticLifecycleError(
             f"run artifact claim changed during execution: {claim_path}"
         )
-
-def _require_json_workflow_inputs(inputs: Mapping[str, Any]) -> None:
-    """Reject inputs that the workflow artifact manifest could not persist."""
-    try:
-        json.dumps(inputs, allow_nan=False)
-    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
-        raise ValueError(
-            "workflow inputs must be JSON-serializable when artifacts are enabled"
-        ) from exc
 
 def _require_json_object(path: Path, description: str) -> dict[str, Any]:
     try:
@@ -521,8 +513,7 @@ async def run_workflow(
     environment_providers = configured_environment_providers(config, environment_providers, isolation=isolation)
     run_id = run_id if run_id is not None else f"workflow-{uuid.uuid4().hex}"
     workflow_inputs = dict(inputs)
-    if artifacts is not None:
-        _require_json_workflow_inputs(workflow_inputs)
+    manifest_args = _snapshot_workflow_args(workflow_inputs) if artifacts is not None else None
     _claim_artifacts(artifacts)
     owned_environment = environment is None
     resolved_environment = (
@@ -574,6 +565,7 @@ async def run_workflow(
                 max_concurrency=max_concurrency,
                 task_concurrency=task_concurrency,
                 save_dir=None if artifacts is None else str(artifacts),
+                manifest_args=manifest_args,
                 trace=trace,
                 env=resolved_environment,
                 cleanup_timeout=cleanup_timeout,
