@@ -9,7 +9,7 @@ import subprocess
 
 import pytest
 
-from opencollab import OpenCollab
+from opencollab import OpenCollab, RunError
 from opencollab.adapters.llm.types import LLMResponse, Usage
 from opencollab.application.workflow import WorkflowBudgetExceeded
 from opencollab.bootstrap import _workflow_runtime_session as wiring
@@ -307,9 +307,11 @@ async def test_call_result_includes_cleanup_observer_failure_and_finishes_receiv
     assert llm.closed == 0
 
 @pytest.mark.asyncio
-async def test_stage_cleanup_deadline_leaves_owned_model_close_pending(tmp_path, monkeypatch):
+@pytest.mark.parametrize("wait_boundary", ["stage", "observer", "workflow"])
+async def test_cleanup_wait_deadline_leaves_owned_model_close_pending(tmp_path, monkeypatch, wait_boundary):
     started = asyncio.Event()
     release = asyncio.Event()
+    completed = asyncio.Event()
     receipt = tmp_path / "close-receipt.txt"
     events = []
 
@@ -322,7 +324,13 @@ async def test_stage_cleanup_deadline_leaves_owned_model_close_pending(tmp_path,
 
     llm = LateClose()
     monkeypatch.setattr(container, "LLMClient", lambda **_kwargs: llm)
-    control = RunControl(on_event=lambda event: events.append(event.type))
+
+    def observe(event):
+        events.append(event.type)
+        if event.type == "cleanup_completed":
+            completed.set()
+
+    control = RunControl(on_event=observe)
 
     async def flow(ctx, _args):
         try:
@@ -331,15 +339,33 @@ async def test_stage_cleanup_deadline_leaves_owned_model_close_pending(tmp_path,
             assert not stage.cleanup_complete and not stage.workspace_ready
             assert ctx.pending_cleanup_tasks
             assert not receipt.exists() and "cleanup_completed" not in events
+            if wait_boundary == "observer":
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(ctx.wait_for_pending_cleanup(), 0.03)
+            if wait_boundary == "workflow":
+                return stage
         finally:
-            release.set()
+            if wait_boundary != "workflow":
+                release.set()
         await ctx.wait_for_pending_cleanup()
         return stage
 
-    result = await asyncio.wait_for(client(tmp_path).workflow(flow, budget=10_000, trace=False), 5)
-    assert result.ok and result.tokens == 6
-    assert result.output.output == "finished"
-    assert result.output.status == "failed" and result.output.reason == "cleanup incomplete"
+    workflow = client(tmp_path).workflow(
+        flow, budget=10_000, trace=False, cleanup_timeout=0.04 if wait_boundary == "workflow" else 2,
+    )
+    try:
+        if wait_boundary == "workflow":
+            with pytest.raises(RunError, match="without finalized execution evidence"):
+                await asyncio.wait_for(workflow, 5)
+            assert not completed.is_set()
+        else:
+            result = await asyncio.wait_for(workflow, 5)
+            assert result.ok and result.tokens == 6
+            assert result.output.output == "finished"
+            assert result.output.status == "failed" and result.output.reason == "cleanup incomplete"
+    finally:
+        release.set()
+    await asyncio.wait_for(completed.wait(), 2)
     assert receipt.read_text(encoding="utf-8") == "closed"
     assert llm.closed == len(llm.calls) == events.count("cleanup_completed") == 1
 

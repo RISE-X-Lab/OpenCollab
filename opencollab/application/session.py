@@ -299,7 +299,7 @@ class Session:
             if ownership is not None:
                 ownership.owners -= 1
             if ownership is None or not ownership.owners:
-                self._llm_close_task = asyncio.create_task(self._close_model_transport())
+                self._llm_close_task = asyncio.create_task(await_owned_operation(self._close_model_transport()))
         if self._llm_close_task is not None:
             await asyncio.shield(self._llm_close_task)
         if self._llm_close_error is not None:

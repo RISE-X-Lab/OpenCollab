@@ -484,7 +484,7 @@ class WorkflowContext(
                 await asyncio.sleep(0)
                 continue
             saw_empty = False
-            await asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.wait(pending)
             await asyncio.sleep(0)
 
     @property
