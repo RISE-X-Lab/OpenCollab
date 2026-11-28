@@ -13,7 +13,11 @@ _TRANSIENT_RESPONSE_CODES = frozenset(
         "rate_limit_error",
         "rate_limit_exceeded",
         "server_error",
+        "server_is_overloaded",
+        "stream_interrupted",
+        "stream_truncated",
         "upstream_error",
+        "upstream_timeout",
         "vector_store_timeout",
     }
 )

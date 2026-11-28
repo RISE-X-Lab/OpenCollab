@@ -16,7 +16,11 @@ from opencollab import OpenCollab
 from opencollab.adapters.llm import client as client_module
 from opencollab.adapters.llm import retry
 from opencollab.adapters.llm.client import LLMClient
-from opencollab.adapters.llm.responses_errors import ResponsesProtocolError, ResponsesTransientEventError
+from opencollab.adapters.llm.responses_errors import (
+    ResponsesProtocolError,
+    ResponsesTerminalEventError,
+    ResponsesTransientEventError,
+)
 from opencollab.adapters.llm.responses_provider import _wait_for_transport
 from opencollab.adapters.storage import SessionStore
 from opencollab.adapters.trace import Tracer
@@ -50,9 +54,8 @@ def _response(body, spec):
         "model": spec.get("provider_model", body["model"]),
         "instructions": body.get("instructions"),
         "status": "incomplete" if kind == "filter" else "failed" if kind == "failed" else "completed",
-        "error": (
-            {"code": "server_error", "message": "An internal server error occurred."} if kind == "failed" else None
-        ),
+        "error": spec.get("error", {"code": "server_error", "message": "An internal server error occurred."})
+        if kind == "failed" else None,
         "incomplete_details": {"reason": "content_filter"} if kind == "filter" else None,
         "output": items, "usage": spec.get("usage", KNOWN_USAGE),
     }
@@ -315,6 +318,41 @@ async def test_retry_usage_is_charged_once_with_final_request_context(
     assert records[0]["usage"]["output_tokens"] == 14
     assert records[0]["usage"]["total_tokens"] == 74
     assert records[0]["usage"]["raw_usage"]["attempts"] == [KNOWN_USAGE, KNOWN_USAGE]
+
+@pytest.mark.parametrize(("code", "message", "retries", "attempts", "error_status"), [
+    ("upstream_timeout", "Upstream inference request timeout", 1, 2, None),
+    ("upstream_timeout", "Upstream inference request timeout", 0, 1, 504),
+    ("stream_interrupted", "upstream stream was interrupted before it finished", 1, 2, None),
+    ("stream_truncated", "upstream stream ended before the response was complete", 1, 2, None),
+    ("server_is_overloaded", "backend is overloaded or unavailable; retry shortly", 1, 2, None),
+    ("invalid_prompt", "The prompt's timeout option is not supported", 1, 1, None),
+    ("unknown_failure", "Unrecognized provider failure", 1, 1, None),
+])
+async def test_responses_stream_retries_transient_gateway_events(
+    local_environment_factory, local_responses_server, usage_log, code, message, retries, attempts, error_status,
+):
+    base_url, requests = local_responses_server([
+        {"kind": "failed", "error": {"code": code, "message": message}},
+        {"text": "The result is 42."},
+    ])
+    recovers = attempts > 1
+    async with _client("gpt-4o", base_url, retries=retries) as client:
+        session = build_session(env=local_environment_factory(), agent=_agent(), llm=client)
+        await session.add_user_message("Give a short answer")
+        if recovers:
+            assert await session.run_loop() == "The result is 42."
+        else:
+            with pytest.raises(ResponsesTerminalEventError) as captured:
+                await session.run_loop()
+            assert captured.value.code == code
+            assert captured.value.status_code == error_status
+    assert all(request["stream"] for request in requests)
+    assert len(requests) == attempts
+    assert session.phase is (SessionPhase.DONE if recovers else SessionPhase.ERROR)
+    assert session.used_tokens == 37 * attempts
+    record, = _records(usage_log)
+    assert record["status"] == ("success" if recovers else "error")
+    assert record["usage"]["total_tokens"] == session.used_tokens
 
 async def test_retry_cost_can_exhaust_session_budget(local_environment_factory, local_responses_server, usage_log):
     usage = {**KNOWN_USAGE, "input_tokens": 600, "output_tokens": 300, "total_tokens": 900}

@@ -302,7 +302,7 @@ def _raise_response_error(error: Any, *, provider_model: str | None) -> None:
     if code in _TRANSIENT_RESPONSE_CODES or any(
         fragment in message.lower() for fragment in _TRANSIENT_RESPONSE_MESSAGES
     ):
-        status_code = 429 if code == "rate_limit_exceeded" else 503
+        status_code = {"rate_limit_exceeded": 429, "upstream_timeout": 504}.get(code, 503)
         raise ResponsesTransientEventError(
             message, code=code, status_code=status_code, param=param, provider_model=provider_model,
         )
