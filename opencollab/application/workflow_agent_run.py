@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from opencollab.application.async_timeout import CallerTimeoutError
+from opencollab.application.async_timeout import CallerTimeoutError, await_owned_operation
 from opencollab.application.session_lifecycle import _budget_replay_output_before, _completed_session_output_before
 from opencollab.application.workflow_budget import _positive_budget
 from opencollab.domain.tools import validate_unique_tool_names
@@ -157,7 +157,7 @@ class WorkflowAgentRunMixin:
                     close = getattr(session, "aclose", None)
                     if quiet and callable(close):
                         try:
-                            await self._run_with_timeout(close(), cleanup_timeout)
+                            await self._run_with_timeout(await_owned_operation(close()), cleanup_timeout)
                             quiet = await self._settle_agent_run(lease, cleanup_timeout)
                         except (CallerTimeoutError, Exception) as exc:
                             self._record_agent_failure(label, exc)
@@ -195,7 +195,7 @@ class WorkflowAgentRunMixin:
                         quiet = await self._settle_agent_run(lease, cleanup_timeout)
                         close = getattr(session, "aclose", None)
                         if quiet and callable(close):
-                            await self._run_with_timeout(close(), cleanup_timeout)
+                            await self._run_with_timeout(await_owned_operation(close()), cleanup_timeout)
                             quiet = await self._settle_agent_run(lease, cleanup_timeout)
                     except BaseException:
                         quiet = False
