@@ -11,6 +11,7 @@ from dataclasses import replace
 from typing import Any, Awaitable, Callable
 
 from opencollab.application._anthropic_history import (
+    _RUN_FINAL_PROMPT_FIELD,
     _anthropic_history_input,
     _capture_anthropic_snips,
     _edited_anthropic_history,
@@ -563,7 +564,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         elif steering is not None and self._requires_thinking_prefix():
             self.state.append_message(steering)
         preserve_history = self._requires_thinking_prefix()
-        history = _anthropic_history_input(self.state)
+        history = _anthropic_history_input(self.state, include_final_prompt=False)
         with _capture_anthropic_snips(self.state if preserve_history else None) as adopted_snips:
             messages = await self._shape_and_trace(history)
             snipped = adopted_snips(history, messages)
@@ -591,7 +592,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             context_token_estimator(self._context_pressure),
             _capture_anthropic_snips(self.state if preserve_history else None) as adopted_snips,
         ):
-            history = _anthropic_history_input(self.state)
+            history = _anthropic_history_input(self.state, include_final_prompt=False)
             forced = (
                 await ShaperPipeline((self.shaper,)).ashape(history, force=True)
                 if self.shaper is not None else history
@@ -687,7 +688,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             extra.update(thinking=thinking, thinking_params=params)
         else:
             params = None
-        await self._prepare_request_budget(messages, tools, thinking=thinking, thinking_params=params)
+        messages = await self._prepare_request_budget(messages, tools, thinking=thinking, thinking_params=params)
         if self._requires_thinking_prefix():
             messages = _remember_anthropic_history(self.state, messages, tools, snipped_exchanges)
         max_output_tokens = self._request_output_limit(
@@ -715,7 +716,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
                 raise
             rejected_by = type(exc).__name__
         messages, removed = recovery
-        await self._prepare_request_budget(messages, tools, thinking=thinking, thinking_params=params)
+        messages = await self._prepare_request_budget(messages, tools, thinking=thinking, thinking_params=params)
         messages = _remember_anthropic_history(self.state, messages, tools)
         max_output_tokens = self._request_output_limit(
             messages, tools, thinking=thinking, thinking_params=params,
@@ -779,9 +780,11 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
     async def _prepare_request_budget(
         self, messages: list[dict], tools: list[dict] | None, *, thinking: bool,
         thinking_params: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> list[dict]:
         if self._run_control is None:
-            return
+            return messages
+        if any(message.get(_RUN_FINAL_PROMPT_FIELD) is True for message in messages):
+            messages = [message for message in messages if message.get(_RUN_FINAL_PROMPT_FIELD) is not True]
         _configured, minimum, reserved = self._request_budget_requirements(
             messages, tools, thinking=thinking, thinking_params=thinking_params,
         )
@@ -792,7 +795,8 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         if self._run_final_prompt is not None:
             prompt = {"role": "system", "content": self._run_final_prompt}
             if prompt not in messages:
-                messages.append(prompt)
+                return [*messages, {**prompt, _RUN_FINAL_PROMPT_FIELD: True}]
+        return messages
 
     def _request_output_limit(
         self, messages: list[dict], tools: list[dict] | None, *, thinking: bool,
@@ -1047,7 +1051,9 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             messages = _strip_anthropic_thinking(messages)
         thinking = kwargs.get("thinking", False)
         thinking_params = kwargs.get("thinking_params")
-        await self._prepare_request_budget(messages, None, thinking=thinking, thinking_params=thinking_params)
+        messages = await self._prepare_request_budget(
+            messages, None, thinking=thinking, thinking_params=thinking_params,
+        )
         max_output_tokens = self._request_output_limit(
             messages, None, thinking=thinking, thinking_params=thinking_params,
         )

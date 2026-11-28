@@ -205,6 +205,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         self._preserve_submit_reserve = False
         self._required_tool_retried = False
         self._budget_replay_partial = None
+        self._run_final_prompt = None
 
     def reset_for_restore(self) -> None:
         """Discard process-local turn state before publishing a snapshot."""

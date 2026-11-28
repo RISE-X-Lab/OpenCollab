@@ -20,6 +20,7 @@ from opencollab.application.shaping.reactive import _snipped_exchange_text
 from opencollab.domain.session import SessionState, same_snapshot_value
 
 _THINKING_TYPES = frozenset({"thinking", "redacted_thinking"})
+_RUN_FINAL_PROMPT_FIELD = "_opencollab_run_final_prompt"
 
 def _strip_anthropic_thinking(messages: list[dict[str, Any]], start: int = 0) -> list[dict[str, Any]]:
     """Remove a suffix of native thinking while retaining text and tool blocks."""
@@ -625,13 +626,18 @@ def _rebase_anthropic_history(state: SessionState) -> tuple[list[dict], set[int]
     rebased.extend(chain.from_iterable(current[taken:]))
     return _edited_anthropic_history(view, rebased), retained
 
-def _anthropic_history_input(state: SessionState) -> list[dict]:
+def _anthropic_history_input(state: SessionState, *, include_final_prompt: bool = True) -> list[dict]:
     history = state.anthropic_history
     if history is None:
         return state.messages
     if _anthropic_source_changed(state):
-        return copy.deepcopy(_rebase_anthropic_history(state)[0])
-    return copy.deepcopy([*history["messages"], *state.messages[history["source_count"]:]])
+        messages, _snips = _rebase_anthropic_history(state)
+    else:
+        messages = [*history["messages"], *state.messages[history["source_count"]:]]
+    if not include_final_prompt:
+        # Retain the previous sent prompt for native prefix comparison only.
+        messages = [message for message in messages if message.get(_RUN_FINAL_PROMPT_FIELD) is not True]
+    return copy.deepcopy(messages)
 
 def _remember_anthropic_history(
     state: SessionState, messages: list[dict], tools: list[dict] | None,
