@@ -40,7 +40,7 @@ from opencollab.application._session_run_usage import (
     _normalize_completion_usage,
 )
 from opencollab.application._tool_loop_execution import _apply_completed_prefix_progress
-from opencollab.application.async_timeout import CallerTimeoutError, abandon_on_timeout
+from opencollab.application.async_timeout import CallerTimeoutError, abandon_on_timeout, await_owned_operation
 from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.ports import (
     _NATIVE_COMPLETION_CAPABILITY,
@@ -1129,6 +1129,11 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             raise
         input_tokens, _total_tokens = _normalize_completion_usage(response.usage)
         self.state.set_context_tokens(input_tokens)
+        # The next model request may be interrupted before the step checkpoint.
+        if usage_accounting.tokens and self.provider_usage_checkpoint is not None:
+            checkpoint = self.provider_usage_checkpoint()
+            if checkpoint is not None:
+                await await_owned_operation(checkpoint, propagate_cancellation=True)
         return response
 
     async def _invoke_llm(

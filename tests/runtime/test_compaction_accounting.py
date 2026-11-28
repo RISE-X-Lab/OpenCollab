@@ -8,6 +8,7 @@ import json
 
 import pytest
 
+from opencollab import OpenCollab
 from opencollab.adapters.llm.types import LLMResponse, Usage
 from opencollab.adapters.trace import Tracer
 from opencollab.bootstrap import build_session
@@ -130,6 +131,41 @@ def test_successful_summary_cache_reuse_charges_once(local_environment_factory):
     asyncio.run(scenario())
     assert [call["summary"] for call in model.calls] == [True, False]
     assert session.used_tokens == 7_610
+
+async def test_autosave_keeps_settled_summary_usage_before_answer_starts(local_environment_factory, tmp_path):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class HeldAnswer(AccountingModel):
+        async def complete(self, messages, tools=None, **kwargs):
+            response = await super().complete(messages, tools, **kwargs)
+            if not self.calls[-1]["summary"]:
+                started.set()
+                await release.wait()
+            return response
+
+    path = tmp_path / "summary.json"
+    model = HeldAnswer()
+    session = build_session(
+        env=local_environment_factory(), agent=Agent(name="inventory", system_prompt="Count the inventory."),
+        llm=model, auto_save_path=str(path), max_budget_tokens=20_000,
+    )
+    session.messages = history()
+    session.save(str(path))
+    task = asyncio.create_task(session.run_loop())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        assert session.used_tokens == 7_600
+        saved = OpenCollab.read_session_snapshot(path)["session_state"]
+        assert (saved["used_tokens"], saved["context_tokens"]) == (7_600, 7_598)
+    finally:
+        release.set()
+        answer = await asyncio.wait_for(task, 5)
+        await session.aclose()
+
+    assert answer == "answer"
+    assert [call["summary"] for call in model.calls] == [True, False]
+    assert OpenCollab.read_session_snapshot(path)["session_state"]["used_tokens"] == 7_610
 
 def test_summary_overspend_stops_before_an_answer_request(local_environment_factory):
     model = AccountingModel(summary_tokens=40_000)

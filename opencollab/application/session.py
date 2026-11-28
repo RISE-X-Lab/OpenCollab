@@ -154,7 +154,7 @@ class Session:
         # runtime was built with.
         self.tracer = self._tracer
         self._auto_save_subscriber = runtime.auto_save_subscriber
-        self.runner.late_provider_usage_checkpoint = self.enqueue_auto_save
+        self.runner.provider_usage_checkpoint = self.enqueue_auto_save
         self._owns_llm = runtime.owns_llm
         self._shared_llm_ownership: _SharedLLMOwnership | None = None
         self._llm_closed = False

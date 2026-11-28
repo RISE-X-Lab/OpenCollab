@@ -369,8 +369,8 @@ class _CompletionUsageAccounting:
     def record_late(self) -> None:
         if self._settlements:
             self.runner._late_provider_usage += (self.tokens,)
-            if self.runner.late_provider_usage_checkpoint is not None:
-                self.runner.late_provider_usage_checkpoint()
+            if self.runner.provider_usage_checkpoint is not None:
+                self.runner.provider_usage_checkpoint()
 
     def _charge(self, tokens: int) -> None:
         self.runner._charge_completion_tokens(tokens)

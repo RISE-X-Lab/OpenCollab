@@ -193,7 +193,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         # They count against the budget but never enter a later turn's history.
         self._late_provider_usage: tuple[int, ...] = ()
         # The session supplies its owned persistence queue after adopting this runner.
-        self.late_provider_usage_checkpoint: Callable[[], object] | None = None
+        self.provider_usage_checkpoint: Callable[[], asyncio.Task[None] | None] | None = None
         self._on_completion_tokens: Callable[[int], None] | None = None
 
     def reset_runtime_for_user_turn(self) -> None:
