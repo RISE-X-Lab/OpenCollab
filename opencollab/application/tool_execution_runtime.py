@@ -327,6 +327,9 @@ class ToolExecutionRuntimeMixin:
         await self._cleanup_timed_out_execution(task)
 
     async def _cleanup_timed_out_execution(self, task: asyncio.Task[Any]) -> tuple[bool, str | None, str | None]:
+        owner = asyncio.current_task()
+        assert owner is not None
+        self._track_pending_cleanup(owner)
         task.cancel()
         cleanup_error = None
         if await self._wait_task(task, self._cancellation_cleanup_timeout):
@@ -350,10 +353,19 @@ class ToolExecutionRuntimeMixin:
             consume_task_result(cleanup_task)
 
     async def _wait_task(self, task: asyncio.Task[Any], timeout: float) -> bool:
-        done, _pending = await asyncio.wait({task}, timeout=timeout)
-        if done:
-            consume_task_result(task)
-        return bool(done)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not task.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            try:
+                await asyncio.wait({task}, timeout=remaining)
+            except asyncio.CancelledError:
+                # The outer runtime can stop waiting before this cleanup deadline.
+                pass
+        consume_task_result(task)
+        return True
 
     def _track_pending_cleanup(self, task: asyncio.Task[Any]) -> None:
         if task.done() or task in self._pending_cleanup_tasks:

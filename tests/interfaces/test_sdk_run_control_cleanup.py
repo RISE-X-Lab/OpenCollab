@@ -8,6 +8,7 @@ import threading
 import pytest
 
 from opencollab import OpenCollab, RunControl, RunError
+from opencollab.adapters.env import LocalEnvironment
 from opencollab.adapters.storage import SessionStore
 from opencollab.bootstrap import agent_runtime, build_session, container, load_session
 from opencollab.domain.agent import Agent
@@ -95,6 +96,63 @@ async def test_cleanup_event_follows_real_tool_finally(tmp_path, monkeypatch, de
     assert completed[0][0].data["pending_provider_requests"] == 0
     await sessions[0].aclose()
     assert len([event for event, *_ in events if event.type == "cleanup_completed"]) == 1
+
+
+async def test_cleanup_event_follows_environment_abort(tmp_path):
+    tool_started, tool_release, tool_finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    abort_started, abort_release, abort_finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    cleanup_reported = asyncio.Event()
+    observed = []
+
+    class Environment(LocalEnvironment):
+        async def abort(self):
+            abort_started.set()
+            await abort_release.wait()
+            await super().abort()
+            abort_finished.set()
+
+    class Tool(FakeTool):
+        async def execute_with_runtime(self, args, runtime):
+            tool_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                while not tool_release.is_set():
+                    try:
+                        await tool_release.wait()
+                    except asyncio.CancelledError:
+                        continue
+                tool_finished.set()
+
+    def observe(event):
+        if event.type == "cleanup_completed":
+            observed.append((tool_finished.is_set(), abort_finished.is_set()))
+            cleanup_reported.set()
+
+    environment = Environment(str(tmp_path))
+    model = Model([llm_response(tool_calls=[tool_call(name="cleanup_tool", arguments="{}")])])
+    owner = asyncio.create_task(OpenCollab(tmp_path, model="fixture", environment=environment).agent2(
+        "run the tool", system_prompt="sys", tools=[Tool("cleanup_tool")], llm=model,
+        trace=False, timeout=0.15, cleanup_timeout=0.01,
+        run_control=RunControl(on_event=observe, tool_cancellation_cleanup_timeout=0.01),
+    ))
+    try:
+        await asyncio.wait_for(tool_started.wait(), 1)
+        await asyncio.wait_for(abort_started.wait(), 1)
+        with pytest.raises(RunError, match="quiescent terminal state"):
+            await asyncio.wait_for(asyncio.shield(owner), 1)
+        tool_release.set()
+        await asyncio.wait_for(tool_finished.wait(), 1)
+        assert not cleanup_reported.is_set()
+    finally:
+        tool_release.set()
+        abort_release.set()
+        await asyncio.gather(owner, return_exceptions=True)
+        await asyncio.wait_for(abort_finished.wait(), 1)
+        await environment.cleanup()
+
+    await asyncio.wait_for(cleanup_reported.wait(), 1)
+    assert observed == [(True, True)]
 
 
 async def test_failed_owned_provider_close_retains_error_without_cleanup_event(tmp_path, monkeypatch):
