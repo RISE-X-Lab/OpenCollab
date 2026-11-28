@@ -146,6 +146,14 @@ async def _quiesce_workflow_context(
     quiesced = await _wait_for_context_cleanup(ctx, timeout=timeout)
     return quiesced, abort_succeeded and quiesced and _session_persistence_succeeded(ctx)
 
+async def _close_workflow_sessions(ctx: WorkflowContext) -> bool:
+    # Candidate sessions remain in the run's evidence after their owner closes them.
+    sessions = (session for session in ctx.sessions if id(session) not in ctx._candidate_owned_session_ids)
+    closed = await close_session_resources(sessions, timeout=None)
+    if ctx._deferred_candidate_cleanups:
+        await asyncio.gather(*ctx._deferred_candidate_cleanups, return_exceptions=True)
+    return closed and not ctx._candidate_session_close_failed
+
 async def _quiesce_and_finalize_workflow_context(
     ctx: WorkflowContext,
     *,
@@ -170,7 +178,7 @@ async def _quiesce_and_finalize_workflow_context(
 
     # After the sessions are closed, never before: removing a worktree an agent
     # still holds would take the tree out from under a live tool call.
-    close_owner = asyncio.create_task(close_session_resources(ctx.sessions, timeout=None))
+    close_owner = asyncio.create_task(_close_workflow_sessions(ctx))
     try:
         done, _ = await asyncio.wait({close_owner}, timeout=timeout)
     except BaseException:
@@ -196,7 +204,7 @@ def _defer_workspace_release(
     async def release_after_close() -> None:
         if close_owner is None:
             await ctx.wait_for_pending_cleanup()
-            await close_session_resources(ctx.sessions, timeout=None)
+            await _close_workflow_sessions(ctx)
         else:
             await close_owner
         await ctx.wait_for_pending_cleanup()

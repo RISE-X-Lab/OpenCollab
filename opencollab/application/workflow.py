@@ -196,6 +196,10 @@ class WorkflowContext(
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._task_semaphore = asyncio.Semaphore(task_concurrency)
         self._sessions: list[Any] = []
+        self._candidate_owned_session_ids: set[int] = set()
+        self._candidate_session_close_failed = False
+        self._candidate_cleanup_timeout: float | None = None
+        self._deferred_candidate_cleanups: set[asyncio.Task[None]] = set()
         # Attribute later agents to the most recently declared workflow phase.
         self._phase_title: str | None = None
         self.budget = WorkflowBudget(budget_total, self._sessions)

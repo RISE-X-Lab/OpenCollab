@@ -161,6 +161,7 @@ async def run_workflow(
             deadline_margin_seconds=deadline_margin_seconds,
         )
         ctx._cleanup_environment = cleanup_environment
+        ctx._candidate_cleanup_timeout = cleanup_timeout
         ctx._budget_escape_state.allowed = allow_budget_escape
     except BaseException as exc:
         close_failure = _close_tracer_capture(tracer) if owns_tracer else None

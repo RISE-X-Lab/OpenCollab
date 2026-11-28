@@ -11,9 +11,9 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from opencollab.application._session_run_shared import _BUDGET_EXCEEDED_PREFIX, _REQUEST_BUDGET_REFUSAL_PREFIX
-from opencollab.application.async_timeout import CallerTimeoutError, await_owned_operation
+from opencollab.application.async_timeout import CallerTimeoutError, await_owned_operation, consume_task_result
 from opencollab.application.exception_notes import add_exception_note
-from opencollab.application.session_lifecycle import _budget_replay_output_before
+from opencollab.application.session_lifecycle import _budget_replay_output_before, close_session_resources
 from opencollab.application.workflow_budget import _BudgetLease
 from opencollab.domain.session import SessionPhase
 
@@ -140,7 +140,6 @@ class _CandidateWorkflowSessionFactory:
         self._factory = factory
         self._environment = environment
         self._isolated_environments: list[tuple[Any, Any]] = []
-        self._isolated_sessions: list[Any] = []
 
     def model_request_window(self) -> tuple[float | None, float] | None:
         read = getattr(self._factory, "model_request_window", None)
@@ -195,52 +194,17 @@ class _CandidateWorkflowSessionFactory:
         environment = kwargs.get("env")
         if environment is None:
             environment = self._environment
-        session = self._factory.build_workflow_session(**{**kwargs, "env": environment})
-        if any(
-            owner is self._environment and environment is isolated
-            for owner, isolated in self._isolated_environments
-        ):
-            self._isolated_sessions.append(session)
-        return session
+        return self._factory.build_workflow_session(**{**kwargs, "env": environment})
 
     async def release_isolated_envs(self, *, environment: Any | None = None) -> None:
         owner = self._environment if environment is None else environment
         if not any(source is owner for source, _isolated in self._isolated_environments):
             return
-        errors: list[Exception] = []
-        sessions = self._isolated_sessions if owner is self._environment else []
-        for session in sessions:
-            close = getattr(session, "aclose", None)
-            if callable(close):
-                try:
-                    await close()
-                except Exception as exc:
-                    errors.append(exc)
-        active = any(
-            not task.done()
-            for session in sessions
-            for task in getattr(session, "pending_cleanup_tasks", ())
-            if isinstance(task, asyncio.Future)
-        )
-        if active:
-            errors.append(RuntimeError("isolated session retains active cleanup"))
-        else:
-            release = getattr(self._factory, "release_isolated_envs", None)
-            try:
-                if not callable(release) or not _accepts_environment(release):
-                    raise TypeError("candidate isolation requires environment-scoped release")
-                await release(environment=owner)
-            except Exception as exc:
-                errors.append(exc)
-            else:
-                self._isolated_environments = [
-                    pair for pair in self._isolated_environments if pair[0] is not owner
-                ]
-                if owner is self._environment:
-                    self._isolated_sessions.clear()
-        if errors:
-            detail = "; ".join(f"{type(error).__name__}: {error}" for error in errors)
-            raise RuntimeError(f"candidate isolation cleanup failed: {detail}") from errors[0]
+        release = getattr(self._factory, "release_isolated_envs", None)
+        if not callable(release) or not _accepts_environment(release):
+            raise TypeError("candidate isolation requires environment-scoped release")
+        await release(environment=owner)
+        self._isolated_environments = [pair for pair in self._isolated_environments if pair[0] is not owner]
 
     async def execute_verification(
         self,
@@ -607,11 +571,54 @@ class WorkflowCandidatesMixin:
                 failure = exc
             finally:
                 cleanup_quiesced = child is None
+                deferred = False
+
+                def release_child_scope() -> None:
+                    if child is not None:
+                        child._workflow_imports = None
+                    imports.close()
+                    if budget_lease is not None:
+                        self.budget.release(budget_lease)
+
+                async def wait_owned(owner: Awaitable[Any]) -> None:
+                    nonlocal failure
+                    try:
+                        await await_owned_operation(owner, propagate_cancellation=True)
+                    except asyncio.CancelledError as exc:
+                        if failure is None:
+                            failure = exc
+
                 try:
                     if child is not None:
+                        recovery_required = preserve_lease
+                        assert budget_lease is not None
+
                         async def finish_child() -> None:
-                            await child.wait_for_pending_cleanup()
-                            await child.release_isolated_workspaces()
+                            try:
+                                closed = await close_owner
+                                self._candidate_session_close_failed |= not closed
+                                await child.wait_for_pending_cleanup()
+                                await _wait_for_candidate_cleanup(budget_lease)
+                                try:
+                                    await child.release_isolated_workspaces()
+                                except Exception as exc:
+                                    errors.append(exc)
+                                if errors:
+                                    detail = "; ".join(f"{type(error).__name__}: {error}" for error in errors)
+                                    raise RuntimeError(f"candidate workflow cleanup failed: {detail}") from errors[0]
+                            finally:
+                                if deferred:
+                                    try:
+                                        if (
+                                            not child.pending_cleanup_tasks
+                                            and not child._factory.has_pending_isolated_cleanup
+                                        ):
+                                            if not recovery_required:
+                                                await lease.cleanup()
+                                            elif callable(inspect.getattr_static(lease, "close_execution", None)):
+                                                await lease.close_execution()
+                                    finally:
+                                        release_child_scope()
 
                         try:
                             if isinstance(failure, asyncio.CancelledError):
@@ -620,16 +627,28 @@ class WorkflowCandidatesMixin:
                                 for active in tuple(child._active_call_tasks):
                                     if active is not current:
                                         active.cancel()
+                            await wait_owned(child.wait_for_pending_cleanup())
+                            sessions = child.sessions
+                            self._candidate_owned_session_ids.update(map(id, sessions))
+                            errors: list[BaseException] = []
+                            close_owner = asyncio.create_task(close_session_resources(
+                                sessions, timeout=None, errors=errors,
+                            ))
+                            timeout = self._candidate_cleanup_timeout
+                            if timeout is not None:
+                                await wait_owned(asyncio.wait({close_owner}, timeout=timeout))
+                                deferred = not close_owner.done()
                             cleanup = asyncio.create_task(finish_child())
-                            try:
-                                await await_owned_operation(cleanup, propagate_cancellation=True)
-                            except asyncio.CancelledError as exc:
-                                if failure is None:
-                                    failure = exc
-                                if cleanup.cancelled():
-                                    raise RuntimeError("candidate workflow cleanup was cancelled") from exc
-                                # Report cleanup failures through the normal retention path.
-                                cleanup.result()
+                            if deferred:
+                                preserve_lease = True
+                                self._candidate_session_close_failed = True
+                                self._deferred_candidate_cleanups.add(cleanup)
+                                cleanup.add_done_callback(consume_task_result)
+                                raise TimeoutError("candidate workflow cleanup exceeded its deadline")
+                            await wait_owned(cleanup)
+                            if cleanup.cancelled():
+                                raise RuntimeError("candidate workflow cleanup was cancelled")
+                            cleanup.result()
                             cleanup_quiesced = True
                         except Exception as exc:
                             detail = f"{type(exc).__name__}: {exc}"
@@ -651,7 +670,7 @@ class WorkflowCandidatesMixin:
                                     **agent_failure,
                                     "label": f"{label}/{agent_failure.get('label', 'agent')}"[:240],
                                 })
-                    if budget_lease is not None:
+                    if budget_lease is not None and not deferred:
                         pending = [task for task in budget_lease.pending_tasks or () if not task.done()]
                         if pending:
                             await asyncio.gather(*pending, return_exceptions=True)
@@ -660,11 +679,8 @@ class WorkflowCandidatesMixin:
                             getattr(child._factory, "has_pending_isolated_cleanup", False)
                         )
                 finally:
-                    if child is not None:
-                        child._workflow_imports = None
-                    imports.close()
-                    if budget_lease is not None:
-                        self.budget.release(budget_lease)
+                    if not deferred:
+                        release_child_scope()
             return await self._finish_candidate_run(
                 lease, candidate, failure, label=label, preserve_lease=preserve_lease,
                 cleanup_quiesced=cleanup_quiesced,
