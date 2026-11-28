@@ -52,29 +52,35 @@ async def execute(candidate, samples, workspace):
     return json.loads(stdout)
 
 
-@pytest.mark.parametrize("consume_fields", [False, True])
-async def test_reconstruct_evaluator_cannot_rewrite_observed_examples(tmp_path: Path, consume_fields: bool) -> None:
+@pytest.mark.parametrize("consumer", ["none", "evaluator", "observer"])
+async def test_reconstruct_callbacks_cannot_rewrite_observed_examples(tmp_path: Path, consumer: str) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     subprocess.run(["git", "init", "-q", str(workspace)], check=True)
     observed = []
+    analytics = []
     original = [{"items": [1, 3]}, {"items": [3, 5]}]
+
+    def on_example(row, output, source):
+        items = row.pop("items") if consumer == "observer" else row["items"]
+        total = output.pop("total") if consumer == "observer" else output["total"]
+        analytics.append({"items": items, "total": total, "source": source})
 
     async def evaluate(candidate, inputs):
         # The subprocess takes positional item lists. Consume the input field to
         # separate it from request metadata while building batch arguments.
         samples = [
-            row.pop("items", []) if consume_fields else row.get("items", [])
+            row.pop("items", []) if consumer == "evaluator" else row.get("items", [])
             for row in inputs
         ]
         outputs = await execute(candidate, samples, workspace)
         observed.append(outputs)
-        return [{"ok": True, "output": output} for output in outputs]
+        return [{"ok": True, "output": {"total": output}} for output in outputs]
 
     task = ReconstructionTask(
         input_type="object", input_constraints="The items field is a list of integers.",
-        function_name="solve", workspace=workspace, oracle=lambda row: sum(row["items"]),
-        evaluate=evaluate, random_inputs=lambda count, exclude: original,
+        function_name="solve", workspace=workspace, oracle=lambda row: {"total": sum(row["items"])},
+        evaluate=evaluate, random_inputs=lambda count, exclude: original, on_example=on_example,
         tools=builtin_tools("file_write"),
     )
     result = await OpenCollab(workspace, model="scripted-local-model").workflow(
@@ -86,9 +92,10 @@ async def test_reconstruct_evaluator_cannot_rewrite_observed_examples(tmp_path: 
     assert delivered.read_text(encoding="utf-8") == SOURCE
     held_out = await execute(delivered, [[7, 11]], workspace)
     print(json.dumps({
-        "consume_fields": consume_fields,
+        "consumer": consumer,
         "status": result.status,
         "examples": result.output["examples"],
+        "analytics": analytics,
         "promotions": result.output["promotions"],
         "score": result.output["final_score"],
         "evaluations": observed,
@@ -96,6 +103,13 @@ async def test_reconstruct_evaluator_cannot_rewrite_observed_examples(tmp_path: 
     }))
     assert held_out == [18]
     assert observed == [[4, 8], [4, 8]]
-    assert result.output["examples"] == [[original[0], 4, "random"], [original[1], 8, "random"]]
+    assert analytics == [
+        {"items": [1, 3], "total": 4, "source": "random"},
+        {"items": [3, 5], "total": 8, "source": "random"},
+    ]
+    assert result.output["examples"] == [
+        [original[0], {"total": 4}, "random"],
+        [original[1], {"total": 8}, "random"],
+    ]
     assert result.output["promotions"] == 1
     assert result.output["final_score"] == 0.997

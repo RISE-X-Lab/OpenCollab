@@ -136,8 +136,8 @@ class ReconstructionTask:
     ``tools`` are handed to every coding session.
     ``random_inputs(k, exclude)`` draws fresh inputs from a source
     independent of the agent (the benchmark's generator); it is required
-    when ``random_share`` is positive. ``on_example`` is told about every
-    observed example and its source (``agent`` or ``random``). ``kind``,
+    when ``random_share`` is positive. ``on_example`` receives detached input
+    and output values for every observed example and its source. ``kind``,
     ``lo``, ``hi`` and ``is_float`` describe the input for the coverage gate
     and the domain check (kinds: list, two_lists, int, pair, string, points).
     """
@@ -403,7 +403,7 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             examples.append((inp, out))
             sources.append(source)
             if task.on_example is not None:
-                task.on_example(inp, out, source)
+                task.on_example(deepcopy(inp), deepcopy(out), source)
 
     async def failures(path: Path | None) -> list[str]:
         if path is None or not path.is_file():
