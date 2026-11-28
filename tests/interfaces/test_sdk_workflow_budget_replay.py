@@ -110,6 +110,9 @@ async def _wait(event):
         ("anthropic", "completed_prefix", 100, [32, 128], "completed", "Useful", [6000, 5992]),
         ("chat_sse", "reasoning_complete", 100, [32, 128], "stopped", "Useful partial", [6000, 5992]),
         ("chat_sse", "partial", 100, [32, 128], "stopped", "More useful partial", [6000, 6096]),
+        ("chat_sse", "shorter_divergent", 100, [32, 128], "stopped", "Useful partial", [6000, 6096]),
+        ("chat_sse", "longer_divergent", 100, [32, 128], "stopped",
+         "Report issues in the contribution guide.", [6000, 6096]),
     ],
 )
 async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
@@ -231,6 +234,11 @@ async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
                 finish_reason = "length"
                 content, inputs, outputs = "More useful partial", review_inputs, limit
                 reasoning = content
+            elif outcome in {"shorter_divergent", "longer_divergent"}:
+                finish_reason = "length"
+                content = "The" if outcome == "shorter_divergent" else "Report issues in the contribution guide."
+                inputs, outputs = review_inputs, limit
+                reasoning = "I will review the materials before reporting the remaining issues."
             else:
                 content, inputs, outputs = "Review complete", 5990, 24
         return _completion(request, body, protocol, content, reasoning, finish_reason, inputs, outputs)
@@ -306,6 +314,7 @@ async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
         outcome in output_parameter_errors
         or outcome.startswith(("reasoning", "decoded_context"))
         or outcome.endswith("prefix")
+        or outcome in {"complete", "shorter_divergent", "longer_divergent"}
     ):
         assert assistant_history == ([output] if output is not None else [])
         ledger_rows = [json.loads(line) for line in ledger.read_text().splitlines()]
@@ -323,12 +332,16 @@ async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
         discarded = [row for row in completions if row["payload"].get("reasoning") == REASONING]
         assert len(discarded) == 1
         assert discarded[0]["payload"]["purpose"] == "budget_recovery"
-    if outcome in {"decoded_context", "clipped_prefix", "clipped_padded_prefix"}:
+    if outcome in {
+        "decoded_context", "clipped_prefix", "clipped_padded_prefix", "shorter_divergent", "longer_divergent",
+    }:
         [discarded] = [row for row in completions if row["payload"].get("purpose") == "budget_recovery"]
         assert (discarded["payload"]["finish_reason"], discarded["payload"]["content"]) == {
             "decoded_context": ("model_context_window_exceeded", "Review introduction"),
             "clipped_prefix": ("max_tokens", "Useful"),
             "clipped_padded_prefix": ("max_tokens", "\nUseful  "),
+            "shorter_divergent": ("length", "The"),
+            "longer_divergent": ("length", "Useful partial"),
         }[outcome]
     if outcome == "filtered":
         assert row.reason == "provider filtered the output"

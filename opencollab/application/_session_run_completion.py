@@ -935,9 +935,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
                     len(replacement_text) > len(original_text) and replacement_text.startswith(original_text)
                 )
             elif replacement.finish_reason in _OUTPUT_LIMIT_REASONS:
-                replacement_has_text = replacement_has_text and not (
-                    len(replacement_text) < len(original_text) and original_text.startswith(replacement_text)
-                )
+                replacement_has_text = replacement_has_text and len(replacement_text) >= len(original_text)
         replacement_has_action = (
             replacement.tool_calls and replacement.finish_reason not in _INCOMPLETE_RESPONSE_REASONS
         )
