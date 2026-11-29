@@ -5,6 +5,8 @@ from __future__ import annotations
 import shlex
 from collections.abc import Sequence
 
+_RAW_ATTRIBUTES = "-text -eol -filter -ident -working-tree-encoding"
+
 
 def _git_command_and_config_guard(*, allow_core_worktree: bool = False) -> tuple[str, str]:
     """Share existing repository configuration restrictions with Git tools."""

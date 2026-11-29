@@ -1,0 +1,321 @@
+from __future__ import annotations
+
+import shlex
+from pathlib import Path
+
+import pytest
+
+from opencollab import OpenCollab
+from opencollab.adapters.env import LocalEnvironment, WorktreeEnvironment
+from opencollab.adapters.worktree_pool import WorktreePool
+from opencollab.application.workflow_candidates import CandidateAdoptionRecoveryError, CandidateWorkspaceTrackingError
+from opencollab.patches import patch_paths
+from tests.workflows.test_workflow_candidate_workspace import _git
+
+_TEXT = "original value\n" + "".join(f"unchanged line {index}\n" for index in range(10)) + "original tail\n"
+
+
+def _exact(repo: Path, path: str) -> bool:
+    for part in Path(path).parts:
+        if not repo.is_dir() or part not in {entry.name for entry in repo.iterdir()}:
+            return False
+        repo /= part
+    return True
+
+
+def _repository(
+    tmp_path: Path, name: str, content: bytes, *, ignored: str = "", symlink: bool = False, crlf: bool = False,
+) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-qb", "main")
+    _git(repo, "config", "user.name", "Fixture")
+    _git(repo, "config", "user.email", "fixture@example.invalid")
+    source = repo / name
+    source.parent.mkdir(exist_ok=True, parents=True)
+    if symlink:
+        source.symlink_to("missing.txt")
+    else:
+        source.write_bytes(content)
+    (repo / ".gitignore").write_text(f"/{ignored}\n" if ignored else "")
+    if crlf:
+        (repo / ".gitattributes").write_text("*.data text eol=crlf\n")
+    (repo / "inventory.txt").write_text("7\n")
+    (repo / "notes.txt").write_text("original notes\n")
+    _git(repo, "add", ".")
+    _git(repo, "add", "--force", "--", name)
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "Prepare case spelling fixture")
+    return repo
+
+
+@pytest.mark.parametrize("old,new,form", [
+    ("Record.txt", "record.txt", "pure"),
+    ("record.txt", "Record.txt", "pure"),
+    ("Record.txt", "record.txt", "edited"),
+    ("record.txt", "Record.txt", "edited"),
+    ("Record.txt", "record.txt", "ignored"),
+    ("record.txt", "Record.txt", "binary"),
+    ("Record.txt", "record.txt", "symlink"),
+    ("Inventory/Inner/Record.txt", "inventory/inner/RECORD.txt", "directory"),
+    ("Inventory/Inner/Record.txt", "inventory/inner/RECORD.txt", "preserved"),
+    ("Inventory.data", "inventory.data", "crlf"),
+])
+async def test_candidate_adopts_exact_case_spelling(tmp_path, old, new, form):
+    original = bytes(range(256)) if form == "binary" else _TEXT.encode()
+    if form == "crlf":
+        original = original.replace(b"\n", b"\r\n")
+    repo = _repository(tmp_path, old, original, ignored=new if form == "ignored" else "",
+                       symlink=form == "symlink", crlf=form == "crlf")
+    case_insensitive = (repo / new).exists()
+    original_worktrees = _git(repo, "worktree", "list", "--porcelain")
+    (repo / "notes.txt").write_text("staged notes\n")
+    _git(repo, "add", "notes.txt")
+    (repo / "notes.txt").write_text("unstaged notes\n")
+    index = (repo / ".git/index").read_bytes()
+    nested = form in {"directory", "preserved"}
+    late_directory_file = str(Path(old).with_name("user draft.txt")) if nested else None
+    expected = (
+        original.replace(b"original value", b"candidate value") if nested or form in {"edited", "crlf"}
+        else original[::-1] if form == "binary" else original
+    )
+
+    async def edit(child, _inputs):
+        workspace = Path(child.workspace_root)
+        if nested:
+            (workspace / "Inventory").rename(workspace / "inventory")
+            (workspace / "inventory/Inner").rename(workspace / "inventory/inner")
+            (workspace / "inventory/inner/Record.txt").rename(workspace / new)
+        elif form == "ignored" and case_insensitive:
+            (workspace / old).rename(workspace / new)
+        else:
+            _git(workspace, "mv", "--", old, new)
+        if form != "symlink":
+            (workspace / new).write_bytes(expected)
+        (workspace / "inventory.txt").write_text("42\n")
+        return "candidate verified"
+
+    async def run(ctx, inputs):
+        candidate = await ctx.candidate_workflow(edit, inputs, label="case spelling")
+        assert candidate.output == "candidate verified", candidate.lifecycle_errors
+        assert {old, new} <= set(patch_paths(candidate.effective_diff))
+        if form == "edited":
+            (repo / old).write_text(_TEXT.replace("original tail", "user tail"))
+        if late_directory_file:
+            (repo / late_directory_file).write_text("late user file\n")
+        await ctx.adopt_candidate(candidate, preserve_paths=[late_directory_file] if form == "preserved" else ())
+        return candidate.output
+
+    result = await OpenCollab(repo, model="offline").workflow(
+        run, trace=False, limit_mode="explicit", budget=10_000, timeout=120,
+    )
+    if form == "preserved" and case_insensitive:
+        assert isinstance(result.error, ValueError)
+        assert "overlaps a preserved path" in str(result.error)
+        assert _exact(repo, old) and not _exact(repo, new)
+        assert (repo / old).read_bytes() == original
+        assert (repo / "inventory.txt").read_text() == "7\n"
+        assert (repo / late_directory_file).read_text() == "late user file\n"
+        assert (repo / ".git/index").read_bytes() == index
+        assert _git(repo, "worktree", "list", "--porcelain") == original_worktrees
+        return
+    assert result.ok, (result.error, getattr(result.error, "__cause__", None))
+    assert _exact(repo, new) and not _exact(repo, old)
+    assert (repo / "inventory.txt").read_text() == "42\n"
+    assert (repo / "notes.txt").read_text() == "unstaged notes\n"
+    assert _git(repo, "show", ":notes.txt") == "staged notes\n"
+    assert (repo / ".git/index").read_bytes() == index
+    assert _git(repo, "worktree", "list", "--porcelain") == original_worktrees
+    if form == "symlink":
+        assert (repo / new).readlink() == Path("missing.txt")
+    elif form == "edited":
+        assert (repo / new).read_bytes() == expected.replace(b"original tail", b"user tail")
+    else:
+        assert (repo / new).read_bytes() == expected
+    if late_directory_file:
+        user_file = (repo / new).with_name("user draft.txt") if case_insensitive else repo / late_directory_file
+        assert user_file.read_text() == "late user file\n"
+
+
+class _SwitchAfterRename(LocalEnvironment):
+    def __init__(self, repo: Path, destination: str, edit: bool):
+        super().__init__(str(repo))
+        self.repo = repo
+        self.destination = destination
+        self.edit = edit
+        self.switched = False
+        self.caller_index: bytes | None = None
+
+    async def exec_cmd(self, command, timeout=120.0, **kwargs):
+        read_revision = f"git -C {shlex.quote(str(self.repo))} rev-parse --verify HEAD"
+        if command == read_revision and not self.switched and _exact(self.repo, self.destination):
+            _git(self.repo, "switch", "-q", "other")
+            (self.repo / "independent.txt").write_text("keep user work\n")
+            if self.edit:
+                (self.repo / self.destination).write_text("late independent edit\n")
+            self.switched = True
+            self.caller_index = (self.repo / ".git/index").read_bytes()
+        return await super().exec_cmd(command, timeout, **kwargs)
+
+
+@pytest.mark.parametrize("old,new,edit", [
+    ("Record.txt", "record.txt", False),
+    ("record.txt", "Record.txt", False),
+    ("Inventory/Record.txt", "inventory/RECORD.txt", False),
+    ("Record.txt", "record.txt", True),
+])
+async def test_case_rename_recovery_after_source_revision_change(tmp_path, old, new, edit):
+    repo = _repository(tmp_path, old, _TEXT.encode())
+    if not (repo / new).exists():
+        pytest.skip("case-insensitive directory entries are required")
+    _git(repo, "switch", "-qc", "other")
+    (repo / "market.txt").write_text("11\n")
+    _git(repo, "add", "market.txt")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "Change market")
+    _git(repo, "switch", "-q", "main")
+    owner = _SwitchAfterRename(repo, new, edit)
+    worktrees = _git(repo, "worktree", "list", "--porcelain")
+    inode = (repo / old).stat().st_ino
+
+    async def modify(child, _inputs):
+        worktree = Path(child.workspace_root)
+        if "/" in old:
+            (worktree / "Inventory").rename(worktree / "inventory")
+            (worktree / "inventory/Record.txt").rename(worktree / new)
+        else:
+            _git(worktree, "mv", "--", old, new)
+        (worktree / "inventory.txt").write_text("42\n")
+        return "candidate verified"
+
+    async def run(ctx, inputs):
+        candidate = await ctx.candidate_workflow(modify, inputs, label="case spelling")
+        assert candidate.output == "candidate verified", candidate.lifecycle_errors
+        await ctx.adopt_candidate(candidate)
+
+    try:
+        with (repo / old).open("a") as original_handle:
+            result = await OpenCollab(repo, model="offline", environment=owner).workflow(
+                run, trace=False, limit_mode="explicit", budget=10_000, timeout=120,
+            )
+            assert owner.switched
+            assert _git(repo, "worktree", "list", "--porcelain").splitlines()[0] == worktrees.splitlines()[0]
+            assert _git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+            assert (repo / ".git/index").read_bytes() == owner.caller_index
+            assert (repo / "inventory.txt").read_text() == "7\n"
+            assert (repo / "independent.txt").read_text() == "keep user work\n"
+            assert _git(repo, "branch", "--show-current").strip() == "other"
+            if edit:
+                assert isinstance(result.error, CandidateAdoptionRecoveryError)
+                assert (repo / new).read_text() == "late independent edit\n"
+            else:
+                assert isinstance(result.error, CandidateWorkspaceTrackingError), result.error
+                assert _exact(repo, old) and not _exact(repo, new)
+                assert (repo / old).stat().st_ino == inode
+                original_handle.write("write after rollback\n")
+                original_handle.flush()
+                assert (repo / old).read_text() == _TEXT + "write after rollback\n"
+    finally:
+        await owner.cleanup()
+
+
+class _LostRenameResult(LocalEnvironment):
+    def __init__(self, repo: Path, destination: str):
+        super().__init__(str(repo))
+        self.repo = repo
+        self.destination = destination
+        self.lost_result = False
+
+    async def exec_cmd(self, command, timeout=120.0, **kwargs):
+        result = await super().exec_cmd(command, timeout, **kwargs)
+        if (
+            'mv -f -- "$source" "$target"' in command and result.returncode == 0
+            and not self.lost_result and _exact(self.repo, self.destination)
+        ):
+            self.lost_result = True
+            raise RuntimeError("rename response lost")
+        return result
+
+
+async def test_case_rename_recovers_when_command_result_is_lost(tmp_path):
+    old, new = "Record.txt", "record.txt"
+    repo = _repository(tmp_path, old, _TEXT.encode())
+    if not (repo / new).exists():
+        pytest.skip("case-insensitive directory entries are required")
+    owner = _LostRenameResult(repo, new)
+    index = (repo / ".git/index").read_bytes()
+    original_worktrees = _git(repo, "worktree", "list", "--porcelain")
+    inode = (repo / old).stat().st_ino
+
+    async def edit(child, _inputs):
+        worktree = Path(child.workspace_root)
+        _git(worktree, "mv", "--", old, new)
+        (worktree / "inventory.txt").write_text("42\n")
+        return "candidate verified"
+
+    async def run(ctx, inputs):
+        candidate = await ctx.candidate_workflow(edit, inputs, label="case spelling")
+        assert candidate.output == "candidate verified", candidate.lifecycle_errors
+        await ctx.adopt_candidate(candidate)
+
+    try:
+        result = await OpenCollab(repo, model="offline", environment=owner).workflow(
+            run, trace=False, limit_mode="explicit", budget=10_000, timeout=120,
+        )
+        assert owner.lost_result
+        assert result.status == "failed"
+        assert str(result.error) == "rename response lost"
+        assert _exact(repo, old) and not _exact(repo, new)
+        assert (repo / old).stat().st_ino == inode
+        assert (repo / old).read_text() == _TEXT
+        assert (repo / "inventory.txt").read_text() == "7\n"
+        assert (repo / ".git/index").read_bytes() == index
+        assert _git(repo, "worktree", "list", "--porcelain") == original_worktrees
+    finally:
+        await owner.cleanup()
+
+
+async def test_worktree_captures_physical_case_rename(tmp_path):
+    old, new = "Record.data", "record.data"
+    original = _TEXT.encode().replace(b"\n", b"\r\n")
+    repo = _repository(tmp_path, old, original, crlf=True)
+    index = (repo / ".git/index").read_bytes()
+    environment = WorktreeEnvironment(str(repo), branch_name="case-spelling-capture")
+    await environment.setup()
+    try:
+        worktree = Path(environment.workspace)
+        _git(worktree, "mv", "--", old, new)
+        (worktree / new).write_bytes(original.replace(b"original value", b"candidate value"))
+        patch = await environment.get_diff()
+        assert {old, new} <= set(patch_paths(patch))
+        assert "+candidate value\r\n" in patch
+        assert _exact(worktree, new) and not _exact(worktree, old)
+        assert _exact(repo, old) and (repo / old).read_bytes() == original
+        assert (repo / ".git/index").read_bytes() == index
+    finally:
+        await environment.cleanup()
+    assert not worktree.exists()
+
+
+async def test_directory_copy_delivers_case_rename(tmp_path):
+    source = tmp_path / "plain"
+    source.mkdir()
+    old, new = "Record.txt", "record.txt"
+    (source / old).write_text(_TEXT)
+    (source / "inventory.txt").write_text("7\n")
+    pool = WorktreePool(str(source), use_worktrees=True, enable_adoption=True)
+    candidate = await pool.acquire("coder")
+    try:
+        worktree = Path(candidate.workspace)
+        (worktree / old).rename(worktree / new)
+        candidate_text = _TEXT.replace("original value", "candidate value")
+        (worktree / new).write_text(candidate_text)
+        (worktree / "inventory.txt").write_text("42\n")
+        patch = await candidate.get_diff()
+        assert {old, new} <= set(patch_paths(patch))
+        await pool.adopt(patch)
+        assert _exact(source, new) and not _exact(source, old)
+        assert (source / new).read_text() == candidate_text
+        assert (source / "inventory.txt").read_text() == "42\n"
+        assert not (source / ".git").exists()
+    finally:
+        await pool.release()
+    assert not worktree.exists()

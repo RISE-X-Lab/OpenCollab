@@ -37,7 +37,7 @@ identity() { stat -c '%d:%i' -- "$1" 2>/dev/null || stat -f '%d:%i' -- "$1" 2>/d
 
 
 async def _case_aliases(
-    environment: Any, workspace: str, pairs: Sequence[tuple[str, str]],
+    environment: Any, workspace: str, pairs: Sequence[tuple[str, str]], *, repository: bool = True,
 ) -> tuple[tuple[str, str], ...]:
     if not pairs:
         return ()
@@ -50,7 +50,7 @@ async def _case_aliases(
         'from=$(identity "$old") && to=$(identity "$new") || continue; '
         '''if [ "$from" = "$to" ]; then printf '%s\\0%s\\0' "$old" "$new"; fi; done'''
     )
-    async with _adoption_command(environment, workspace, script, repository=True) as command:
+    async with _adoption_command(environment, workspace, script, repository=repository) as command:
         listing = _complete(await environment.exec_cmd(command, timeout=120), "candidate case aliases")
     names = listing.removesuffix("\0").split("\0") if listing else ()
     return tuple(zip(names[::2], names[1::2]))
@@ -66,7 +66,7 @@ def _case_rename_pairs(old_names: Iterable[str], new_names: Iterable[str]) -> tu
 
 
 async def _find_case_renames(
-    environment: Any, workspace: str, git: str, *, base_revision: str | None = None,
+    environment: Any, workspace: str, git: str, *, base_revision: str | None = None, repository: bool = True,
 ) -> tuple[tuple[str, str], ...]:
     untracked = _complete(await environment.exec_cmd(
         f"{git} -c core.ignorecase=false ls-files --others -z", timeout=900,
@@ -91,12 +91,13 @@ async def _find_case_renames(
         environment,
         workspace,
         _case_rename_pairs(tracked, targets),
+        repository=repository,
     )
 
 
 @asynccontextmanager
 async def _case_rename_files(
-    environment: Any, workspace: str, pairs: Sequence[tuple[str, str]],
+    environment: Any, workspace: str, pairs: Sequence[tuple[str, str]], *, repository: bool = True,
 ) -> AsyncIterator[tuple[str, str] | None]:
     if not pairs:
         yield None
@@ -105,7 +106,7 @@ async def _case_rename_files(
         removed, added = [
             await files.enter_async_context(_patch_temporary(
                 environment, workspace, "".join(f"{path}\0" for path in dict.fromkeys(names)),
-                prefix=".candidate-case-paths-",
+                prefix=".candidate-case-paths-", repository=repository,
             ))
             for names in zip(*pairs)
         ]
@@ -113,9 +114,9 @@ async def _case_rename_files(
 
 
 async def _stage_case_renames(
-    environment: Any, workspace: str, git: str, pairs: Sequence[tuple[str, str]],
+    environment: Any, workspace: str, git: str, pairs: Sequence[tuple[str, str]], *, repository: bool = True,
 ) -> None:
-    async with _case_rename_files(environment, workspace, pairs) as names:
+    async with _case_rename_files(environment, workspace, pairs, repository=repository) as names:
         if names is not None:
             _complete(await environment.exec_cmd(
                 _stage_case_rename_command(git, names), timeout=900,

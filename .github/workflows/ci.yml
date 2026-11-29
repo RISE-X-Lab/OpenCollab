@@ -347,6 +347,11 @@ jobs:
           }
           assert totals == {"tests": 5, "skipped": 0, "failures": 0, "errors": 0}, totals
           PY
+      - name: Exercise candidate spelling on macOS
+        run: >-
+          uv run pytest -q -p no:cacheprovider
+          tests/workflows/test_candidate_case_spelling.py
+          tests/workflows/test_candidate_source_casepaths.py
 
   arcbench-checkers:
     name: ARC-Bench browser and SQLite fixtures

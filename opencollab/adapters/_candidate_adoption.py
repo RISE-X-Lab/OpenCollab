@@ -538,6 +538,7 @@ async def _adoption_transaction(
     replay: Callable[[str, str | None, str | None], Awaitable[None]],
     attributes_file: str | None = None,
     before_publication: Callable[[], Awaitable[None]] | None = None,
+    restore_spelling: Callable[[], Awaitable[None]] | None = None,
 ) -> AsyncIterator[None]:
     # Own a missing or non-directory ancestor too, so rollback also reverses
     # directory creation and file/directory replacements without following links.
@@ -763,6 +764,8 @@ each_store prune_store
                     receipt = _complete(await environment.exec_cmd(
                         command, timeout=900,
                     ), "candidate adoption recovery")
+                    if publication_started and restore_spelling is not None:
+                        await restore_spelling()
                     shell_overlapped = shell_commands is not None and (
                         active > 0 or last_started is not shell_commands.last_started
                     )
