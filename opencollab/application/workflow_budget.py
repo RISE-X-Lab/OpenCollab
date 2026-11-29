@@ -194,7 +194,8 @@ class WorkflowBudgetMixin:
             return await self._acquire_budget_lease(
                 cap, over_budget_ok=over_budget_ok, label=label,
             )
-        lease.total = min(lease.total, available)
+        # An explicitly capped call can use tokens returned while it was queued.
+        lease.total = min(lease.total if cap is None else cap, available)
         lease.reserved = lease.total
         return lease
 

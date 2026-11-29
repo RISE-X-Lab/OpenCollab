@@ -116,6 +116,42 @@ async def test_queued_budget_shrinks_without_taking_other_reservations(method):
         await ctx.wait_for_pending_cleanup()
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["agent", "agent_run"])
+@pytest.mark.parametrize(("first_spend", "review_grant"), [(12, 6000), (9000, 1000)])
+async def test_queued_explicit_cap_uses_released_workflow_budget(method, first_spend, review_grant):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def enter_first():
+        started.set()
+        await release.wait()
+
+    first = _DeferredTokenSession(tokens=first_spend, on_enter=enter_first)
+    factory = FakeFactory([first, FakeSession(tokens=5)])
+    ctx = WorkflowContext(factory, budget_total=10_000, max_concurrency=1)
+    run = getattr(ctx, method)
+    tasks = [asyncio.create_task(run("prepare", budget=9000))]
+
+    async def wait_for_review_reservation():
+        while ctx.tokens_remaining() != 0:
+            await asyncio.sleep(0)
+
+    try:
+        await asyncio.wait_for(started.wait(), MUST_SETTLE_SECONDS)
+        tasks.append(asyncio.create_task(run("review", budget=6000)))
+        await asyncio.wait_for(wait_for_review_reservation(), MUST_SETTLE_SECONDS)
+        assert len(factory.builds) == 1
+        first.land_spend()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), MUST_SETTLE_SECONDS)
+        assert [build["budget"] for build in factory.builds] == [9000, review_grant]
+        assert ctx.tokens_spent() == first_spend + 5
+        assert not ctx.budget._leases
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_queued_over_budget_call_claims_the_single_escape():
     started, release = asyncio.Event(), asyncio.Event()
 
