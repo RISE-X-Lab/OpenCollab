@@ -353,6 +353,7 @@ async def _verify_commands(ctx: Any, commands: Sequence[Any], seconds: float | N
         checks.append(row)
     return {
         "ok": bool(checks) and all(row["ok"] for row in checks),
-        "executed": bool(checks) and all(row["executed"] and not row.get("timed_out") for row in checks),
+        "executed": bool(checks) and all(row["executed"] for row in checks),
+        "timed_out": any(row.get("timed_out") for row in checks),
         "checks": checks,
     }

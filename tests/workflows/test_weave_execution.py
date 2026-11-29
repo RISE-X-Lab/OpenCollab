@@ -1020,7 +1020,8 @@ print("RESULT_OK")
     assert (tmp_path / "result.txt").read_text() == "correct\n"
     assert first.tokens == 24 and len(model.calls) == 4
     assert adapter.checks[1].executed and adapter.checks[1].repair_targets
-    assert not adapter.checks[-1].executed and not adapter.checks[-1].repair_targets
+    assert adapter.checks[-1].executed and not adapter.checks[-1].repair_targets
+    assert first.output["verification"]["executed"] is True
     row, = first.output["verification"]["report"]["checks"]
     assert row["executed"] and row["timed_out"] and row["reason"] == "verification command timed out"
 

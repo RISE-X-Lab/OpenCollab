@@ -72,6 +72,10 @@ class WeaveCheck:
     def passed(self) -> bool:
         return self.ok and self.executed
 
+    @property
+    def _completed(self) -> bool:
+        return self.executed and self.report.get("timed_out") is not True
+
 @dataclass
 class WeaveConfig:
     """Optional resource limits and scheduling ratios for a concrete invocation."""
@@ -506,7 +510,7 @@ class _WeaveRun:
         if "before_verification" not in row:
             row["before_verification"] = asdict(before)
         self.record_full_check(report)
-        if not report.executed:
+        if not report._completed:
             return report, stagnant
         advanced = self.adapter.improved(before, report)
         stagnant = 0 if advanced else stagnant + 1
@@ -526,7 +530,7 @@ class _WeaveRun:
             pending = rounds[-1]
             before = WeaveCheck(**pending.get("before_verification", self.state.data["verification"]))
             report, stagnant = await self.finish_repair(pending, before, stagnant)
-            if not report.executed:
+            if not report._completed:
                 return report, "environment_or_unverified"
         else:
             report = await self.full_check()
@@ -561,7 +565,7 @@ class _WeaveRun:
             )
             self.persist()
             report, stagnant = await self.finish_repair(row, report, stagnant)
-            if not report.executed:
+            if not report._completed:
                 return report, "environment_or_unverified"
             if report.passed:
                 stop = "passed"
@@ -642,7 +646,7 @@ class _WeaveRun:
                          changed_files=saved["changed_files"], result=saved["result"])
             completed.append((group, saved["changed_files"]))
         report, repair_stop = await self.repair()
-        status = "completed" if report.passed else "failed" if report.executed else "unverified"
+        status = "completed" if report.passed else "failed" if report._completed else "unverified"
         state.data.pop("error_type", None)
         state.data.update(status=status, delivery_ok=report.passed)
         result = {"run_id": state.data["run_id"], "status": status, "delivery_ok": report.passed,
