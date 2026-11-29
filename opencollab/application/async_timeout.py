@@ -204,12 +204,17 @@ def run_with_bounded_shutdown(
     result: T | None = None
     run_error: BaseException | None = None
     try:
+        owner = asyncio.ensure_future(awaitable, loop=loop)
         try:
-            result = loop.run_until_complete(awaitable)
+            result = loop.run_until_complete(owner)
         except BaseException as exc:
             run_error = exc
         deadline = loop.time() + timeout
-        observed: set[asyncio.Task[object]] = set()
+        observed: set[asyncio.Future[object]] = {owner}
+        if isinstance(run_error, KeyboardInterrupt) and not owner.done():
+            # Let the top-level run cancel and settle its own children first.
+            owner.cancel()
+            loop.run_until_complete(asyncio.wait({owner}, timeout=max(0, deadline - loop.time())))
         saw_empty = False
         while True:
             pending = {task for task in asyncio.all_tasks(loop) if not task.done()}
