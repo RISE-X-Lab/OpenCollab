@@ -35,7 +35,7 @@ from opencollab.adapters._candidate_physical import (
     _submodule_base_tree,
     _tree_patch,
 )
-from opencollab.adapters._candidate_source import _apply_owned_source_patch, _source_snapshot, _strict_source_patch
+from opencollab.adapters._candidate_source import _apply_owned_source_patch, _source_snapshot, _strict_worktree_patch
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters._env_local import LocalEnvironment
 from opencollab.adapters._env_process import ProcessCleanupError
@@ -571,8 +571,10 @@ class EnvCandidateWorkspace:
             *await _mounted_recovery_paths(self._environment, repository_root),
         )
         if strict_capture:
-            source_patch = await _strict_source_patch(
-                self._environment, repository_root, base_revision, source_untracked,
+            source_patch = await _strict_worktree_patch(
+                self._environment, repository_root, base_revision,
+                operation="team source contents capture", timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
+                untracked_exclusions=source_untracked, reject_ignored_untracked=False,
             )
         async with AsyncExitStack() as capture_resources:
             converted = await _has_worktree_conversions(

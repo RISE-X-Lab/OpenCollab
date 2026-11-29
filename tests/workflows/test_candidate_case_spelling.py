@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 from unicodedata import normalize
 
@@ -9,8 +13,10 @@ import pytest
 from opencollab import OpenCollab
 from opencollab.adapters.env import LocalEnvironment, WorktreeEnvironment
 from opencollab.adapters.worktree_pool import WorktreePool
+from opencollab.application.scheduler import Scheduler
 from opencollab.application.workflow_candidates import CandidateAdoptionRecoveryError, CandidateWorkspaceTrackingError
 from opencollab.patches import patch_paths
+from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 from tests.workflows.test_workflow_candidate_workspace import _git
 
 _TEXT = "original value\n" + "".join(f"unchanged line {index}\n" for index in range(10)) + "original tail\n"
@@ -345,3 +351,107 @@ async def test_directory_copy_delivers_case_rename(tmp_path):
     finally:
         await pool.release()
     assert not worktree.exists()
+
+
+@pytest.mark.parametrize("staged", [False, True])
+async def test_team_adopts_exact_candidate_spelling(tmp_path, monkeypatch, staged):
+    old, new = "Report.sh", "report.sh"
+    script = b"#!/bin/sh\nprintf '%s\\n' 42\n"
+    source = _repository(tmp_path, old, script)
+    (source / old).chmod(0o755)
+    _git(source, "add", old)
+    _git(source, "-c", "commit.gpgsign=false", "commit", "-qm", "Make the report executable")
+    (source / "notes.txt").write_text("staged notes\n")
+    _git(source, "add", "notes.txt")
+    (source / "notes.txt").write_text("unstaged notes\n")
+    index = (source / ".git/index").read_bytes()
+    worktrees = _git(source, "worktree", "list", "--porcelain")
+    config = tmp_path / "team.yaml"
+    config.write_text("""entry: analyst
+roles:
+  analyst:
+    model: fixture-analyst
+    prompt: Delegate and adopt the completed report.
+    tools: [message_agent, adopt_agent]
+  coder:
+    model: fixture-coder
+    prompt: Rename and execute the report.
+    tools: [bash]
+topology:
+  analyst: [coder]
+""")
+    schedulers = []
+    initialize = Scheduler.__init__
+
+    def remember_scheduler(self, *args, **kwargs):
+        initialize(self, *args, **kwargs)
+        schedulers.append(self)
+
+    monkeypatch.setattr(Scheduler, "__init__", remember_scheduler)
+    calls = {"fixture-analyst": 0, "fixture-coder": 0}
+    captured = []
+
+    async def handler(request):
+        body = json.loads(request.content)
+        model = body["model"]
+        calls[model] += 1
+        turn = calls[model]
+        latest = next((m["content"] for m in reversed(body["messages"]) if m["role"] == "tool"), "")
+        if model == "fixture-coder":
+            if turn == 2:
+                assert "REPORT_PASS" in latest, latest
+                return completion_http_response(request, text="Renamed and executed the report.")
+            rename = (
+                f"subprocess.run(['git', 'mv', {old!r}, {new!r}], check=True); "
+                if staged else f"Path({old!r}).rename({new!r}); "
+            )
+            probe = (
+                "import subprocess; from pathlib import Path; " + rename
+                + f"names = {{path.name for path in Path.cwd().iterdir()}}; assert {new!r} in names; "
+                + f"assert {old!r} not in names; "
+                + f"assert subprocess.check_output(['./{new}']).strip() == b'42'; print('REPORT_PASS')"
+            )
+            name, args = "bash", {"command": shlex.join((sys.executable, "-B", "-c", probe))}
+        elif turn == 1:
+            name, args = "message_agent", {
+                "to_role": "coder", "summary": "Prepare report", "content": "Rename and execute the report.",
+            }
+        elif turn == 2:
+            assert "Message queued" in latest, latest
+            scheduler = schedulers[0]
+            driver = scheduler._tasks.get(1)
+            if driver is not None:
+                await asyncio.shield(driver)
+            captured.append(scheduler._completed_coder_diffs[1].patch)
+            name, args = "adopt_agent", {"aid": 1}
+        else:
+            assert "Adopted coder" in latest, latest
+            return completion_http_response(request, text="Delivered the report.")
+        return http_response(request, 200, json={
+            "id": f"{model}-{turn}", "object": "chat.completion", "created": 1, "model": model,
+            "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None, "tool_calls": [{
+                    "id": f"{model}-{turn}", "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args)},
+                }],
+            }}], "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+        })
+
+    install_sdk_transport(monkeypatch, "openai", handler)
+    result = await OpenCollab(
+        source, model="fixture-analyst", base_url="https://controlled.invalid/v1",
+        api_key="controlled-test", config={"llm_max_retries": 0},  # pragma: allowlist secret
+    ).team(
+        "Deliver the renamed report.", config=config, prebuild_team=True, allow_unisolated_shell=True,
+        trace=False, timeout=30, budget=20_000,
+    )
+    assert result.ok, (result.reason, result.error)
+    assert result.output == "Delivered the report."
+    assert calls == {"fixture-analyst": 3, "fixture-coder": 2}
+    assert len(captured) == 1 and {old, new} == set(patch_paths(captured[0]))
+    assert _exact(source, new) and not _exact(source, old)
+    assert (source / new).read_bytes() == script
+    assert subprocess.check_output([f"./{new}"], cwd=source) == b"42\n"
+    assert (source / "notes.txt").read_text() == "unstaged notes\n"
+    assert (source / ".git/index").read_bytes() == index
+    assert _git(source, "worktree", "list", "--porcelain") == worktrees

@@ -7,8 +7,9 @@ from contextlib import AsyncExitStack
 from typing import Any
 
 from opencollab.adapters._candidate_physical import _has_worktree_conversions
+from opencollab.adapters._candidate_source import _strict_worktree_patch
 from opencollab.adapters._git_patch_bytes import _complete, _complete_patch, _patch_temporary
-from opencollab.adapters.git_patch import _git_command_and_config_guard, guarded_staged_diff_command
+from opencollab.adapters.git_patch import _git_command_and_config_guard
 
 
 class _TeamCandidateEnvironment:
@@ -69,14 +70,9 @@ class _TeamCandidateEnvironment:
     async def get_diff(self) -> str:
         owner = self._capture_environment()
         self._delivery_pending = True
-        root = self._lease.candidate_workspace
-        result = await owner.exec_cmd(
-            f"cd -- {shlex.quote(root)} && "
-            + guarded_staged_diff_command(base_revision=self._lease.base_revision),
-        )
-        patch = await _complete_patch(
-            result, "worktree diff extraction", owner, root,
-            self._lease.base_revision, None, captured_blobs=True,
+        patch = await _strict_worktree_patch(
+            owner, self._lease.candidate_workspace, self._lease.base_revision,
+            operation="worktree diff extraction", timeout=120,
         )
         await self._lease._assert_physical_submodules()
         self._delivery_pending = False
