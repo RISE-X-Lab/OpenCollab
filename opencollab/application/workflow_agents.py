@@ -224,11 +224,13 @@ class WorkflowAgentsMixin:
         already_owned = call_task in self._active_call_tasks
         if call_task is not None:
             self._active_call_tasks.add(call_task)
+        lease = None
 
         async def run_with_lease() -> dict[str, Any] | None:
+            nonlocal lease
             try:
-                lease = await self._acquire_budget_lease(
-                    budget, over_budget_ok=False, label=label
+                lease = await self._refresh_budget_lease(
+                    lease, cap=budget, over_budget_ok=False, label=label,
                 )
             except WorkflowBudgetExceeded:
                 return None
@@ -245,10 +247,19 @@ class WorkflowAgentsMixin:
                     lease,
                     release_slot=False,
                 )
+                lease = None
 
         try:
+            try:
+                lease = await self._acquire_budget_lease(
+                    budget, over_budget_ok=False, label=label, wait_for_release=True,
+                )
+            except WorkflowBudgetExceeded:
+                return None
             return await self._run_with_concurrency_permit(run_with_lease)
         finally:
+            if lease is not None:
+                self.budget.release(lease)
             if call_task is not None and not already_owned:
                 self._active_call_tasks.discard(call_task)
 

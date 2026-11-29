@@ -556,7 +556,8 @@ class WorkflowContext(
 
         ``budget`` requests a per-call allowance from the remaining shared pool.
         None shares the available pool. An exhausted pool raises WorkflowBudgetExceeded
-        before session creation unless ``over_budget_ok`` permits the call.
+        before session creation unless ``over_budget_ok`` permits the call. Calls
+        that own no agent slot or allocation can wait for outstanding reservations.
 
         ``tools`` accepts a preset name or a sequence of tools. Structured output
         and enforcement add their capture tool to that selection.
@@ -609,6 +610,7 @@ class WorkflowContext(
                 budget,
                 over_budget_ok=over_budget_ok,
                 label=label,
+                wait_for_release=True,
             )
             permit = self._active_concurrency_permit.get()
             if permit is None or permit.owner is not call_task:

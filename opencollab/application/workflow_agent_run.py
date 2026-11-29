@@ -101,7 +101,9 @@ class WorkflowAgentRunMixin:
         budget_token = None
         released = False
         try:
-            lease = await self._acquire_budget_lease(budget, over_budget_ok=False, label=label)
+            lease = await self._acquire_budget_lease(
+                budget, over_budget_ok=False, label=label, wait_for_release=True,
+            )
 
             async def execute() -> WorkflowAgentResult:
                 nonlocal budget_token, lease, released

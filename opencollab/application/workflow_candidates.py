@@ -445,7 +445,9 @@ class WorkflowCandidatesMixin:
                     return_exceptions=True,
                 )
             # Register with gather siblings before candidate setup takes a session slot.
-            budget_lease = await self._acquire_budget_lease(budget, over_budget_ok=False, label=label)
+            budget_lease = await self._acquire_budget_lease(
+                budget, over_budget_ok=False, label=label, wait_for_release=True,
+            )
             try:
                 return await self._run_with_concurrency_permit(run_candidate)
             finally:
@@ -473,10 +475,17 @@ class WorkflowCandidatesMixin:
 
         async def run() -> CandidateRun:
             self._raise_if_environment_revoked()
-            source_before = await self._candidate_source_state()
-            self._raise_if_environment_revoked()
-            lease = await self._candidate_workspace.acquire(label)
-            budget_lease = None
+            budget_lease = await self._acquire_budget_lease(
+                budget, over_budget_ok=False, label=label, wait_for_release=True,
+            )
+            try:
+                self._raise_if_environment_revoked()
+                source_before = await self._candidate_source_state()
+                self._raise_if_environment_revoked()
+                lease = await self._candidate_workspace.acquire(label)
+            except BaseException:
+                self.budget.release(budget_lease)
+                raise
             child = None
             imports = ExitStack()
             candidate: CandidateRun | None = None
@@ -484,9 +493,8 @@ class WorkflowCandidatesMixin:
             preserve_lease = False
             try:
                 self._raise_if_environment_revoked()
-                budget_lease = await self._acquire_budget_lease(
-                    budget,
-                    over_budget_ok=False,
+                budget_lease = await self._refresh_budget_lease(
+                    budget_lease, cap=budget, over_budget_ok=False, label=label,
                 )
                 self._raise_if_environment_revoked()
                 workspace = getattr(lease.environment, "workspace", None)
@@ -516,12 +524,15 @@ class WorkflowCandidatesMixin:
                 child._budget_escape_state = self._budget_escape_state
                 child.budget._parent_allocation = (self.budget, budget_lease)
                 child._workflow_imports = imports
+                budget_token = self._active_budget_lease.set(budget_lease)
                 try:
                     output = await workflow_fn(child, dict(args))
                 except Exception as exc:  # noqa: BLE001 - preserve candidate edits
                     output = None
                     self._record_agent_failure(label, exc)
                     await self.log(f"candidate workflow failed ({label}): {exc}")
+                finally:
+                    self._active_budget_lease.reset(budget_token)
                 await child.wait_for_pending_cleanup()
                 try:
                     capture = inspect.getattr_static(lease, "capture_changes", None)
@@ -577,8 +588,7 @@ class WorkflowCandidatesMixin:
                     if child is not None:
                         child._workflow_imports = None
                     imports.close()
-                    if budget_lease is not None:
-                        self.budget.release(budget_lease)
+                    self.budget.release(budget_lease)
 
                 async def wait_owned(owner: Awaitable[Any]) -> None:
                     nonlocal failure
@@ -591,7 +601,6 @@ class WorkflowCandidatesMixin:
                 try:
                     if child is not None:
                         recovery_required = preserve_lease
-                        assert budget_lease is not None
 
                         async def finish_child() -> None:
                             errors: list[BaseException] = []
@@ -674,7 +683,7 @@ class WorkflowCandidatesMixin:
                                     **agent_failure,
                                     "label": f"{label}/{agent_failure.get('label', 'agent')}"[:240],
                                 })
-                    if budget_lease is not None and not deferred:
+                    if not deferred:
                         pending = [task for task in budget_lease.pending_tasks or () if not task.done()]
                         if pending:
                             await asyncio.gather(*pending, return_exceptions=True)
