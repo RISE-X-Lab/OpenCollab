@@ -422,20 +422,24 @@ def _handle_event(event: Any, state: _StreamState, expected_model: str | None = 
         raise ResponsesProtocolError(f"unsupported Responses event {event_type!r}")
     return False
 
-async def _close_finished_stream(stream: Any) -> None:
-    """Release the socket without replacing a finished read or its original error.
-
-    ``AsyncStream.close`` awaits the HTTP response close. A reset at that point
-    is not a failed generation: the terminal event is already in memory, and a
-    retryable close error would drop it and bill the request again.
-    """
+async def _close_finished_stream(
+    stream: Any, *, terminal_received: bool, timeout: float | None,
+) -> None:
     close = getattr(stream, "close", None)
     if close is None:
         return
     try:
         result = close()
         if asyncio.iscoroutine(result):
-            await result
+            if terminal_received:
+                await _wait_for_transport(result, timeout, repeat_cancellation=False)
+            else:
+                await result
+    except asyncio.CancelledError:
+        # The request owner still propagates caller cancellation. A completed
+        # terminal event can be parsed and accounted after closing is interrupted.
+        if not terminal_received:
+            raise
     except Exception:
         logging.getLogger(__name__).debug("responses stream close failed", exc_info=True)
 
@@ -482,7 +486,9 @@ async def _drain_stream(
             if _handle_event(event, state, expected_model):
                 break
     finally:
-        await _close_finished_stream(stream)
+        await _close_finished_stream(
+            stream, terminal_received=state.completed_response is not None, timeout=idle_timeout,
+        )
     if state.argument_fragments:
         _, finish_reason = _validate_terminal_response(state.completed_response, expected_model)
         output = _validated_response_items(to_plain_data(getattr(state.completed_response, "output", None)))

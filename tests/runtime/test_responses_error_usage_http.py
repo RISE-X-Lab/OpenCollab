@@ -950,6 +950,80 @@ async def test_round_timeout_retains_late_usage_after_retries(
     assert record["usage"]["total_tokens"] == 125
     assert [attempt["total_tokens"] for attempt in record["usage"]["raw_usage"]["attempts"]] == [31, 41, 53]
 
+@pytest.mark.parametrize("trigger", ["idle", "request", "cancel"])
+@pytest.mark.parametrize("retry_time_budget", [0.0, 3.0])
+async def test_completed_responses_survives_interrupted_http_close(
+    monkeypatch, usage_log, trigger, retry_time_budget,
+):
+    http = provider_http("openai")
+    close_started = asyncio.Event()
+    interrupted = []
+    caller_cancellations = []
+    calls = []
+
+    class SlowClose(http.AsyncByteStream):
+        def __init__(self, payload):
+            self.payload = payload
+
+        async def __aiter__(self):
+            yield self.payload
+
+        async def aclose(self):
+            close_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                interrupted.append(True)
+                raise
+
+    async def respond(request):
+        calls.append(request.url.path)
+        spec = {"text": "inventory count 42" if len(calls) == 1 else "replacement answer"}
+        content_type, payload = _payload(json.loads(request.content), spec)
+        headers = {"content-type": content_type}
+        if len(calls) == 1:
+            return http.Response(200, headers=headers, stream=SlowClose(payload))
+        return http_response(request, 200, headers=headers, content=payload)
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    async with LLMClient(
+        model="gpt-4o", wire_protocol="responses", api_key="controlled-local",  # pragma: allowlist secret
+        base_url="https://fixture.invalid/v1", max_retries=1,
+        request_timeout=0.4 if trigger == "request" else 5,
+        stream_idle_timeout=0.15 if trigger == "idle" else 5,
+        provider_error_time_budget=retry_time_budget,
+    ) as client:
+        async def invoke():
+            try:
+                return await client.complete([{"role": "user", "content": "Count the inventory"}])
+            except asyncio.CancelledError as exc:
+                caller_cancellations.append((exc.args, exc.usage.total_tokens))
+                raise
+
+        call = asyncio.create_task(invoke())
+        try:
+            await asyncio.wait_for(close_started.wait(), 5)
+            if trigger == "cancel":
+                call.cancel("caller stopped")
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(call, 5)
+                assert caller_cancellations == [(("caller stopped",), 37)]
+            else:
+                reply = await asyncio.wait_for(call, 5)
+                assert reply.content == "inventory count 42"
+                assert reply.usage.total_tokens == 37
+        finally:
+            if not call.done():
+                call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+
+    assert calls == ["/v1/responses"]
+    assert interrupted == [True]
+    record, = _records(usage_log)
+    assert record["status"] == "success"
+    assert record["usage"]["total_tokens"] == 37
+
+
 @pytest.mark.parametrize("kind", ["filter", "answer"])
 async def test_cancellation_during_ledger_write_does_not_duplicate_usage(
     local_environment_factory,
