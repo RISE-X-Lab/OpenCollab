@@ -25,6 +25,10 @@ if __name__ == "__main__":
 
 
 class Model:
+    def __init__(self, filename="candidate.py", sources=(SOURCE,)):
+        self.filename = filename
+        self.sources = iter(sources)
+
     async def complete(self, messages, **kwargs):
         if any(message["role"] == "tool" for message in messages):
             return LLMResponse(content="Implemented the sum.", usage=Usage(4, 2), finish_reason="stop")
@@ -34,7 +38,9 @@ class Model:
                 "type": "function",
                 "function": {
                     "name": "file_write",
-                    "arguments": json.dumps({"path": "candidate.py", "mode": "create", "content": SOURCE}),
+                    "arguments": json.dumps({
+                        "path": self.filename, "mode": "create", "overwrite": True, "content": next(self.sources),
+                    }),
                 },
             }],
             usage=Usage(4, 2),
@@ -42,9 +48,11 @@ class Model:
         )
 
 
-async def execute(candidate, samples, workspace):
+async def execute(candidate, samples, workspace, *, as_module=False):
+    relative = candidate.relative_to(workspace)
+    entry = ["-m", ".".join(relative.with_suffix("").parts)] if as_module else [str(relative)]
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-B", str(candidate.relative_to(workspace)), json.dumps(samples),
+        sys.executable, "-B", *entry, json.dumps(samples),
         cwd=workspace, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     stdout, stderr = await process.communicate()
@@ -113,3 +121,59 @@ async def test_reconstruct_callbacks_cannot_rewrite_observed_examples(tmp_path: 
     ]
     assert result.output["promotions"] == 1
     assert result.output["final_score"] == 0.997
+
+
+async def test_reconstruct_evaluation_preserves_plugin_discovery(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    plugins = tmp_path / "plugins"
+    plugins.mkdir()
+    (plugins / "__init__.py").write_text(
+        """from importlib import import_module
+from pkgutil import iter_modules
+
+def apply_plugins(value):
+    for plugin in iter_modules(__path__, prefix=__name__ + "."):
+        value = import_module(plugin.name).adjust(value)
+    return value
+""", encoding="utf-8",
+    )
+    entry = """
+if __name__ == "__main__":
+    import json, sys
+    print(json.dumps([solve(value) for value in json.loads(sys.argv[1])]))
+"""
+    correct = """from . import apply_plugins
+
+def adjust(value):
+    return value + 1
+
+def solve(value):
+    return apply_plugins(value)
+""" + entry
+    fallback = """def adjust(value):
+    return value + 1 if value >= 0 else value
+
+solve = adjust
+""" + entry
+    filename = "plugins/greeting.py"
+
+    async def evaluate(candidate, inputs):
+        outputs = await execute(candidate, inputs, tmp_path, as_module=True)
+        return [{"ok": True, "output": output} for output in outputs]
+
+    task = ReconstructionTask(
+        input_type="integer", input_constraints="Any integer.", function_name="solve",
+        workspace=tmp_path, candidate_file=filename, oracle=lambda value: value + 1,
+        evaluate=evaluate, random_inputs=lambda count, exclude: [1, 2],
+        tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(tmp_path, model="scripted-local-model").workflow(
+        "reconstruct",
+        {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 2},
+        llm=Model(filename, [correct, fallback]), budget=60_000, limit_mode="explicit", trace=False,
+    )
+    assert result.ok, result.reason
+    assert await execute(tmp_path / filename, [-5, 12], tmp_path, as_module=True) == [-4, 13]
+    assert result.output["iterations"] == 1 and result.output["promotions"] == 1
+    assert (tmp_path / filename).read_text(encoding="utf-8") == correct
+    assert not list(tmp_path.glob("_oc_evaluate_*"))

@@ -69,13 +69,12 @@ task = ReconstructionTask(
 ```
 
 `evaluate` receives a temporary copy of the archived candidate, with the same
-suffix and permissions. The copy lives next to the editable candidate. Regular
-files that share the candidate's stem, such as `candidate.json`, are available
-under the temporary stem during evaluation. If the candidate's directory
-forbids creating files, the copy lives in a temporary directory under the
-archive, with links to accessible files and directories beside the editable candidate.
+filename and permissions. The staging directory preserves the candidate's
+package layout and links to accessible sibling files, such as
+`candidate.json`, and packages. Staging uses the workspace root when writable,
+then the candidate's parent, then the archive directory.
 Run the copy in the agent's execution environment, never in the harness process.
-The copy is removed when the evaluation ends.
+The staging directory is removed when the evaluation ends.
 `kind` is one of `list`, `two_lists`, `int`, `pair`, `string`, `points` or
 `other`; `other` disables the coverage gate and the domain check.
 

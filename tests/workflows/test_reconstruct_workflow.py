@@ -6,6 +6,7 @@ import asyncio
 import errno
 import importlib
 import json
+import shutil
 import stat
 import sys
 from pathlib import Path
@@ -540,8 +541,8 @@ async def test_evaluated_candidate_survives_edit_to_live_program(tmp_path: Path)
             return value
 
     async def evaluate(path: Path, inputs: list[Any]) -> list[dict[str, Any]]:
-        assert path != program
-        assert path.parent == program.parent and path.suffix == program.suffix
+        assert path.parent != program.parent
+        assert path.name == program.name
         assert stat.S_IMODE(path.stat().st_mode) == 0o750
         assert path.read_text(encoding="utf-8") == source
         results = await _evaluate(path, inputs)
@@ -576,18 +577,32 @@ async def test_evaluated_candidate_survives_edit_to_live_program(tmp_path: Path)
 
 
 @pytest.mark.parametrize("relative", [False, True], ids=["absolute-workspace", "relative-workspace"])
+@pytest.mark.parametrize("writable", [True, False], ids=["writable-root", "read-only-root"])
 @pytest.mark.parametrize(
     "sidecar", [None, ".json", ".resources"], ids=["plain-module", "resource-file", "resource-directory"],
 )
-async def test_reconstruct_evaluator_can_run_the_candidate_as_a_module(tmp_path, monkeypatch, relative, sidecar):
+async def test_reconstruct_evaluator_can_run_the_candidate_as_a_module(
+    tmp_path, monkeypatch, relative, writable, sidecar,
+):
     monkeypatch.chdir(tmp_path.parent)
     workspace = Path(tmp_path.name) if relative else tmp_path
-    candidate_file = "src/candidate.py"
-    package = workspace / "src"
-    package.mkdir()
+    candidate_file = "src/solver/candidate.py"
+    package = workspace / "src" / "solver"
+    package.mkdir(parents=True)
     (package / "__init__.py").touch()
-    (package / "helper.py").write_text("def measure(xs):\n    return sum(abs(x) for x in xs)\n")
-    source = "from .helper import measure\n"
+    (package.parent / "__init__.py").touch()
+    (package.parent / "helper.py").write_text("def measure(xs):\n    return sum(abs(x) for x in xs)\n")
+    source = "from ..helper import measure\n"
+    module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
+    make_temporary = module.mkdtemp
+
+    def deny_workspace_creation(*, dir, **kwargs):
+        if dir == workspace:
+            raise PermissionError(errno.EACCES, "workspace forbids new directories")
+        return make_temporary(dir=dir, **kwargs)
+
+    if not writable:
+        monkeypatch.setattr(module, "mkdtemp", deny_workspace_creation)
     if sidecar:
         resource_path = package / f"candidate{sidecar}"
         lookup = f"Path(__file__).with_suffix({sidecar!r})"
@@ -614,7 +629,11 @@ async def test_reconstruct_evaluator_can_run_the_candidate_as_a_module(tmp_path,
 
     async def evaluate(path, inputs):
         evaluated.append(path)
-        module = ".".join(path.relative_to(workspace).with_suffix("").parts)
+        parts = path.relative_to(workspace).with_suffix("").parts
+        assert all(part.isidentifier() for part in parts)
+        assert path.name == "candidate.py"
+        assert parts[0 if writable else 2].startswith("_oc_evaluate_")
+        module = ".".join(parts)
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-B", "-m", module, json.dumps(inputs),
             cwd=workspace, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -649,7 +668,7 @@ async def test_reconstruct_evaluator_can_run_the_candidate_as_a_module(tmp_path,
     [("import", False), ("package", False), ("resource", False), ("resource", True)],
     ids=["sibling-import", "sibling-package", "sibling-resource", "evaluator-error"],
 )
-async def test_reconstruct_evaluates_a_writable_file_in_a_read_only_directory(
+async def test_reconstruct_evaluates_a_writable_file_in_a_read_only_workspace(
     tmp_path, monkeypatch, relative, neighbor, evaluation_fails,
 ):
     monkeypatch.chdir(tmp_path.parent)
@@ -679,16 +698,18 @@ async def test_reconstruct_evaluates_a_writable_file_in_a_read_only_directory(
         "print(json.dumps([solve(value) for value in json.loads(sys.argv[1])]))\n"
     )
     module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
-    open_temporary = module.NamedTemporaryFile
+    make_temporary = module.mkdtemp
     evaluated = []
 
-    def deny_sibling_creation(*, dir, **kwargs):
-        if dir == program.parent:
-            raise PermissionError(errno.EACCES, "directory forbids new files")
-        return open_temporary(dir=dir, **kwargs)
+    def deny_workspace_creation(*, dir, **kwargs):
+        if dir in (workspace, program.parent):
+            raise PermissionError(errno.EACCES, "directory forbids creating staging directories")
+        return make_temporary(dir=dir, **kwargs)
 
     async def evaluate(path, inputs):
-        assert path.parent.parent == workspace / ".oc_candidates"
+        relative_path = path.relative_to(workspace / ".oc_candidates")
+        assert relative_path.parts[0].startswith("_oc_evaluate_")
+        assert Path(*relative_path.parts[2:]) == Path(candidate_file)
         assert path.name == program.name and not path.is_symlink()
         assert path.read_text(encoding="utf-8") == source
         for sibling in (helper, resource):
@@ -710,7 +731,7 @@ async def test_reconstruct_evaluates_a_writable_file_in_a_read_only_directory(
             raise ValueError("evaluator returned invalid measurements")
         return [{"ok": True, "output": value} for value in json.loads(stdout)]
 
-    monkeypatch.setattr(module, "NamedTemporaryFile", deny_sibling_creation)
+    monkeypatch.setattr(module, "mkdtemp", deny_workspace_creation)
     task = make_task(workspace, candidate_file=candidate_file, evaluate=evaluate, oracle=lambda xs: 3 * _oracle(xs))
     run = reconstruct(
         ScriptedContext(workspace, programs=[source], candidate_file=candidate_file),
@@ -736,26 +757,32 @@ async def test_reconstruct_evaluates_a_writable_file_in_a_read_only_directory(
 
 
 @pytest.mark.parametrize("cancel", [False, True], ids=["failure", "cancel"])
-@pytest.mark.parametrize("kind", ["archive", "evaluation copy"])
+@pytest.mark.parametrize("kind", ["archive", "evaluation directory"])
 async def test_failed_archive_cleanup_preserves_evaluator_exit(tmp_path, monkeypatch, cancel, kind):
     archive = tmp_path / ".oc_candidates" / "iter_001.py"
     started = asyncio.Event()
     evaluator_failure = RuntimeError("candidate evaluator lost its output stream")
     unlink = Path.unlink
+    rmtree = shutil.rmtree
     evaluated_paths = []
     sidecar = tmp_path / "candidate.json"
     sidecar.write_text('{"offset": 0}', encoding="utf-8")
 
-    def fail_cleanup(path, *args, **kwargs):
-        blocked = path == archive if kind == "archive" else path in evaluated_paths
-        if blocked:
-            raise OSError(errno.EIO, "candidate unlink failed")
+    def fail_unlink(path, *args, **kwargs):
+        if kind == "archive" and path == archive:
+            raise OSError(errno.EIO, "candidate cleanup failed")
         return unlink(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "unlink", fail_cleanup)
+    def fail_rmtree(path, *args, **kwargs):
+        if kind == "evaluation directory" and Path(path).name.startswith("_oc_evaluate_"):
+            raise OSError(errno.EIO, "candidate cleanup failed")
+        return rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    monkeypatch.setattr(shutil, "rmtree", fail_rmtree)
 
     async def evaluate(path, inputs):
-        assert path.parent == tmp_path
+        assert path.parent != tmp_path
         assert path.read_text(encoding="utf-8") == archive.read_text(encoding="utf-8")
         assert path.with_suffix(".json").read_bytes() == sidecar.read_bytes()
         evaluated_paths.append(path)
@@ -791,13 +818,16 @@ async def test_failed_archive_cleanup_preserves_evaluator_exit(tmp_path, monkeyp
 
     note, = error.__notes__
     evaluation_path, = evaluated_paths
-    assert not evaluation_path.with_suffix(".json").is_symlink()
     assert sidecar.read_text(encoding="utf-8") == '{"offset": 0}'
     blocked = archive if kind == "archive" else evaluation_path
-    assert f"candidate {kind} cleanup failed for {blocked.name}" in note
-    assert "candidate unlink failed" in note
+    cleanup_name = archive.name if kind == "archive" else evaluation_path.parent.parent.name
+    assert f"candidate {kind} cleanup failed for {cleanup_name}" in note
+    assert "candidate cleanup failed" in note
     assert blocked.read_text(encoding="utf-8") == CORRECT
-    assert (evaluation_path if kind == "archive" else archive).exists() is False
+    if kind == "archive":
+        assert not evaluation_path.parent.parent.exists()
+    else:
+        assert not archive.exists()
     assert (tmp_path / "candidate.py").read_text(encoding="utf-8") == CORRECT
 
 

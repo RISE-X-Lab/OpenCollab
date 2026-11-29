@@ -21,12 +21,11 @@ import os
 import shutil
 import uuid
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from glob import escape
 from pathlib import Path
-from tempfile import NamedTemporaryFile, mkdtemp
+from tempfile import mkdtemp
 from typing import Any, Awaitable, Callable, Sequence
 
 from opencollab.application.exception_notes import add_exception_note
@@ -129,9 +128,8 @@ class ReconstructionTask:
     ``oracle`` returns the hidden program's output for an input (raise for an
     invalid input). ``evaluate`` runs a candidate file on inputs and returns
     one ``{"ok": True, "output": ...}`` or ``{"ok": False, "error": ...}``
-    per input. The evaluator receives a temporary copy next to the editable
-    candidate. If the source directory forbids creating files, a temporary
-    directory under the archive also links to the candidate's sibling files and packages.
+    per input. The evaluator receives a temporary copy in a staged workspace
+    with links to the candidate's sibling files and packages.
     Execute the copy in the agent's environment, never in the harness process.
     ``tools`` are handed to every coding session.
     ``random_inputs(k, exclude)`` draws fresh inputs from a source
@@ -260,25 +258,55 @@ def _archive_candidate(program: Path, candidates_dir: Path, iteration: int) -> P
 
 
 @contextmanager
-def _evaluation_directory(archive: Path, program: Path) -> Iterator[Path]:
-    directory = Path(mkdtemp(dir=archive.parent, prefix="_oc_evaluate_")).absolute()
+def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iterator[Path]:
+    prefix = "_oc_evaluate_"
+    original = Path(os.path.abspath(program))
+    source = Path(os.path.abspath(workspace))
+    if original.is_relative_to(source):
+        relative = original.relative_to(source)
+    else:
+        source = original.parent
+        relative = Path(original.name)
+    locations = [workspace, archive.parent]
+    if len(relative.parts) > 1:
+        locations.insert(1, workspace / relative.parent)
+    for parent in locations:
+        try:
+            directory = Path(mkdtemp(dir=parent, prefix=prefix)).absolute()
+        except OSError as exc:
+            if parent == archive.parent or exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS}:
+                raise
+        else:
+            break
     error = None
     try:
-        try:
-            siblings = list(program.parent.iterdir())
-        except PermissionError:
-            siblings = []
-        for sibling in siblings:
-            if sibling in (program, archive.parent):
-                continue
-            is_directory = sibling.is_dir()
-            if is_directory or sibling.is_file():
-                (directory / sibling.name).symlink_to(
-                    os.path.relpath(sibling, start=directory), target_is_directory=is_directory,
-                )
-        shutil.copy(archive, directory / program.name)
-        directory.chmod((archive.parent.stat().st_mode & 0o777) | 0o700)
-        yield archive.parent / directory.name / program.name
+        # Keep the outer namespace free of __init__.py so package discovery skips it.
+        staged = directory / "workspace"
+        staged.mkdir()
+        archive_dir = Path(os.path.abspath(archive.parent))
+        for part in relative.parts:
+            target = source / part
+            try:
+                siblings = list(source.iterdir())
+            except PermissionError:
+                siblings = []
+            for sibling in siblings:
+                if sibling == target or sibling == archive_dir:
+                    continue
+                is_directory = sibling.is_dir()
+                if is_directory and sibling.name.startswith(prefix):
+                    continue
+                if is_directory or sibling.is_file():
+                    (staged / sibling.name).symlink_to(
+                        os.path.relpath(sibling, start=staged), target_is_directory=is_directory,
+                    )
+            source = target
+            staged /= part
+            if source != original:
+                staged.mkdir()
+        shutil.copy(archive, staged)
+        directory.chmod((parent.stat().st_mode & 0o777) | 0o700)
+        yield parent / staged.relative_to(directory.parent)
     except BaseException as exc:
         error = exc
         raise
@@ -289,46 +317,6 @@ def _evaluation_directory(archive: Path, program: Path) -> Iterator[Path]:
             if error is None:
                 raise
             add_exception_note(error, f"candidate evaluation directory cleanup failed for {directory.name} ({exc})")
-
-
-@contextmanager
-def _evaluation_copy(archive: Path, program: Path) -> Iterator[Path]:
-    try:
-        destination = NamedTemporaryFile(
-            dir=program.parent, prefix="_oc_evaluate_", suffix=program.suffix, delete=False,
-        )
-    except OSError as exc:
-        if program.parent == archive.parent or exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS}:
-            raise
-        with _evaluation_directory(archive, program) as path:
-            yield path
-        return
-    path = Path(destination.name)
-    error = None
-    with ExitStack() as cleanup:
-        def remove(temporary: Path, kind: str) -> None:
-            _remove_candidate_file(temporary, kind, error)
-
-        cleanup.callback(remove, path, "evaluation copy")
-        try:
-            with destination, archive.open("rb") as source:
-                shutil.copyfileobj(source, destination)
-            shutil.copymode(archive, path)
-            # A candidate may derive a resource path from its own filename.
-            prefix = f"{program.stem}."
-            for sibling in program.parent.glob(f"{escape(prefix)}*"):
-                if sibling == program or sibling.is_symlink():
-                    continue
-                is_directory = sibling.is_dir()
-                if not is_directory and not sibling.is_file():
-                    continue
-                alias = path.with_name(f"{path.stem}.{sibling.name.removeprefix(prefix)}")
-                alias.symlink_to(sibling.name, target_is_directory=is_directory)
-                cleanup.callback(remove, alias, "evaluation sidecar")
-            yield program.parent / path.name
-        except BaseException as exc:
-            error = exc
-            raise
 
 
 @workflow(
@@ -411,7 +399,7 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     async def failures(path: Path | None) -> list[str]:
         if path is None or not path.is_file():
             return [f"{task.candidate_file} is missing"]
-        with _evaluation_copy(path, program) as evaluation_path:
+        with _evaluation_directory(path, program, workspace) as evaluation_path:
             results = await task.evaluate(evaluation_path, deepcopy([inp for inp, _ in examples]))
             if len(results) != len(examples):
                 raise RuntimeError(
