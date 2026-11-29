@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
+from unicodedata import normalize
 
 import pytest
 
@@ -34,6 +35,7 @@ from tests.workflows.test_workflow_candidate_workspace import _git, _repository
         (False, False, True, "sparse-index"),
         (True, False, False, "unicode"),
         (False, False, False, "unicode"),
+        (False, False, False, "decomposed"),
         (True, False, False, "ignorecase-disabled"),
         (False, False, False, "ignorecase-disabled"),
     ],
@@ -43,6 +45,8 @@ async def test_candidate_starts_with_exact_source_spelling(tmp_path, staged, dir
     old_name, new_name = ("NOTES", "notes") if upper else ("notes", "NOTES")
     if checkout == "unicode":
         old_name, new_name = "État.txt", "état.txt"
+    if checkout == "decomposed":
+        old_name, new_name = "E\u0301tat.txt", "e\u0301tat.txt"
     old = repo / old_name
     new = repo / new_name
     if directory:
@@ -97,7 +101,11 @@ async def test_candidate_starts_with_exact_source_spelling(tmp_path, staged, dir
         candidate_repo = Path(child.workspace_root)
         observed.append(candidate_repo)
         names = {entry.name for entry in candidate_repo.iterdir()}
-        assert new_name in names and old_name not in names
+        if checkout == "decomposed":
+            names = {normalize("NFC", name) for name in names}
+            assert normalize("NFC", new_name) in names and normalize("NFC", old_name) not in names
+        else:
+            assert new_name in names and old_name not in names
         assert (candidate_repo / renamed.relative_to(repo)).read_bytes() == source_bytes
         if directory:
             assert (candidate_repo / new_name / "tracked-sibling.txt").read_text() == "tracked sibling\n"

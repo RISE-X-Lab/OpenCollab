@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import posixpath
 import shlex
+import sys
+import unicodedata
 from collections import defaultdict
 from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from opencollab.adapters._candidate_adoption import _adoption_command
+from opencollab.adapters._env_vm import VMEnvironment
 from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
 from opencollab.adapters.git_patch import _stage_case_rename_command
 
@@ -36,6 +39,67 @@ exact_path() (
 identity() { stat -c '%d:%i' -- "$1" 2>/dev/null || stat -f '%d:%i' -- "$1" 2>/dev/null; }
 '''
 
+_CANONICAL_CASE_ENTRIES = r'''
+import os
+import sys
+from collections import defaultdict
+from functools import lru_cache
+from unicodedata import normalize
+
+def identity(path):
+    try:
+        entry = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return f"{entry.st_dev}:{entry.st_ino}"
+
+@lru_cache(maxsize=512)
+def names(directory):
+    actual = set(os.listdir(directory))
+    canonical = defaultdict(list)
+    for name in actual:
+        canonical[normalize("NFC", name)].append(name)
+    return actual, canonical
+
+def exact_path(path):
+    directory = "."
+    for component in path.split("/"):
+        if os.path.islink(directory):
+            return None
+        try:
+            actual, canonical = names(directory)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        spelled = os.path.join(directory, component)
+        if component in actual:
+            directory = spelled
+            continue
+        matches = canonical.get(normalize("NFC", component), ())
+        if len(matches) != 1:
+            return None
+        actual_path = os.path.join(directory, matches[0])
+        entry = identity(spelled)
+        if entry is None or identity(actual_path) != entry:
+            return None
+        directory = actual_path
+    return directory
+'''
+
+
+def _case_key(path: str) -> str:
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def _with_native_case_entries(environment: Any, body: str, fallback: str) -> str:
+    delegate = getattr(environment, "_delegate", environment)
+    python = "python3"
+    if getattr(delegate, "local_filesystem", False):
+        python = sys.executable
+    elif isinstance(delegate, VMEnvironment):
+        python = delegate.connection.python
+    command = shlex.join((python, "-I", "-S", "-c", _CANONICAL_CASE_ENTRIES + body))
+    return f'if command -v {shlex.quote(python)} >/dev/null 2>&1; then {command} "$@"; else\n{fallback}\nfi'
+
 
 def _case_workspace_hint(workspace: str, git: str) -> str:
     configured = f"({git} config --bool --get core.ignorecase || test $? = 1)"
@@ -58,14 +122,23 @@ async def _case_aliases(
     if not pairs:
         return ()
     paths = shlex.join(path for pair in pairs for path in pair)
-    script = (
-        f"cd -- {shlex.quote(workspace)} || exit\n" + _EXACT_ENTRIES
-        + f"set -- {paths}\n"
-        'while [ "$#" -gt 0 ]; do old=$1; new=$2; shift 2; '
+    inspect = (
+        _EXACT_ENTRIES + 'while [ "$#" -gt 0 ]; do old=$1; new=$2; shift 2; '
         'if exact_path "$old" || ! exact_path "$new"; then continue; fi; '
         'from=$(identity "$old") && to=$(identity "$new") || continue; '
         '''if [ "$from" = "$to" ]; then printf '%s\\0%s\\0' "$old" "$new"; fi; done'''
     )
+    if not paths.isascii():
+        # Git can precompose paths even when the directory stores decomposed names.
+        inspect = _with_native_case_entries(environment, r'''
+items = iter(sys.argv[1:])
+for old, new in zip(items, items):
+    if exact_path(old) is None and exact_path(new) is not None:
+        original = identity(old)
+        if original is not None and original == identity(new):
+            sys.stdout.buffer.write(os.fsencode(old) + b"\0" + os.fsencode(new) + b"\0")
+''', inspect)
+    script = f"cd -- {shlex.quote(workspace)} || exit\nset -- {paths}\n{inspect}"
     async with _adoption_command(environment, workspace, script, repository=repository) as command:
         listing = _complete(await environment.exec_cmd(command, timeout=120), "candidate case aliases")
     names = listing.removesuffix("\0").split("\0") if listing else ()
@@ -75,9 +148,9 @@ async def _case_aliases(
 def _case_rename_pairs(old_names: Iterable[str], new_names: Iterable[str]) -> tuple[tuple[str, str], ...]:
     tracked: dict[str, list[str]] = defaultdict(list)
     for path in old_names:
-        tracked[path.casefold()].append(path)
+        tracked[_case_key(path)].append(path)
     return tuple(
-        (old, new) for new in new_names for old in tracked.get(new.casefold(), ()) if old != new
+        (old, new) for new in new_names for old in tracked.get(_case_key(new), ()) if old != new
     )
 
 
@@ -100,9 +173,9 @@ async def _find_case_renames(
     ), "candidate tracked case names")
     others = tuple(filter(None, untracked.split("\0")))
     tracked = tuple(filter(None, listing.split("\0")))
-    staged_names = {path.casefold() for path in filter(None, staged.split("\0"))}
+    staged_names = {_case_key(path) for path in filter(None, staged.split("\0"))}
     # An overlay can contain the stale and exact names together.
-    targets = (*others, *(name for name in tracked if name.casefold() in staged_names))
+    targets = (*others, *(name for name in tracked if _case_key(name) in staged_names))
     return await _case_aliases(
         environment,
         workspace,

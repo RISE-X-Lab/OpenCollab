@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import posixpath
 import shlex
-import sys
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
 from opencollab.adapters._candidate_adoption import _CHECK_PARENTS, _adoption_command
-from opencollab.adapters._candidate_casepaths import _EXACT_ENTRIES, _case_aliases
-from opencollab.adapters._env_vm import VMEnvironment
+from opencollab.adapters._candidate_casepaths import (
+    _EXACT_ENTRIES,
+    _case_aliases,
+    _case_key,
+    _with_native_case_entries,
+)
 from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
 from opencollab.adapters.git_patch import _RAW_ATTRIBUTES, _git_command_and_config_guard
 from opencollab.application.async_timeout import await_owned_operation
@@ -31,7 +34,7 @@ async def _case_targets(
     by_spelling: dict[str, set[str]] = defaultdict(set)
     for path in paths:
         for name in _ancestors(path):
-            by_spelling[name.casefold()].add(name)
+            by_spelling[_case_key(name)].add(name)
     pairs = [(new, old) for names in by_spelling.values() for new in names for old in names if old != new]
     return dict(await _case_aliases(environment, workspace, pairs, repository=repository))
 
@@ -44,37 +47,51 @@ def _current_spelling(path: str, aliases: dict[str, str]) -> str:
 
 
 async def _case_identity(environment: Any, workspace: str, path: str) -> str:
-    source = shlex.quote(path)
-    script = f"cd -- {shlex.quote(workspace)} || exit\n" + _EXACT_ENTRIES + f"exact_path {source} && identity {source}"
+    inspect = _EXACT_ENTRIES + 'exact_path "$1" && identity "$1"'
+    if not path.isascii():
+        inspect = _with_native_case_entries(environment, r'''
+path = exact_path(sys.argv[1])
+entry = identity(path) if path is not None else None
+if entry is None:
+    raise SystemExit(f"worktree entry changed at {sys.argv[1]}")
+print(entry)
+''', inspect)
+    script = f"cd -- {shlex.quote(workspace)} || exit\nset -- {shlex.quote(path)}\n{inspect}"
     return _complete(await environment.exec_cmd(script, timeout=120), f"candidate spelling identity for {path}").strip()
 
 
 async def _case_move(
     environment: Any, workspace: str, source: str, destination: str, identity: str, *, restoring: bool = False,
 ) -> None:
-    already_restored = (
-        'if exact_path "$target" && ! exact_path "$source"; then exit 0; fi\n' if restoring else ""
-    )
-    delegate = getattr(environment, "_delegate", environment)
-    python = "python3"
-    if getattr(delegate, "local_filesystem", False):
-        python = sys.executable
-    elif isinstance(delegate, VMEnvironment):
-        python = delegate.connection.python
-    rename = shlex.join((python, "-I", "-S", "-c", "import os, sys; os.rename(sys.argv[1], sys.argv[2])"))
     # GNU mv can reject two spellings of one entry before calling rename.
-    move = (
-        f"if command -v {shlex.quote(python)} >/dev/null 2>&1; then "
-        f'{rename} "$source" "$target"; else mv -f -- "$source" "$target"; fi'
-    )
-    # Validate both names as aliases before using mv's replacement semantics.
-    script = (
-        f"cd -- {shlex.quote(workspace)} || exit\n" + _EXACT_ENTRIES
-        + f"source={shlex.quote(source)}; target={shlex.quote(destination)}\n"
-        + already_restored + f"entry={shlex.quote(identity)}\n"
-        + 'exact_path "$source" && ! exact_path "$target" && '
+    fallback = (
+        _EXACT_ENTRIES + 'source=$1; target=$2; entry=$3\n'
+        'if [ "$4" = true ] && exact_path "$target" && ! exact_path "$source"; then exit 0; fi\n'
+        'exact_path "$source" && ! exact_path "$target" && '
         '[ "$entry" = "$(identity "$source")" ] && [ "$entry" = "$(identity "$target")" ] && '
-        f'{move} && exact_path "$target" && ! exact_path "$source"'
+        'mv -f -- "$source" "$target" && exact_path "$target" && ! exact_path "$source"'
+    )
+    move = _with_native_case_entries(environment, r'''
+source, target, entry, restoring = sys.argv[1:]
+original = exact_path(source)
+present_target = exact_path(target)
+if restoring == "true" and original is None and present_target is not None:
+    sys.exit(0)
+if original is None or present_target is not None or identity(original) != entry or identity(target) != entry:
+    raise SystemExit(f"worktree entry changed at {source}")
+actual_name = os.path.basename(original)
+target_name = os.path.basename(target)
+if actual_name == normalize("NFD", actual_name):
+    target_name = normalize("NFD", target_name)
+os.rename(original, os.path.join(os.path.dirname(original), target_name))
+names.cache_clear()
+if exact_path(target) is None or exact_path(source) is not None:
+    raise SystemExit(f"worktree spelling did not change at {target}")
+''', fallback)
+    arguments = shlex.join((source, destination, identity, "true" if restoring else "false"))
+    script = (
+        f"cd -- {shlex.quote(workspace)} || exit\n"
+        f"set -- {arguments}\n{move}"
     )
     _complete(await environment.exec_cmd(script, timeout=120), f"candidate spelling change for {source}")
 

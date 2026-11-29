@@ -16,6 +16,7 @@ from opencollab.adapters._candidate_case_publish import (
     _current_spelling,
     _normalized_case_patch,
 )
+from opencollab.adapters._candidate_casepaths import _case_key
 from opencollab.adapters._candidate_physical import _physical_git
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
@@ -203,10 +204,10 @@ async def _apply_increment(
                         has_private_index=bool(physical_paths), repository=repository,
                     ))
                     # Renaming a directory also moves descendants outside the Git patch.
-                    moved_roots = tuple(source.casefold() for source, _destination in moves)
+                    moved_roots = tuple(_case_key(source) for source, _destination in moves)
                     if any(
                         keep == root or keep.startswith(root + "/") or root.startswith(keep + "/")
-                        for keep in map(str.casefold, preserved) for root in moved_roots
+                        for keep in map(_case_key, preserved) for root in moved_roots
                     ):
                         raise ValueError("candidate patch overlaps a preserved path")
                 # Let Git reject unsafe path aliases before a recursive backup can

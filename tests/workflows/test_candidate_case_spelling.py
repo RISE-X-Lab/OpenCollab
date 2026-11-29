@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shlex
 from pathlib import Path
+from unicodedata import normalize
 
 import pytest
 
@@ -60,6 +61,7 @@ def _repository(
     ("Inventory/Inner/Record.txt", "inventory/inner/RECORD.txt", "preserved"),
     ("Inventory.data", "inventory.data", "crlf"),
     ("État.txt", "état.txt", "unicode"),
+    ("E\u0301tat.txt", "e\u0301tat.txt", "decomposed"),
     ("Record.txt", "record.txt", "ignorecase-disabled"),
 ])
 async def test_candidate_adopts_exact_case_spelling(tmp_path, old, new, form):
@@ -89,7 +91,7 @@ async def test_candidate_adopts_exact_case_spelling(tmp_path, old, new, form):
             (workspace / "Inventory").rename(workspace / "inventory")
             (workspace / "inventory/Inner").rename(workspace / "inventory/inner")
             (workspace / "inventory/inner/Record.txt").rename(workspace / new)
-        elif form in {"unicode", "ignorecase-disabled"} or (form == "ignored" and case_insensitive):
+        elif form in {"unicode", "decomposed", "ignorecase-disabled"} or (form == "ignored" and case_insensitive):
             (workspace / old).rename(workspace / new)
         else:
             _git(workspace, "mv", "--", old, new)
@@ -101,7 +103,11 @@ async def test_candidate_adopts_exact_case_spelling(tmp_path, old, new, form):
     async def run(ctx, inputs):
         candidate = await ctx.candidate_workflow(edit, inputs, label="case spelling")
         assert candidate.output == "candidate verified", candidate.lifecycle_errors
-        assert {old, new} <= set(patch_paths(candidate.effective_diff))
+        paths = set(patch_paths(candidate.effective_diff))
+        if form == "decomposed":
+            assert {normalize("NFC", old), normalize("NFC", new)} <= {normalize("NFC", path) for path in paths}
+        else:
+            assert {old, new} <= paths
         if form == "edited":
             (repo / old).write_text(_TEXT.replace("original tail", "user tail"))
         if late_directory_file:
@@ -123,7 +129,11 @@ async def test_candidate_adopts_exact_case_spelling(tmp_path, old, new, form):
         assert _git(repo, "worktree", "list", "--porcelain") == original_worktrees
         return
     assert result.ok, (result.error, getattr(result.error, "__cause__", None))
-    assert _exact(repo, new) and not _exact(repo, old)
+    if form == "decomposed" and not case_insensitive:
+        names = {normalize("NFC", path.name) for path in repo.iterdir()}
+        assert normalize("NFC", new) in names and normalize("NFC", old) not in names
+    else:
+        assert _exact(repo, new) and not _exact(repo, old)
     assert (repo / "inventory.txt").read_text() == "42\n"
     assert (repo / "notes.txt").read_text() == "unstaged notes\n"
     assert _git(repo, "show", ":notes.txt") == "staged notes\n"
@@ -166,6 +176,7 @@ class _SwitchAfterRename(LocalEnvironment):
     ("record.txt", "Record.txt", False),
     ("Inventory/Record.txt", "inventory/RECORD.txt", False),
     ("Record.txt", "record.txt", True),
+    ("E\u0301tat.txt", "e\u0301tat.txt", False),
 ])
 async def test_case_rename_recovery_after_source_revision_change(tmp_path, old, new, edit):
     repo = _repository(tmp_path, old, _TEXT.encode())
@@ -185,6 +196,8 @@ async def test_case_rename_recovery_after_source_revision_change(tmp_path, old, 
         if "/" in old:
             (worktree / "Inventory").rename(worktree / "inventory")
             (worktree / "inventory/Record.txt").rename(worktree / new)
+        elif not old.isascii():
+            (worktree / old).rename(worktree / new)
         else:
             _git(worktree, "mv", "--", old, new)
         (worktree / "inventory.txt").write_text("42\n")
