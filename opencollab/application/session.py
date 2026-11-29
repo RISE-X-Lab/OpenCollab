@@ -773,6 +773,7 @@ class Session:
         restored_turn_start: int | None,
     ) -> None:
         phase = _restore_phase(raw_state.get("phase", SessionPhase.IDLE.value))
+        saved_message_count = len(restored.messages)
         if phase is SessionPhase.AWAITING_EVENTS:
             self._complete_missing_pending_rows(restored)
             if restored_turn_start is None and not restored.pending_events.is_empty():
@@ -838,8 +839,18 @@ class Session:
             if phase is not SessionPhase.STOPPED:
                 restored.mark_done()
                 restored.terminal_reason = "submitted"
-        if restored.phase is SessionPhase.IDLE and restored.pending_external_user_turn is None:
-            restored.active_turn_start_message_index = restored_turn_start
+        if restored.phase is SessionPhase.IDLE:
+            # The cursor can precede the first reply. Resume before later requests
+            # when the transcript contains model or tool output from this turn.
+            has_saved_turn_output = restored_turn_start is not None and any(
+                message.get("role") in {"assistant", "tool"}
+                for message in restored.messages[restored_turn_start:saved_message_count]
+            )
+            restored.active_turn_start_message_index = (
+                restored_turn_start
+                if has_saved_turn_output and restored.pending_external_user_turn is None
+                else None
+            )
         if restored.phase is SessionPhase.DONE or (
             restored.phase is SessionPhase.STOPPED and restored.terminal_reason == _FILTERED_OUTPUT_REASON
         ):
