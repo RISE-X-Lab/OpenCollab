@@ -28,6 +28,15 @@ DEFAULT_INTERNAL_COMMIT_TIMEOUT_SECONDS = 120.0
 class WorkflowRuntimeMixin:
     """Call cleanup, concurrency permits, and timeout helpers."""
 
+    async def _run_workflow_body(
+        self, workflow_fn: Callable[[Any, dict[str, Any]], Awaitable[Any]], args: dict[str, Any],
+    ) -> Any:
+        self._workflow_body_task = asyncio.current_task()
+        try:
+            return await workflow_fn(self, args)
+        finally:
+            self._workflow_body_task = None
+
     @contextmanager
     def _own_workflow_call(self) -> Iterator[None]:
         current = asyncio.current_task()

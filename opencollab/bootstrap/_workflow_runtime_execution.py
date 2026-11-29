@@ -176,7 +176,7 @@ async def run_workflow(
     imports = ExitStack()
     ctx._workflow_imports = imports
     try:
-        result = await fn(ctx, args)
+        result = await ctx._run_workflow_body(fn, args)
         body_returned_before_deadline = (
             deadline_monotonic is None or asyncio.get_running_loop().time() < deadline_monotonic
         )

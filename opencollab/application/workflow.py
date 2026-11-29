@@ -223,6 +223,7 @@ class WorkflowContext(
         self._pending_cleanup_tasks: set[asyncio.Task[Any]] = set()
         self._workspace_release_lock = asyncio.Lock()
         self._workflow_imports: ExitStack | None = None
+        self._workflow_body_task: asyncio.Task[Any] | None = None
         self._active_call_tasks: set[asyncio.Task[Any]] = set()
         self._active_session_tasks: set[asyncio.Task[Any]] = set()
         self._environment_acquisitions: set[asyncio.Future[Any]] = set()
@@ -556,8 +557,8 @@ class WorkflowContext(
 
         ``budget`` requests a per-call allowance from the remaining shared pool.
         None shares the available pool. An exhausted pool raises WorkflowBudgetExceeded
-        before session creation unless ``over_budget_ok`` permits the call. Calls
-        that own no agent slot or allocation can wait for outstanding reservations.
+        before session creation unless ``over_budget_ok`` permits the call.
+        Independent worker tasks can wait for outstanding reservations.
 
         ``tools`` accepts a preset name or a sequence of tools. Structured output
         and enforcement add their capture tool to that selection.

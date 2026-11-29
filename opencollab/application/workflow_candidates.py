@@ -526,7 +526,7 @@ class WorkflowCandidatesMixin:
                 child._workflow_imports = imports
                 budget_token = self._active_budget_lease.set(budget_lease)
                 try:
-                    output = await workflow_fn(child, dict(args))
+                    output = await child._run_workflow_body(workflow_fn, dict(args))
                 except Exception as exc:  # noqa: BLE001 - preserve candidate edits
                     output = None
                     self._record_agent_failure(label, exc)

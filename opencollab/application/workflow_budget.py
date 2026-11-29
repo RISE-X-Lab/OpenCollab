@@ -284,8 +284,10 @@ class WorkflowBudgetMixin:
         cap = _positive_budget(cap)
         if getattr(self, "_limit_mode", "environment") == "environment" and _unbounded_limits_enabled():
             return _BudgetLease(total=None, reserved=0, sessions=[])
+        # The workflow body can be responsible for letting its workers finish.
         can_wait = (
             wait_for_release
+            and self._workflow_body_task is not asyncio.current_task()
             and self._active_budget_lease.get() is None
             and self._active_concurrency_permit.get() is None
         )
