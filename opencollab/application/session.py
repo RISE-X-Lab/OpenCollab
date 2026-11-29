@@ -775,7 +775,7 @@ class Session:
         phase = _restore_phase(raw_state.get("phase", SessionPhase.IDLE.value))
         if phase is SessionPhase.AWAITING_EVENTS:
             self._complete_missing_pending_rows(restored)
-            if restored_turn_start is None:
+            if restored_turn_start is None and not restored.pending_events.is_empty():
                 # Legacy and malformed snapshots may not carry a valid answer
                 # cursor. Future messages begin at the restored transcript end,
                 # which excludes prior answers while retaining the resumed one.

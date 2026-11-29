@@ -18,7 +18,7 @@ ANSWER = "The shipment identifier is 731."
 
 @pytest.mark.parametrize("scene", [
     "single-user", "single-assistant", "single-no-newline", "two-record", "legacy-array", "native",
-    "invalid-native", "invalid-unversioned", "invalid-native-messages", "invalid-legacy",
+    "legacy-empty-awaiting", "invalid-native", "invalid-unversioned", "invalid-native-messages", "invalid-legacy",
 ])
 def test_cli_restores_legacy_jsonl_with_any_valid_record_count(tmp_path, monkeypatch, scene):
     monkeypatch.chdir(tmp_path)
@@ -46,6 +46,10 @@ def test_cli_restores_legacy_jsonl_with_any_valid_record_count(tmp_path, monkeyp
         serialized = json.dumps([row])
     elif scene == "native":
         serialized = json.dumps({"snapshot_version": 1, "messages": [row]})
+    elif scene == "legacy-empty-awaiting":
+        serialized = json.dumps({
+            "snapshot_version": 1, "messages": [row], "session_state": {"phase": "awaiting_events"},
+        })
     elif scene == "invalid-unversioned":
         serialized = json.dumps({"session_state": {"used_tokens": 0}, **row})
     elif scene == "invalid-native-messages":
