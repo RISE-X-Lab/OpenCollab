@@ -828,13 +828,16 @@ class Session:
             and raw_state.get("terminal_reason") is not None
             else None
         )
-        if phase in {SessionPhase.EXECUTING_TOOLS, SessionPhase.AUTOSAVING} and isinstance(submitted_summary, str):
-            # Accepted submissions survive interruption during their tool_end or autosave events.
+        if phase in {
+            SessionPhase.EXECUTING_TOOLS, SessionPhase.AUTOSAVING, SessionPhase.STOPPED,
+        } and isinstance(submitted_summary, str):
+            # Cancellation may save a stopped turn before its accepted summary enters the transcript.
             answer = {"role": "assistant", "content": submitted_summary}
             if not restored.messages or restored.messages[-1] != answer:
                 restored.append_message(answer)
-            restored.mark_done()
-            restored.terminal_reason = "submitted"
+            if phase is not SessionPhase.STOPPED:
+                restored.mark_done()
+                restored.terminal_reason = "submitted"
         if restored.phase is SessionPhase.DONE or (
             restored.phase is SessionPhase.STOPPED and restored.terminal_reason == _FILTERED_OUTPUT_REASON
         ):
