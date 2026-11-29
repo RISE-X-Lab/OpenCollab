@@ -734,14 +734,14 @@ each_store prune_store
             )
             publication_started = False
             try:
+                if before_publication is not None:
+                    await before_publication()
                 if "activate-originals" in snapshot.splitlines():
                     # Filesystems without hard links keep the original by
                     # moving it aside and giving Git an equivalent working copy.
                     _complete(await environment.exec_cmd(
                         workspace_vars + _ACTIVATE_ORIGINALS, timeout=900,
                     ), "candidate recovery preparation")
-                if before_publication is not None:
-                    await before_publication()
                 publication_started = True
                 yield
             except BaseException as failure:

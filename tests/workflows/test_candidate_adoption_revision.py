@@ -26,15 +26,20 @@ def _worktrees(repo):
 
 
 class _PausedPublication(LocalEnvironment):
-    def __init__(self, workspace, command):
+    def __init__(self, workspace, command, *, no_hardlinks=False):
         super().__init__(str(workspace))
         self.command = command
         self.paused = asyncio.Event()
         self.resume = asyncio.Event()
         self.applied = False
+        self.no_hardlinks = no_hardlinks
+        self.activation_needed = False
 
     async def exec_cmd(self, command, timeout=120.0, **kwargs):
+        if self.no_hardlinks and "hold_original() {" in command:
+            command = "ln() { return 1; }; " + command
         result = await super().exec_cmd(command, timeout, **kwargs)
+        self.activation_needed |= "activate-originals" in result.stdout.splitlines()
         if " apply --binary " in command:
             self.applied = True
         if self.command in command and not self.paused.is_set():
@@ -44,7 +49,9 @@ class _PausedPublication(LocalEnvironment):
         return result
 
 
-@pytest.mark.parametrize("event", ["nonconflicting-edit", "after-check", "after-apply", "overlapping-edit"])
+@pytest.mark.parametrize("event", [
+    "nonconflicting-edit", "after-check", "after-check-no-links", "after-apply", "overlapping-edit",
+])
 async def test_candidate_adoption_checks_source_revision_around_git_apply(tmp_path, event):
     repo = tmp_path / "source"
     repo.mkdir()
@@ -65,8 +72,13 @@ async def test_candidate_adoption_checks_source_revision_around_git_apply(tmp_pa
     _git(repo, "switch", "-q", "main")
     worktrees = _worktrees(repo)
     write, bash = builtin_tools("file_write", "bash", headless=False)
-    owner = _PausedPublication(repo, " apply --check --binary " if event == "after-check" else " apply --binary ")
+    before_apply = event.startswith("after-check")
+    owner = _PausedPublication(
+        repo, " apply --check --binary " if before_apply else " apply --binary ",
+        no_hardlinks=event == "after-check-no-links",
+    )
     caller_index = None
+    caller_inode = None
 
     async def edit(child, _inputs):
         await child.execute_verification(write, {"path": source.name, "mode": "create", "content": proposed})
@@ -77,7 +89,7 @@ async def test_candidate_adoption_checks_source_revision_around_git_apply(tmp_pa
         return "inventory verified"
 
     async def run(ctx, inputs):
-        nonlocal caller_index
+        nonlocal caller_index, caller_inode
         candidate = await ctx.candidate_workflow(edit, inputs, label="inventory")
         assert candidate.output == "inventory verified"
         assert "+print(price * 6)" in candidate.diff
@@ -91,6 +103,7 @@ async def test_candidate_adoption_checks_source_revision_around_git_apply(tmp_pa
             (repo / "notes.txt").write_text("User notes\n")
             _git(repo, "add", "notes.txt")
             caller_index = (repo / ".git/index").read_bytes()
+            caller_inode = source.stat().st_ino
         finally:
             owner.resume.set()
             await adoption
@@ -118,6 +131,9 @@ async def test_candidate_adoption_checks_source_revision_around_git_apply(tmp_pa
             else:
                 assert isinstance(result.error, CandidateWorkspaceTrackingError)
                 assert _inventory(repo) == 11
-        assert owner.applied == (event != "after-check")
+        assert owner.applied != before_apply
+        if event == "after-check-no-links":
+            assert owner.activation_needed
+            assert source.stat().st_ino == caller_inode
     finally:
         await owner.cleanup()
