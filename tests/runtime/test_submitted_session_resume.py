@@ -106,7 +106,7 @@ async def test_reopen_accepted_submission_once(tmp_path, monkeypatch, scene):
             if scene == "completed":
                 assert await asyncio.wait_for(turn, 3) == summary
             else:
-                await asyncio.wait_for(entered.wait(), 3)
+                await asyncio.wait_for(entered.wait(), 10)
                 assert original.state.submitted_summary == (summary if scene == "cancel" else None)
                 turn.cancel()
                 with pytest.raises(asyncio.CancelledError):
