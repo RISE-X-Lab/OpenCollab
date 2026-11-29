@@ -14,6 +14,7 @@ Pure application layer: domain + stdlib imports only.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -155,7 +156,14 @@ class WorkflowAgentsMixin:
             max_chars=prompt_chars,
         )
         capture_done = asyncio.Event()
-        submit_tool = SubmitFindingsTool(on_capture=capture_done.set)
+        accepted_at: float | None = None
+
+        def record_capture() -> None:
+            nonlocal accepted_at
+            accepted_at = time.monotonic()
+            capture_done.set()
+
+        submit_tool = SubmitFindingsTool(on_capture=record_capture)
         synth_label = f"{label}:synth" if label else "synth"
         session_budget = self._capped_session_budget(commit_reserve)
         try:
@@ -174,6 +182,7 @@ class WorkflowAgentsMixin:
             return None
 
         self._track_session(session)
+        deadline = None
         try:
             deadline = self._internal_commit_deadline()
             if caller_deadline is not None:
@@ -188,9 +197,14 @@ class WorkflowAgentsMixin:
         except Exception as exc:  # noqa: BLE001 — one dead salvage never kills the fleet
             self._record_agent_failure(synth_label, exc)
             await self.log(f"dead-scout synth failed ({synth_label}): {exc}")
-            return None
+            if not isinstance(exc, CallerTimeoutError):
+                return None
 
-        captured = submit_tool.captured
+        captured = (
+            submit_tool.captured
+            if deadline is not None and accepted_at is not None and accepted_at < deadline
+            else None
+        )
         report = format_findings_report(captured) if captured is not None else ""
         self._emit_dead_scout_synthesis(synth_label, ledger, captured, bool(report.strip()))
         return report if report.strip() else None
