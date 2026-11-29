@@ -164,20 +164,19 @@ async def _find_case_renames(
     staged = ""
     if base_revision is not None:
         staged = _complete(await environment.exec_cmd(
-            f"{git} diff --cached --no-renames --no-ext-diff --no-textconv --name-only --diff-filter=A -z "
+            f"{worktree_git or git} diff --cached --no-renames --no-ext-diff --no-textconv "
+            f"--name-only --diff-filter=A -z "
             f"{shlex.quote(base_revision)} --", timeout=900,
         ), "candidate staged case names")
     if not untracked and not staged:
         return ()
-    tracked_paths = f"{git} ls-files --cached -z"
-    if worktree_git is not None:
-        tracked_paths += f" && {worktree_git} ls-files --cached -z"
     listing = _complete(await environment.exec_cmd(
-        tracked_paths, timeout=900,
+        f"{git} ls-files --cached -z", timeout=900,
     ), "candidate tracked case names")
     others = tuple(filter(None, untracked.split("\0")))
-    tracked = tuple(dict.fromkeys(filter(None, listing.split("\0"))))
-    staged_names = {_case_key(path) for path in filter(None, staged.split("\0"))}
+    staged_paths = tuple(filter(None, staged.split("\0")))
+    tracked = tuple(dict.fromkeys((*filter(None, listing.split("\0")), *staged_paths)))
+    staged_names = {_case_key(path) for path in staged_paths}
     # An overlay can contain the stale and exact names together.
     targets = (*others, *(name for name in tracked if _case_key(name) in staged_names))
     return await _case_aliases(
@@ -230,4 +229,6 @@ async def _seed_case_rename_index(
     ), "candidate index initialization").strip()
     if ignore_case != "true":
         return ()
-    return await _find_case_renames(environment, workspace, git, worktree_git=worktree_git)
+    return await _find_case_renames(
+        environment, workspace, git, base_revision=base_revision, worktree_git=worktree_git,
+    )

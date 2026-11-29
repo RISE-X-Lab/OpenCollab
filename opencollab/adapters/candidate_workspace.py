@@ -285,14 +285,14 @@ class _CandidateLease:
             if ignore_case == "true":
                 await _capture_case_renames(self.base_environment, self.candidate_workspace, git)
             original_git = f"git -C {shlex.quote(self.candidate_workspace)}"
-            known = _complete(
-                await self.base_environment.exec_cmd(
-                    f"{original_git} ls-tree -r --name-only -z {shlex.quote(self.base_revision)} "
-                    f"&& {original_git} ls-files --cached -z",
-                    timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
-                ),
-                "candidate known paths",
-            )
+            known: set[str] = set()
+            for query in (f"ls-tree -r --name-only -z {shlex.quote(self.base_revision)}", "ls-files --cached -z"):
+                known.update(_complete(
+                    await self.base_environment.exec_cmd(
+                        f"{original_git} {query}", timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
+                    ),
+                    "candidate known paths",
+                ).split("\0"))
             remaining = _complete(
                 await self.base_environment.exec_cmd(
                     f"{git} ls-files --others -z",
@@ -303,7 +303,7 @@ class _CandidateLease:
             # Retain existing source and staged files when new ignore rules hide
             # them. The remaining listing supplies current files, so deletions
             # and file/directory replacements follow their actual contents.
-            omitted = sorted(set(known.split("\0")).intersection(remaining.split("\0")) - {""})
+            omitted = sorted(known.intersection(remaining.split("\0")) - {""})
             if omitted:
                 async with _candidate_temporary(
                     self.base_environment, self.source_workspace,

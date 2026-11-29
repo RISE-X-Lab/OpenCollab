@@ -56,7 +56,7 @@ async def _strict_worktree_patch(
             git_at_root = f"{indexed} -C {shlex.quote(workspace)} -c safe.directory={shlex.quote(workspace)}"
             worktree_git = f"{git} -C {shlex.quote(workspace)}"
             aliases = await _find_case_renames(
-                environment, workspace, git_at_root, worktree_git=worktree_git,
+                environment, workspace, git_at_root, base_revision=revision, worktree_git=worktree_git,
             )
             case_names = await files.enter_async_context(_case_rename_files(environment, workspace, aliases))
         return await _complete_patch(

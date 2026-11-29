@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shlex
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,7 @@ import pytest
 from opencollab.adapters._env_base import ExecResult
 from opencollab.adapters._env_local import LocalEnvironment
 from opencollab.adapters.candidate_workspace import EnvCandidateWorkspace, _raw_diff_at
-from tests.workflows.test_workflow_candidate_workspace import _repository
+from tests.workflows.test_workflow_candidate_workspace import _git, _repository
 
 
 @pytest.mark.parametrize("index_file", [None, "/tmp/candidate-index"])
@@ -67,3 +68,32 @@ async def test_candidate_inherits_and_delivers_raw_source_contents(tmp_path, mon
         if lease is not None:
             await lease.cleanup()
         await base.cleanup()
+
+
+async def test_candidate_delivers_with_large_tracked_path_list(tmp_path):
+    repo = _repository(tmp_path)
+    book = repo / "book"
+    book.mkdir()
+    for chapter in range(6200):
+        (book / f"{chapter:08}-{'outline-' * 12}.txt").write_text("chapter\n")
+    _git(repo, "add", "book")
+    _git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "Add book chapters")
+    (repo / "draft.txt").write_text("user draft\n")
+    index = (repo / ".git/index").read_bytes()
+    worktrees = _git(repo, "worktree", "list", "--porcelain")
+    environment = LocalEnvironment(str(repo))
+    workspace = EnvCandidateWorkspace(environment)
+    lease = None
+    try:
+        lease = await workspace.acquire("book-chapters")
+        assert await lease.environment.read_file("draft.txt") == "user draft\n"
+        await lease.environment.write_file("source.py", "print(42)\n")
+        await workspace.adopt(await lease.diff())
+        result = await environment.exec_cmd(shlex.join((sys.executable, "-B", "source.py")))
+        assert result.returncode == 0 and result.stdout == "42\n"
+        assert (repo / ".git/index").read_bytes() == index
+    finally:
+        if lease is not None:
+            await lease.cleanup()
+        await environment.cleanup()
+    assert _git(repo, "worktree", "list", "--porcelain") == worktrees
