@@ -330,7 +330,8 @@ async def _verify_commands(ctx: Any, commands: Sequence[Any], seconds: float | N
             truncated = any(getattr(result, key, False) for key in (
                 "stdout_truncated", "stderr_truncated", "stdout_dropped_bytes", "stderr_dropped_bytes",
             ))
-            completed = result.returncode == 0 and not truncated and not getattr(result, "timed_out", False)
+            timed_out = getattr(result, "timed_out", False)
+            completed = result.returncode == 0 and not truncated and not timed_out
             if records:
                 row["ok"] = completed and all(record.get("verified") is True for record in records)
             requires_test_evidence = tool.requires_test_evidence(command)
@@ -346,9 +347,12 @@ async def _verify_commands(ctx: Any, commands: Sequence[Any], seconds: float | N
                 if row["ok"] and not records and _static_printer_supplies(command, expected):
                     row["ok"] = False
                     row["reason"] = "expected output is supplied by a static printer"
+            if timed_out:
+                row["timed_out"] = True
+                row["reason"] = "verification command timed out"
         checks.append(row)
     return {
         "ok": bool(checks) and all(row["ok"] for row in checks),
-        "executed": bool(checks) and all(row["executed"] for row in checks),
+        "executed": bool(checks) and all(row["executed"] and not row.get("timed_out") for row in checks),
         "checks": checks,
     }

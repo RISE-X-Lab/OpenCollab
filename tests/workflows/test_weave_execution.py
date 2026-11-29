@@ -975,6 +975,73 @@ async def test_skipped_verification_keeps_the_completed_repair_pending(tmp_path,
     assert first["status"] == second["status"] == "completed"
     assert first["observable_progress"] is True and first["stagnant_rounds"] == 0
 
+async def test_repair_check_timeout_resumes_from_disk(tmp_path):
+    checkpoint = tmp_path / "state.json"
+    started = tmp_path / "check-started"
+    finished = tmp_path / "check-finished"
+    script = r"""
+from pathlib import Path
+from time import sleep
+
+assert Path("result.txt").read_text() == "correct\n"
+started = Path("check-started")
+if not started.exists():
+    started.touch()
+    sleep(30)
+Path("check-finished").touch()
+print("RESULT_OK")
+"""
+
+    class DiskChecks(FileChecks):
+        def __init__(self):
+            super().__init__(tmp_path)
+            (tmp_path / "check_result.py").write_text(script, encoding="utf-8")
+
+        def save_state(self, data):
+            temporary = checkpoint.with_suffix(".tmp")
+            temporary.write_text(json.dumps(data), encoding="utf-8")
+            temporary.replace(checkpoint)
+
+    adapter = DiskChecks()
+    model = FileModel()
+    config = _config(max_repair_rounds=1, stagnant_round_limit=1, final_check_timeout=1)
+    options = dict(llm=model, budget=20_000, limit_mode="explicit", trace=False, run_id="resume-timed-out-check")
+
+    async def flow(ctx, args):
+        return await run_weave(
+            ctx, [WeaveGroup("result", "write-stage")], config=config, adapter=adapter,
+            state=WeaveState(args["state"]) if "state" in args else None,
+        )
+
+    first = await _client(tmp_path).workflow(flow, **options)
+    assert first.ok and first.output["status"] == "unverified"
+    assert first.output["repair_stop_reason"] == "environment_or_unverified"
+    assert started.is_file() and not finished.exists()
+    assert (tmp_path / "result.txt").read_text() == "correct\n"
+    assert first.tokens == 24 and len(model.calls) == 4
+    assert adapter.checks[1].executed and adapter.checks[1].repair_targets
+    assert not adapter.checks[-1].executed and not adapter.checks[-1].repair_targets
+    row, = first.output["verification"]["report"]["checks"]
+    assert row["executed"] and row["timed_out"] and row["reason"] == "verification command timed out"
+
+    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+    pending, = saved["repair_rounds"]
+    assert pending["status"] == "running" and pending["result"]["tokens"] == 12
+    assert "stagnant_rounds" not in pending
+    assert not any(kind == "repair_finished" for kind, _ in adapter.updates)
+
+    adapter = DiskChecks()
+    config.final_check_timeout = 3
+    resumed = await _client(tmp_path).workflow(flow, {"state": saved}, **options)
+    assert resumed.ok and resumed.output["delivery_ok"] and finished.is_file()
+    assert resumed.tokens == 0 and resumed.output["total_tokens"] == 24 and len(model.calls) == 4
+    assert len(adapter.checks) == 1 and adapter.checks[0].passed
+    repaired, = json.loads(checkpoint.read_text(encoding="utf-8"))["repair_rounds"]
+    assert repaired["status"] == "completed" and repaired["session_id"] == pending["result"]["session_id"]
+    assert repaired["observable_progress"] and repaired["stagnant_rounds"] == 0
+    assert [kind for kind, _ in adapter.updates].count("repair_finished") == 1
+
+
 async def test_repair_progress_error_preserves_the_latest_check(tmp_path):
     progress_file = tmp_path / "progress.json"
     progress_file.mkdir()
