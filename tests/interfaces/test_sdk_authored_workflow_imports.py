@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import py_compile
 import sys
 from pathlib import Path
 
@@ -15,36 +17,57 @@ def _write_inventory_workflow(workspace, import_style, units):
     directory = workspace / "workflows"
     reports = directory / "_inventory" / "reports"
     reports.mkdir(parents=True)
-    (reports.parent / "measure.py").write_text(f"UNITS_PER_BOX = {units}\n")
+    (reports.parent / "__init__.py").touch()
     (reports / "totals.py").write_text(
         "from ..measure import UNITS_PER_BOX\n\n"
         "def total(count):\n    return count * UNITS_PER_BOX\n",
     )
     (directory / "label.txt").write_text(workspace.name)
-    module = {
-        "relative": "._inventory.reports.totals",
-        "absolute": "_inventory.reports.totals",
-        "missing": "_inventory.reports.missing",
+    setup = {
+        "relative": "from ._inventory.reports.totals import total",
+        "absolute": "from _inventory.reports.totals import total",
+        "missing": "from _inventory.reports.missing import total",
+        "entry": "def total(count):\n    return count * UNITS_PER_BOX",
+        "workspace": "from project_measure import UNITS_PER_BOX\n\ndef total(count):\n    return count * UNITS_PER_BOX",
     }[import_style]
     label = (
         "files(__package__).joinpath('label.txt').read_text()"
         if import_style == "relative" else repr(workspace.name)
     )
-    (directory / "report.py").write_text(
+    entry = directory / "report.py"
+    entry_source = (
         "from importlib.resources import files\n"
         "from pathlib import Path\n"
         "from opencollab import workflow\n"
-        f"from {module} import total\n\n"
+        f"{setup}\n\n"
         '@workflow(name="inventory-report")\n'
         "async def make_report(ctx, args):\n"
         "    count = total(args['count'])\n"
         "    Path(ctx.workspace_root, 'report.txt').write_text(f'Inventory total {count}.\\n')\n"
         "    summary = await ctx.agent('Summarize the inventory.', tools=[])\n"
-        f"    return {{'summary': summary, 'total': count, 'label': {label}}}\n",
+        f"    return {{'summary': summary, 'total': count, 'label': {label}}}\n"
     )
+    target = reports.parent / "measure.py"
+    if import_style == "workspace":
+        target = workspace / "project_measure.py"
+    elif import_style == "entry":
+        target = entry
+    suffix = entry_source if target == entry else ""
+    if target != entry:
+        entry.write_text(entry_source)
+    target.write_text(f"UNITS_PER_BOX = {units + 1}\n" + suffix)
+    return target, suffix
 
 
-@pytest.mark.parametrize("import_style", ["relative", "absolute", "missing"])
+def _edit_source_in_cache_second(source, suffix, stats, units):
+    source.write_text(f"UNITS_PER_BOX = {units}\n" + suffix)
+    os.utime(source, ns=(stats.st_atime_ns, stats.st_mtime_ns // 1_000_000_000 * 1_000_000_000 + 999_000_000))
+    edited = source.stat()
+    assert edited.st_size == stats.st_size
+    assert int(edited.st_mtime) == int(stats.st_mtime)
+
+
+@pytest.mark.parametrize("import_style", ["relative", "absolute", "missing", "entry", "workspace"])
 async def test_team_can_launch_workflow_with_sibling_module(tmp_path, monkeypatch, import_style):
     team = tmp_path / "team.yaml"
     team.write_text(
@@ -93,41 +116,51 @@ async def test_team_can_launch_workflow_with_sibling_module(tmp_path, monkeypatc
     roots = [("north", 7), ("south", 11)] if import_style == "relative" else [("local", 7)]
     for name, units in roots:
         workspace = tmp_path / name
-        _write_inventory_workflow(workspace, import_style, units)
+        source, suffix = _write_inventory_workflow(workspace, import_style, units)
+        stats = source.stat()
+        cache = Path(py_compile.compile(
+            str(source), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        ))
+        cache_bytes = cache.read_bytes()
         app = OpenCollab(
             workspace, model="offline-inventory", provider="openai",
             api_key=__name__, base_url="https://offline.invalid/v1",
             config={"llm_max_retries": 0, "max_output_tokens": 128},
         )
         report = workspace / "report.txt"
-        expected = {"summary": "Inventory confirmed.", "total": units * 6, "label": name}
-        if import_style == "relative":
-            direct = await app.workflow("inventory-report", {"count": 6}, trace=False, timeout=10)
-            assert direct.output == expected and direct.tokens == 4, (direct, direct.agent_failures)
-            report.unlink()
+        revisions = [units] if import_style == "missing" else [units, units + 2]
+        for revision, current_units in enumerate(revisions):
+            _edit_source_in_cache_second(source, suffix, stats, current_units)
+            expected = {"summary": "Inventory confirmed.", "total": current_units * 6, "label": name}
+            if import_style == "relative" and revision == 0:
+                direct = await app.workflow("inventory-report", {"count": 6}, trace=False, timeout=10)
+                assert direct.output == expected and direct.tokens == 4, (direct, direct.agent_failures)
+                report.unlink()
+                summaries.clear()
+
+            result = await app.team(
+                "Collect the inventory report.", config=team, artifacts=tmp_path / f"{name}-artifacts-{revision}",
+                trace=False, use_worktrees=False, allow_unisolated_shell=True, timeout=15,
+            )
+            assert result.ok and result.output == "Collected the workflow outcome."
+            record = results.pop()
+            saved = Path(record["artifacts"])
+            assert json.loads((saved / "result.json").read_text()) == record
+            assert cache.read_bytes() == cache_bytes
+            if import_style == "missing":
+                assert record["status"] == "failed"
+                reason = "ModuleNotFoundError: No module named '_inventory.reports.missing'"
+                assert record["result"]["reason"] == reason
+                assert not report.exists() and not summaries
+                assert result.tokens == 12
+                continue
+
+            assert record["status"] == "completed", record
+            assert record["result"]["output"] == expected
+            assert report.read_text() == f"Inventory total {current_units * 6}.\n"
+            assert summaries == ["Inventory confirmed."]
             summaries.clear()
-
-        result = await app.team(
-            "Collect the inventory report.", config=team, artifacts=tmp_path / f"{name}-artifacts",
-            trace=False, use_worktrees=False, allow_unisolated_shell=True, timeout=15,
-        )
-        assert result.ok and result.output == "Collected the workflow outcome."
-        record = results.pop()
-        saved = Path(record["artifacts"])
-        assert json.loads((saved / "result.json").read_text()) == record
-        if import_style == "missing":
-            assert record["status"] == "failed"
-            assert record["result"]["reason"] == "ModuleNotFoundError: No module named '_inventory.reports.missing'"
-            assert not report.exists() and not summaries
-            assert result.tokens == 12
-            continue
-
-        assert record["status"] == "completed", record
-        assert record["result"]["output"] == expected
-        assert report.read_text() == f"Inventory total {units * 6}.\n"
-        assert summaries == ["Inventory confirmed."]
-        summaries.clear()
-        assert result.tokens == 16
-        manifest = json.loads((saved / "workflow.json").read_text())
-        assert manifest["status"] == "completed"
-        assert manifest["tokens_spent"] == 4
+            assert result.tokens == 16
+            manifest = json.loads((saved / "workflow.json").read_text())
+            assert manifest["status"] == "completed"
+            assert manifest["tokens_spent"] == 4

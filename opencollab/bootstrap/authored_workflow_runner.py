@@ -10,7 +10,9 @@ import signal
 import sys
 from dataclasses import replace
 from functools import partial
+from importlib.machinery import ModuleSpec, PathFinder, SourceFileLoader
 from pathlib import Path
+from types import CodeType
 from typing import Any
 
 from opencollab.adapters.env import LocalEnvironment
@@ -25,6 +27,37 @@ from opencollab.bootstrap.workflow_runtime import WorkflowRuntimeResult, run_wor
 
 class _WorkflowOutputError(ValueError):
     runtime_result: WorkflowRuntimeResult
+
+
+class _CurrentSourceLoader(SourceFileLoader):
+    def get_code(self, fullname: str) -> CodeType:
+        # A same-size edit in the same second can still match the existing pyc.
+        path = self.get_filename(fullname)
+        return self.source_to_code(self.get_data(path), path)
+
+
+class _WorkflowPathFinder:
+    def __init__(self, workspace: Path, directory: Path, package_name: str) -> None:
+        self.roots = {workspace, directory}
+        self.package_prefix = package_name + "."
+
+    @staticmethod
+    def invalidate_caches() -> None:
+        PathFinder.invalidate_caches()
+
+    def find_spec(self, fullname: str, path=None, target=None) -> ModuleSpec | None:
+        spec = PathFinder.find_spec(fullname, path, target)
+        if spec is None or type(spec.loader) is not SourceFileLoader:
+            return spec
+        origin = Path(spec.loader.path)
+        relative = Path(*fullname.removeprefix(self.package_prefix).split("."))
+        if spec.submodule_search_locations is None:
+            relative = relative.with_suffix(origin.suffix)
+        else:
+            relative /= origin.name
+        if any(origin == root / relative for root in self.roots):
+            spec.loader = _CurrentSourceLoader(spec.name, str(origin))
+        return spec
 
 
 def _format_workflow_output(output: Any) -> Any:
@@ -100,12 +133,16 @@ async def _run(request: dict[str, Any]) -> dict[str, Any]:
         package_spec.submodule_search_locations = [source_directory]
         sys.modules[package_name] = importlib.util.module_from_spec(package_spec)
         entry_name = source.stem if source.stem.isidentifier() else "_entry"
-        spec = importlib.util.spec_from_file_location(f"{package_name}.{entry_name}", source)
+        module_name = f"{package_name}.{entry_name}"
+        loader = _CurrentSourceLoader(module_name, str(source))
+        spec = importlib.util.spec_from_file_location(module_name, source, loader=loader)
         if spec is None or spec.loader is None:
             raise ValueError("workflow source cannot be loaded")
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
         sys.path.insert(0, source_directory)
+        local_finder = _WorkflowPathFinder(workspace, source.parent, package_name)
+        sys.meta_path[:] = [local_finder if finder is PathFinder else finder for finder in sys.meta_path]
         spec.loader.exec_module(module)
         flow = getattr(module, request["entry"])
         if not callable(flow) and not callable(getattr(flow, "fn", None)):
