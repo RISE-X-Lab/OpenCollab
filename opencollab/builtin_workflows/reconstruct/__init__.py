@@ -19,6 +19,7 @@ import importlib
 import json
 import os
 import shutil
+import tokenize
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -255,6 +256,15 @@ def _archive_candidate(program: Path, candidates_dir: Path, iteration: int) -> P
             _remove_candidate_file(path, "archive", error)
             raise
         return path
+
+
+def _read_candidate_source(path: Path) -> str:
+    try:
+        with tokenize.open(path) as source:
+            return source.read()
+    except (SyntaxError, UnicodeError):
+        # The evaluator supplies decoding errors as candidate feedback.
+        return ""
 
 
 def _stage_relative_gitfile(source: Path, staged: Path) -> bool:
@@ -567,7 +577,7 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
         source = ""
         if archive is not None:
             archived.append(archive)
-            source = archive.read_text(encoding="utf-8")
+            source = _read_candidate_source(archive)
             score = round(stage_score(source, passed / len(examples) if examples else 0.0, examples), 4)
         promoted = not fails
         miss = uncovered() if promoted else set()
@@ -664,7 +674,7 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     for path in archived:
         fails = await failures(path) if examples else []
         acc = (len(examples) - len(fails)) / len(examples) if examples else 0.0
-        score = stage_score(path.read_text(encoding="utf-8"), acc, examples)
+        score = stage_score(_read_candidate_source(path), acc, examples)
         if score >= best_score:
             best_path, best_score = path, score
     if best_path is not None:

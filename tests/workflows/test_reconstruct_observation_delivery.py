@@ -35,8 +35,9 @@ class Model:
         self.sources = iter(sources)
 
     async def complete(self, messages, **kwargs):
-        if any(message["role"] == "tool" for message in messages):
-            return LLMResponse(content="Implemented the sum.", usage=Usage(4, 2), finish_reason="stop")
+        program = None if any(message["role"] == "tool" for message in messages) else next(self.sources)
+        if program is None:
+            return LLMResponse(content="Candidate ready.", usage=Usage(4, 2), finish_reason="stop")
         return LLMResponse(
             tool_calls=[{
                 "id": "write-candidate",
@@ -44,7 +45,7 @@ class Model:
                 "function": {
                     "name": "file_write",
                     "arguments": json.dumps({
-                        "path": self.filename, "mode": "create", "overwrite": True, "content": next(self.sources),
+                        "path": self.filename, "mode": "create", "overwrite": True, "content": program,
                     }),
                 },
             }],
@@ -126,6 +127,62 @@ async def test_reconstruct_callbacks_cannot_rewrite_observed_examples(tmp_path: 
     ]
     assert result.output["promotions"] == 1
     assert result.output["final_score"] == 0.997
+
+
+@pytest.mark.parametrize("case", ["large_int", "declared_encoding", "invalid_encoding"])
+async def test_reconstruct_scores_python_candidate_and_recovers(tmp_path: Path, case: str) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    candidate = tmp_path / "candidate.py"
+    latin1_program = SOURCE.replace('return sum(items)', 'return f"café {sum(items)}"')
+    precise_program = SOURCE.replace('return sum(items)', 'return sum(items) / 2')
+    original_bytes = None
+
+    if case == "large_int":
+        programs = (SOURCE.replace('return sum(items)', 'return 10**400'), precise_program)
+
+        def oracle(items):
+            return sum(items) / 2
+    elif case == "declared_encoding":
+        original_bytes = ("# coding: latin-1\n" + latin1_program).encode("latin-1")
+        candidate.write_bytes(original_bytes)
+        programs = (None,)
+
+        def oracle(items):
+            return f"café {sum(items)}"
+    else:
+        candidate.write_bytes(latin1_program.encode("latin-1"))
+        programs = (None, SOURCE)
+        oracle = sum
+
+    async def evaluate(staged, samples):
+        try:
+            outputs = await execute(staged, samples, tmp_path)
+        except AssertionError as error:
+            assert case == "invalid_encoding" and "SyntaxError" in str(error)
+            return [{"ok": False, "error": str(error)} for _ in samples]
+        return [{"ok": True, "output": value} for value in outputs]
+
+    task = ReconstructionTask(
+        input_type="list of integers", input_constraints="Any list of integers.",
+        function_name="solve", workspace=tmp_path, oracle=oracle, evaluate=evaluate,
+        random_inputs=lambda count, exclude: [[1, 3], [3, 5]], tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(tmp_path, model="scripted-local-model").workflow(
+        "reconstruct",
+        {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 2},
+        llm=Model(sources=programs), budget=60_000, limit_mode="explicit", trace=False,
+    )
+    assert result.ok, result.reason
+    accepted_round = 1 if case == "declared_encoding" else 2
+    assert result.output["iterations"] == accepted_round
+    assert result.output["promotions"] == 1
+    assert result.output["final_program"] == f"iter_{accepted_round:03d}.py"
+    assert [event["passed"] for event in result.output["events"] if "passed" in event] == (
+        [2] if accepted_round == 1 else [0, 2]
+    )
+    assert await execute(candidate, [[7, 11]], tmp_path) == [oracle([7, 11])]
+    if original_bytes is not None:
+        assert candidate.read_bytes() == original_bytes
 
 
 async def test_reconstruct_evaluation_preserves_plugin_discovery(tmp_path: Path) -> None:

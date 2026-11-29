@@ -54,7 +54,10 @@ def outputs_match(actual: Any, expected: Any) -> bool:
     if _is_real_number(expected) and _is_real_number(actual):
         if isinstance(expected, int):
             return actual == expected
-        return abs(actual - expected) < 1e-6
+        try:
+            return abs(actual - expected) < 1e-6
+        except OverflowError:
+            return False
     return actual == expected
 
 
