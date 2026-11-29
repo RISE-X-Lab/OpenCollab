@@ -262,7 +262,7 @@ def _read_candidate_source(path: Path) -> str:
     try:
         with tokenize.open(path) as source:
             return source.read()
-    except (SyntaxError, UnicodeError):
+    except (LookupError, SyntaxError, UnicodeError):
         # The evaluator supplies decoding errors as candidate feedback.
         return ""
 

@@ -129,7 +129,9 @@ async def test_reconstruct_callbacks_cannot_rewrite_observed_examples(tmp_path: 
     assert result.output["final_score"] == 0.997
 
 
-@pytest.mark.parametrize("case", ["large_int", "declared_encoding", "invalid_encoding"])
+@pytest.mark.parametrize(
+    "case", ["large_int", "rounded_int", "declared_encoding", "invalid_encoding", "non_text_codec"],
+)
 async def test_reconstruct_scores_python_candidate_and_recovers(tmp_path: Path, case: str) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     candidate = tmp_path / "candidate.py"
@@ -142,6 +144,14 @@ async def test_reconstruct_scores_python_candidate_and_recovers(tmp_path: Path, 
 
         def oracle(items):
             return sum(items) / 2
+    elif case == "rounded_int":
+        programs = (
+            SOURCE.replace("return sum(items)", "return sum(items) * 10**16 + 1"),
+            SOURCE.replace("return sum(items)", "return float(sum(items) * 10**16)"),
+        )
+
+        def oracle(items):
+            return float(sum(items) * 10**16)
     elif case == "declared_encoding":
         original_bytes = ("# coding: latin-1\n" + latin1_program).encode("latin-1")
         candidate.write_bytes(original_bytes)
@@ -150,7 +160,9 @@ async def test_reconstruct_scores_python_candidate_and_recovers(tmp_path: Path, 
         def oracle(items):
             return f"café {sum(items)}"
     else:
-        candidate.write_bytes(latin1_program.encode("latin-1"))
+        invalid_source = (latin1_program.encode("latin-1") if case == "invalid_encoding"
+                          else b"# coding: base64\n" + SOURCE.encode("ascii"))
+        candidate.write_bytes(invalid_source)
         programs = (None, SOURCE)
         oracle = sum
 
@@ -158,7 +170,7 @@ async def test_reconstruct_scores_python_candidate_and_recovers(tmp_path: Path, 
         try:
             outputs = await execute(staged, samples, tmp_path)
         except AssertionError as error:
-            assert case == "invalid_encoding" and "SyntaxError" in str(error)
+            assert case in {"invalid_encoding", "non_text_codec"} and "SyntaxError" in str(error)
             return [{"ok": False, "error": str(error)} for _ in samples]
         return [{"ok": True, "output": value} for value in outputs]
 

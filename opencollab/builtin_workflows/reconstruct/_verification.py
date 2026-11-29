@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import ast
 import json
+import math
+from fractions import Fraction
 from typing import Any
 
 MEMORISED_INPUTS_THRESHOLD = 3  # distinct non-trivial observed inputs embedded as literals
@@ -54,10 +56,9 @@ def outputs_match(actual: Any, expected: Any) -> bool:
     if _is_real_number(expected) and _is_real_number(actual):
         if isinstance(expected, int):
             return actual == expected
-        try:
-            return abs(actual - expected) < 1e-6
-        except OverflowError:
-            return False
+        if isinstance(actual, int):
+            return math.isfinite(expected) and abs(Fraction(expected) - actual) < 1e-6
+        return abs(actual - expected) < 1e-6
     return actual == expected
 
 
