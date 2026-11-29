@@ -29,7 +29,7 @@ from opencollab.application._scheduler_constants import (
 )
 from opencollab.application.scheduler_types import QueuedTeammateMessage
 from opencollab.domain.identity import role_collision_key
-from opencollab.domain.session import SessionPhase
+from opencollab.domain.session import SessionPhase, is_pending_user_message
 
 logger = logging.getLogger(__name__)
 
@@ -357,9 +357,7 @@ class MessagingMixin:
         committed_ids = self._message_ids_in_history(state)
         restored: list[QueuedTeammateMessage] = []
         for item in list(pending):
-            if not isinstance(item, dict) or not item.get("content"):
-                continue
-            if item.get("delivery_status") == "rejected":
+            if not is_pending_user_message(item):
                 continue
             xml = str(item["content"])
             message_id = str(item.get("message_id") or self._message_id_from_xml(xml) or "")

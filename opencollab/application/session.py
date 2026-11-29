@@ -52,7 +52,7 @@ from opencollab.application.tool_execution import ToolExecutionUseCase
 from opencollab.domain.agent import Agent
 from opencollab.domain.events import SessionRuntimeEvent as SessionEvent
 from opencollab.domain.pending import PendingRow, RowKind, RowStatus
-from opencollab.domain.session import SessionPhase, SessionState, same_snapshot_value
+from opencollab.domain.session import SessionPhase, SessionState, is_pending_user_message, same_snapshot_value
 from opencollab.domain.tool_loops import LoopState
 
 if TYPE_CHECKING:
@@ -848,7 +848,7 @@ class Session:
                 and saved_message_count > 0
                 and restored_turn_start == saved_message_count
                 and restored.messages[saved_message_count - 1].get("role") == "user"
-                and not restored.pending_user_messages
+                and not any(is_pending_user_message(message) for message in restored.pending_user_messages)
             )
             # Wind-down records its token mark before the protected model call.
             wind_down_pending = (

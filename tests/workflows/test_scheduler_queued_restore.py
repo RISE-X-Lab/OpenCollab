@@ -275,6 +275,13 @@ async def test_active_restore_rejects_missing_sender_without_blocking_new_turn(
         assert await asyncio.wait_for(first, 2) == f"answer-{expected_calls}"
         assert len(continuation.calls) == expected_calls
         assert continuation.calls[-1][-1]["content"].startswith("new request")
+        second_snapshot = tmp_path / "second-step.json"
+
+        def save_second_step(event):
+            if event.type == "step_start":
+                restored.save(str(second_snapshot))
+
+        restored.event_bus.subscribe(save_second_step)
         assert await resumed.run("second request") == f"answer-{expected_calls + 1}"
         deliveries = [message for message in restored.messages
                       if message["role"] == "user" and "QUEUED_WORK" in message["content"]]
@@ -293,6 +300,28 @@ async def test_active_restore_rejects_missing_sender_without_blocking_new_turn(
         assert restored.phase is SessionPhase.DONE
         assert restored.state.pending_external_user_turn is None
         assert not resumed._message_inbox.get(0)
+
+        second_state = OpenCollab.read_session_snapshot(second_snapshot)
+        assert second_state["session_state"]["phase"] == "calling_llm"
+        assert [item["delivery_status"] for item in second_state.get("pending_messages", [])] == (
+            [] if restore_sender else ["rejected"]
+        )
+        next_provider = _Provider()
+        reopened_lead = load_session(
+            str(second_snapshot), agent=Agent(name="lead", system_prompt="lead"), llm=next_provider,
+            env=LocalEnvironment(str(tmp_path)),
+        )
+        reopened = Scheduler(
+            session_factory=_Factory(_Provider()), worktree_pool=fake_worktree_pool(), event_sink=EventBus(),
+        )
+        reopened.register_lead(reopened_lead)
+        try:
+            assert await asyncio.wait_for(reopened.run("third request"), 2) == "answer-2"
+            assert len(next_provider.calls) == 2
+            assert next_provider.calls[0][-1]["content"].startswith("second request")
+            assert next_provider.calls[1][-1]["content"].startswith("third request")
+        finally:
+            await reopened.cleanup()
     finally:
         continuation.release.set()
         await resumed.cleanup()

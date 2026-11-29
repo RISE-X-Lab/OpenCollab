@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, TypeGuard
 
 from opencollab.domain.pending import PendingEventTable
 from opencollab.domain.tool_loops import LoopState
@@ -34,6 +34,14 @@ def same_snapshot_value(left: Any, right: Any) -> bool:
             return math.copysign(1, left) == math.copysign(1, right)
         return left == right
     return type(left) is type(right) and left == right
+
+
+def is_pending_user_message(message: object) -> TypeGuard[dict[str, Any]]:
+    return (
+        isinstance(message, dict)
+        and bool(message.get("content"))
+        and message.get("delivery_status") != "rejected"
+    )
 
 
 def _now_iso() -> str:
