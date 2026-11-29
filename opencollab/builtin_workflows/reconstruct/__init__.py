@@ -282,11 +282,17 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
     try:
         # Keep the outer namespace free of __init__.py so package discovery skips it.
         staged = directory / "workspace.copy"
-        staged.mkdir()
         # Match the nested module path that -m derives from the dotted filesystem name.
         module_path = directory / "workspace" / "copy"
         module_path.parent.mkdir()
-        module_path.symlink_to(Path("..") / staged.name, target_is_directory=True)
+        try:
+            module_path.symlink_to(Path("..") / staged.name, target_is_directory=True)
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}:
+                raise
+            staged = module_path.parent
+        else:
+            staged.mkdir()
         archive_dir = Path(os.path.abspath(archive.parent))
         for part in relative.parts:
             target = source / part

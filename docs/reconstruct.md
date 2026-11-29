@@ -80,7 +80,8 @@ For a Python package, use the module's configured name and start the
 subprocess in the staged Python import root. The callback path can be under
 any of the staging locations above. A temporary directory name can include
 a dot. Module execution may use an alias path to the same staged file.
-The final path components match
+Standalone files use the ordinary staging directory when the filesystem
+cannot create the alias. The final path components match
 `candidate_file` relative to the Python import root. This example assumes a
 local agent environment and a module that takes a JSON input list and prints
 a JSON output list.

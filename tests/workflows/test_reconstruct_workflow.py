@@ -109,6 +109,23 @@ def test_missing_candidate_reports_no_examples_passed(tmp_path: Path) -> None:
     assert result["final_score"] is None
 
 
+@pytest.mark.parametrize("error_number", sorted({errno.ENOTSUP, errno.EOPNOTSUPP}))
+def test_reconstruct_evaluates_a_standalone_script_without_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_number: int,
+) -> None:
+    def unsupported_symlink(*args, **kwargs):
+        raise OSError(error_number, "filesystem does not support symlinks")
+
+    monkeypatch.setattr(Path, "symlink_to", unsupported_symlink)
+    task = make_task(tmp_path)
+    result = _run(task, ScriptedContext(tmp_path, programs=[CORRECT]), max_iterations=1, early_stop=1)
+
+    assert result["promotions"] == 1
+    assert (tmp_path / task.candidate_file).read_text(encoding="utf-8") == CORRECT
+    assert (tmp_path / ".oc_candidates" / result["final_program"]).read_text(encoding="utf-8") == CORRECT
+    assert not list(tmp_path.glob("_oc_evaluate_*"))
+
+
 @pytest.mark.parametrize("random_value", [(2, -3), [2, -3]])
 def test_random_tuple_and_agent_json_list_count_as_one_input(
     tmp_path: Path, random_value: tuple[int, int] | list[int]
