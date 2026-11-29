@@ -48,9 +48,7 @@ def _team(tmp_path, *, start_ending="success", child=False):
     first = record
     if start_ending == "error":
         first += "\nexit 3"
-    elif start_ending == "timeout":
-        first += "\nsleep 60"
-    start_timeout = 0.02 if start_ending == "timeout" else 2
+    timed_hook = "    - command: sleep 60\n      timeout: 0.02\n" if start_ending == "timeout" else ""
     child_role = "  worker:\n    prompt: Worker role.\n    tools: []\n" if child else ""
     lead_tools = "[file_read, spawn_agent]" if child else "[file_read]"
     topology = "  lead: [worker]\n  worker: []\n" if child else "  lead: []\n"
@@ -58,7 +56,8 @@ def _team(tmp_path, *, start_ending="success", child=False):
     path.write_text(
         "entry: lead\nroles:\n  lead:\n    prompt: Read the startup marker.\n"
         f"    tools: {lead_tools}\n{child_role}topology:\n{topology}hooks:\n"
-        f"  SessionStart:\n    - command: {json.dumps(first)}\n      timeout: {start_timeout}\n"
+        f"  SessionStart:\n    - command: {json.dumps(first)}\n      timeout: 2\n"
+        f"{timed_hook}"
         "    - command: 'printf INITIALIZED > startup.txt'\n"
         f"  Stop:\n    - command: {json.dumps(record)}\n"
         f"  SubagentStop:\n    - command: {json.dumps(record)}\n",
@@ -66,7 +65,7 @@ def _team(tmp_path, *, start_ending="success", child=False):
     return path
 
 @pytest.mark.parametrize("start_ending", ["success", "error", "timeout"])
-async def test_public_team_start_initializes_before_file_read(tmp_path, monkeypatch, start_ending):
+async def test_public_team_start_initializes_before_file_read(tmp_path, monkeypatch, caplog, start_ending):
     monkeypatch.setattr(container, "LLMClient", _Model)
     _Model.requests = []
     team = _team(tmp_path, start_ending=start_ending)
@@ -78,6 +77,10 @@ async def test_public_team_start_initializes_before_file_read(tmp_path, monkeypa
     assert result.output == "startup marker available"
     assert (tmp_path / "startup.txt").read_text() == "INITIALIZED"
     assert (tmp_path / "lifecycle.txt").read_text().splitlines() == ["SessionStart 0", "Stop 0"]
+    if start_ending == "error":
+        assert "hook command exited 3" in caplog.text
+    elif start_ending == "timeout":
+        assert "hook command timed out after 0.02s: sleep 60" in caplog.text
     assert any("INITIALIZED" in message.get("content", "") for message in _Model.requests[-1]
                if message["role"] == "tool")
 
