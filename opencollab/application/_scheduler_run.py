@@ -148,12 +148,13 @@ class SchedulerRunMixin:
                 self._start_agent_task(aid, session)
             await self._wait_for_restored_turn(aid, turn_start)
 
-        # A snapshot can capture the durable gap after an external user message
-        # was accepted but before its driver task began. Finish that queued turn
-        # before accepting another external message, so restore never fuses two
-        # unrelated user requests into one provider prompt.
+        # A reopened IDLE session can still own a queued or interrupted turn.
+        turn_start = None
         if getattr(session.state, "pending_external_user_turn", None) is not None:
             turn_start = len(session.state.messages)
+        elif session.state.phase is SessionPhase.IDLE:
+            turn_start = session.state.active_turn_start_message_index
+        if turn_start is not None:
             self._reserve_turn_lease(aid)
             self._start_agent_task(aid, session)
             await self._wait_for_restored_turn(aid, turn_start)

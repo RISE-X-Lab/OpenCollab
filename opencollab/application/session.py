@@ -838,6 +838,8 @@ class Session:
             if phase is not SessionPhase.STOPPED:
                 restored.mark_done()
                 restored.terminal_reason = "submitted"
+        if restored.phase is SessionPhase.IDLE and restored.pending_external_user_turn is None:
+            restored.active_turn_start_message_index = restored_turn_start
         if restored.phase is SessionPhase.DONE or (
             restored.phase is SessionPhase.STOPPED and restored.terminal_reason == _FILTERED_OUTPUT_REASON
         ):

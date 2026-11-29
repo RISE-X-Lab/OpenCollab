@@ -217,9 +217,8 @@ class SessionState:
     # it yet. Unlike scheduler-owned ``pending_user_messages``, this records
     # the crash window between accepting a public turn and starting its driver.
     pending_external_user_turn: dict[str, Any] | None = None
-    # First message position *after* the history visible when the active turn
-    # began. It is retained only while a deferred turn is suspended so a
-    # restored runner can keep answer lookup within that turn.
+    # First message position after the initial turn context. Retained across
+    # suspension and restore to keep answer lookup within the same turn.
     active_turn_start_message_index: int | None = None
     # None retains whole-history answer lookup for legacy completed snapshots.
     completed_turn_start_message_index: int | None = field(default=None, kw_only=True)

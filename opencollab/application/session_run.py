@@ -324,7 +324,8 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             self.state.resume_to_idle()
             self.state.set_phase(SessionPhase.AWAITING_EVENTS)
             entry_phase = SessionPhase.AWAITING_EVENTS
-        if self.state.pending_external_user_turn is not None and entry_phase.is_terminal():
+        queued_turn = self.state.pending_external_user_turn
+        if queued_turn is not None and entry_phase.is_terminal():
             self.state.resume_to_idle()
             entry_phase = SessionPhase.IDLE
         if entry_phase is SessionPhase.IDLE:
@@ -341,8 +342,11 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             if self._turn_start_message_index is None and entry_phase is SessionPhase.DONE:
                 self._turn_start_message_index = 0
         else:
-            self._turn_start_message_index = len(self.state.messages)
-            self.state.start_active_turn(self._turn_start_message_index)
+            turn_start = self.state.active_turn_start_message_index
+            if entry_phase is not SessionPhase.IDLE or queued_turn is not None or turn_start is None:
+                turn_start = len(self.state.messages)
+            self._turn_start_message_index = turn_start
+            self.state.start_active_turn(turn_start)
 
         if entry_phase is SessionPhase.AWAITING_EVENTS:
             self._resume_from_awaiting()
