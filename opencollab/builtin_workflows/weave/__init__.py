@@ -503,15 +503,15 @@ class _WeaveRun:
         self, row: dict[str, Any], before: WeaveCheck, stagnant: int,
     ) -> tuple[WeaveCheck, int]:
         report = await self.full_check()
+        if "before_verification" not in row:
+            row["before_verification"] = asdict(before)
+        self.record_full_check(report)
         if not report.executed:
-            row.setdefault("before_verification", asdict(before))
-            self.record_full_check(report)
             return report, stagnant
         advanced = self.adapter.improved(before, report)
         stagnant = 0 if advanced else stagnant + 1
         row.update(row.pop("result"), observable_progress=advanced, stagnant_rounds=stagnant)
         row.pop("before_verification", None)
-        self.record_full_check(report)
         self.persist("repair_finished", number=row["round"], result=row, check=report)
         return report, stagnant
 

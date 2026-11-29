@@ -975,6 +975,50 @@ async def test_skipped_verification_keeps_the_completed_repair_pending(tmp_path,
     assert first["status"] == second["status"] == "completed"
     assert first["observable_progress"] is True and first["stagnant_rounds"] == 0
 
+async def test_repair_progress_error_preserves_the_latest_check(tmp_path):
+    progress_file = tmp_path / "progress.json"
+    progress_file.mkdir()
+
+    class ProgressReport(FileChecks):
+        def improved(self, before, after):
+            advanced = super().improved(before, after)
+            progress_file.write_text(json.dumps(advanced), encoding="utf-8")
+            return advanced
+
+    adapter = ProgressReport(tmp_path)
+    model = FileModel()
+
+    async def flow(ctx, args):
+        state = WeaveState(args["state"]) if "state" in args else None
+        return await run_weave(ctx, [WeaveGroup("result", "write-stage")],
+                               config=_config(max_repair_rounds=1), adapter=adapter, state=state)
+
+    options = dict(llm=model, budget=20_000, limit_mode="explicit", trace=False, run_id="resume-progress")
+    failed = await _client(tmp_path).workflow(flow, **options)
+    assert failed.status == "failed" and isinstance(failed.error, IsADirectoryError)
+    assert failed.tokens == 24 and len(model.calls) == 4
+    assert [check.passed for check in adapter.checks] == [False, False, True]
+    assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "correct\n"
+    saved = json.loads(json.dumps(adapter.saved[-1]))
+    assert saved["status"] == "failed" and saved["delivery_ok"] is False
+    assert saved["verification"]["ok"] is True
+    pending, = saved["repair_rounds"]
+    assert pending["status"] == "running"
+    assert pending["before_verification"]["ok"] is False
+    events = [(kind, data["number"]) for kind, data in adapter.updates
+              if kind in {"check_finished", "repair_finished"}]
+    assert events == [("check_finished", 0), ("check_finished", 1)]
+
+    progress_file.rmdir()
+    adapter = ProgressReport(tmp_path)
+    resumed = await _client(tmp_path).workflow(flow, {"state": saved}, **options)
+    assert resumed.ok and resumed.output["delivery_ok"] is True
+    assert resumed.tokens == 0 and resumed.output["total_tokens"] == 24 and len(model.calls) == 4
+    assert len(adapter.checks) == 1 and adapter.checks[0].passed
+    repair, = resumed.output["repair_rounds"]
+    assert repair["status"] == "completed" and repair["session_id"] == pending["result"]["session_id"]
+    assert repair["observable_progress"] is True and repair["stagnant_rounds"] == 0
+
 async def test_error_checkpoint_preserves_the_verifier_error(tmp_path):
     class Failing(FileChecks):
         async def verify(self, ctx, targets, seconds):
