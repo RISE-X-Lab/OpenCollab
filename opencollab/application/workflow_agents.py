@@ -197,14 +197,12 @@ class WorkflowAgentsMixin:
         except Exception as exc:  # noqa: BLE001 — one dead salvage never kills the fleet
             self._record_agent_failure(synth_label, exc)
             await self.log(f"dead-scout synth failed ({synth_label}): {exc}")
-            if not isinstance(exc, CallerTimeoutError):
+            if not isinstance(exc, CallerTimeoutError) or accepted_at is None:
                 return None
 
-        captured = (
-            submit_tool.captured
-            if deadline is not None and accepted_at is not None and accepted_at < deadline
-            else None
-        )
+        captured = submit_tool.captured
+        if accepted_at is not None and (deadline is None or accepted_at >= deadline):
+            captured = None
         report = format_findings_report(captured) if captured is not None else ""
         self._emit_dead_scout_synthesis(synth_label, ledger, captured, bool(report.strip()))
         return report if report.strip() else None
