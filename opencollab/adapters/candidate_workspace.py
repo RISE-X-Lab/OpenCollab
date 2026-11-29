@@ -952,6 +952,8 @@ class EnvCandidateWorkspace:
         self,
         patch: str,
         preserve_paths: Sequence[str] = (),
+        *,
+        expected_revision: str | None = None,
     ) -> None:
         if not isinstance(patch, str) or not patch.strip():
             raise ValueError("candidate patch must be non-empty")
@@ -961,11 +963,12 @@ class EnvCandidateWorkspace:
         )
         await _apply_increment(
             self._environment, await self._repository_root(), patch, preserved,
+            expected_revision=expected_revision,
         )
 
     async def adopt_run(self, candidate: Any, preserve_paths: Sequence[str] = ()) -> None:
         if candidate.delivery_diff is None or candidate.delivery_source_diff != candidate.diff:
-            await self.adopt(candidate.diff, preserve_paths)
+            await self.adopt(candidate.diff, preserve_paths, expected_revision=candidate.source_revision)
             return
         patch = candidate.effective_diff
         if not patch.strip():
@@ -977,6 +980,7 @@ class EnvCandidateWorkspace:
         root = await self._repository_root()
         await _apply_increment(
             self._environment, root, patch, preserved,
+            expected_revision=candidate.source_revision,
             physical_paths=tuple(dict.fromkeys((
                 *candidate.delivery_paths,
                 *await _physical_paths(self._environment, root, patch),

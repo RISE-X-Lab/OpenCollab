@@ -537,6 +537,7 @@ async def _adoption_transaction(
     environment: Any, workspace: str, paths: Sequence[str], *, repository: bool,
     replay: Callable[[str, str | None, str | None], Awaitable[None]],
     attributes_file: str | None = None,
+    before_publication: Callable[[], Awaitable[None]] | None = None,
 ) -> AsyncIterator[None]:
     # Own a missing or non-directory ancestor too, so rollback also reverses
     # directory creation and file/directory replacements without following links.
@@ -739,6 +740,8 @@ each_store prune_store
                     _complete(await environment.exec_cmd(
                         workspace_vars + _ACTIVATE_ORIGINALS, timeout=900,
                     ), "candidate recovery preparation")
+                if before_publication is not None:
+                    await before_publication()
                 publication_started = True
                 yield
             except BaseException as failure:

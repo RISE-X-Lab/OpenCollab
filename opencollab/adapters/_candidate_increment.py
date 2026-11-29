@@ -14,6 +14,7 @@ from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
 from opencollab.adapters.git_patch import _git_command_and_config_guard
 from opencollab.adapters.tools.base import host_write_locks
+from opencollab.application.workflow_candidates import CandidateWorkspaceTrackingError
 from opencollab.patches import patch_paths
 
 
@@ -108,7 +109,7 @@ async def _candidate_write_locks(
 async def _apply_increment(
     environment: Any, workspace: str, patch: str,
     preserve_paths: Sequence[str] = (), *, repository: bool = True, strict: bool = False,
-    physical_paths: Sequence[str] = (),
+    physical_paths: Sequence[str] = (), expected_revision: str | None = None,
 ) -> None:
     """Apply one complete increment atomically without changing the real index."""
     if not isinstance(patch, str) or not patch.strip():
@@ -116,6 +117,14 @@ async def _apply_increment(
     preserved = tuple(_safe_path(path) for path in preserve_paths)
     # Directory copies can sit below an unrelated Git worktree.
     git_prefix = "git" if repository else "GIT_DIR=/dev/null git"
+
+    async def check_revision() -> None:
+        current = _complete(await environment.exec_cmd(
+            f"git -C {shlex.quote(workspace)} rev-parse --verify HEAD", timeout=120,
+        ), "candidate source revision").strip()
+        if current != expected_revision:
+            raise CandidateWorkspaceTrackingError("source worktree changed during candidate adoption")
+
     async with _patch_temporary(
         environment, workspace, patch, prefix=".candidate-adopt-", suffix=".patch",
         cleanup_best_effort=True, repository=repository,
@@ -210,11 +219,15 @@ async def _apply_increment(
                 async with _adoption_transaction(
                     environment, workspace, paths, repository=repository,
                     replay=replay, attributes_file=attributes_file,
+                    before_publication=check_revision if expected_revision is not None else None,
                 ):
                     try:
                         _complete(await environment.exec_cmd(
                             f"{command} apply --binary --whitespace=nowarn -- {shlex.quote(candidate_file)}",
                             timeout=120,
                         ), operation)
+                        # A Git checkout can move HEAD while worktree-only apply is running.
+                        if expected_revision is not None:
+                            await check_revision()
                     finally:
                         await resources.aclose()
