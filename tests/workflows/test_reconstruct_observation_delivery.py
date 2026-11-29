@@ -1,6 +1,8 @@
 """Exercise Reconstruct with a subprocess adapter that consumes JSON request fields."""
 
 import asyncio
+import errno
+import importlib
 import json
 import os
 import py_compile
@@ -179,6 +181,89 @@ solve = adjust
     assert result.output["iterations"] == 1 and result.output["promotions"] == 1
     assert (tmp_path / filename).read_text(encoding="utf-8") == correct
     assert not list(tmp_path.glob("_oc_evaluate_*"))
+
+
+@pytest.mark.parametrize("archive_fallback", [False, True], ids=["workspace", "archive"])
+async def test_reconstruct_evaluates_archived_source_with_canonical_imports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, archive_fallback: bool,
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    package = tmp_path / "src" / "catalog" / "pricing"
+    package.mkdir(parents=True)
+    (package.parent / "__init__.py").touch()
+    (package / "__init__.py").write_text(
+        """from dataclasses import dataclass
+from importlib.resources import files
+
+RATE = int(files(__name__).joinpath("rate.txt").read_text(encoding="utf-8"))
+
+@dataclass(frozen=True)
+class Offer:
+    units: int
+""", encoding="utf-8",
+    )
+    (package / "validator.py").write_text(
+        """from . import Offer, RATE
+
+def value_with_rate(offer):
+    assert isinstance(offer, Offer)
+    return offer.units + RATE
+""", encoding="utf-8",
+    )
+    (package / "rate.txt").write_text("3\n", encoding="utf-8")
+    entry = """
+if __name__ == "__main__":
+    import json, sys
+    print(json.dumps([solve(value) for value in json.loads(sys.argv[1])]))
+"""
+    correct = """from . import Offer
+from catalog.pricing.validator import value_with_rate
+
+def solve(value):
+    return value_with_rate(Offer(value))
+""" + entry
+    wrong = "def solve(value):\n    return value - 3\n" + entry
+    filename = "src/catalog/pricing/offer.py"
+    module_path = Path(filename).relative_to("src")
+    delivered = tmp_path / filename
+    if archive_fallback:
+        reconstruct_module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
+        mkdtemp = reconstruct_module.mkdtemp
+
+        def make_evaluation_directory(*, dir, prefix):
+            if dir in {tmp_path, package}:
+                raise PermissionError(errno.EACCES, "staging directory creation denied")
+            return mkdtemp(dir=dir, prefix=prefix)
+
+        monkeypatch.setattr(reconstruct_module, "mkdtemp", make_evaluation_directory)
+    reevaluated = []
+
+    async def evaluate(candidate, inputs):
+        if archive_fallback:
+            assert candidate.is_relative_to(tmp_path / ".oc_candidates")
+        import_root = candidate.parents[len(module_path.parts) - 1]
+        outputs = await execute(candidate, inputs, import_root, as_module=True)
+        if candidate.read_text(encoding="utf-8") == correct and delivered.read_text(encoding="utf-8") == wrong:
+            reevaluated.append(outputs)
+        return [{"ok": True, "output": output} for output in outputs]
+
+    task = ReconstructionTask(
+        input_type="integer", input_constraints="Any integer.", function_name="solve",
+        workspace=tmp_path, candidate_file=filename, oracle=lambda value: value + 3,
+        evaluate=evaluate, random_inputs=lambda count, exclude: [1, 2] if not exclude else [3, 4, 5],
+        tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(tmp_path, model="scripted-local-model").workflow(
+        "reconstruct",
+        {"task": register_task(task), "random_share": 1, "batch_step": 1, "early_stop": 2, "max_iterations": 2},
+        llm=Model(filename, [correct, wrong]), budget=60_000, limit_mode="explicit", trace=False,
+    )
+    assert result.ok, result.reason
+    assert result.output["iterations"] == 2 and result.output["promotions"] == 1
+    assert reevaluated == [[4, 5, 6, 7, 8]]
+    assert delivered.read_text(encoding="utf-8") == correct
+    assert await execute(delivered, [-5, 12], tmp_path / "src", as_module=True) == [-2, 15]
+    assert not list(tmp_path.rglob("_oc_evaluate_*"))
 
 
 @pytest.mark.parametrize("stale_seconds", [0, 2], ids=["matching-header", "invalid-header"])

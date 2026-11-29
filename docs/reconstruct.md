@@ -75,6 +75,41 @@ package layout and links to accessible sibling files, such as
 then the candidate's parent, then the archive directory.
 Run the copy in the agent's execution environment, never in the harness process.
 The staging directory is removed when the evaluation ends.
+
+For a Python package, use the module's configured name and start the
+subprocess in the staged Python import root. The callback path can be under
+any of the staging locations above. Its final path components match
+`candidate_file` relative to the Python import root. This example assumes a
+local agent environment and a module that takes a JSON input list and prints
+a JSON output list.
+
+```python
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+candidate_file = "src/catalog/pricing/offer.py"
+module_path = Path(candidate_file).relative_to("src")
+module_name = ".".join(module_path.with_suffix("").parts)
+
+async def run_candidate(program_path, inputs):
+    import_root = program_path.parents[len(module_path.parts) - 1]
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", module_name, json.dumps(inputs),
+        cwd=import_root,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await process.communicate()
+    if process.returncode:
+        return [{"ok": False, "error": stderr.decode().strip()} for _ in inputs]
+    return [{"ok": True, "output": value} for value in json.loads(stdout)]
+```
+
+Set `module_path = Path(candidate_file)` when the workspace root is the project's
+Python import root. The subprocess imports the staged file under its usual
+package name, so relative and absolute imports share the same package.
+
 `kind` is one of `list`, `two_lists`, `int`, `pair`, `string`, `points` or
 `other`; `other` disables the coverage gate and the domain check.
 
