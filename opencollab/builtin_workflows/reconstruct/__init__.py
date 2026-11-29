@@ -257,6 +257,24 @@ def _archive_candidate(program: Path, candidates_dir: Path, iteration: int) -> P
         return path
 
 
+def _stage_relative_gitfile(source: Path, staged: Path) -> bool:
+    prefix = b"gitdir: "
+    try:
+        contents = source.read_bytes()
+        if not contents.startswith(prefix):
+            return False
+        pointer = os.fsdecode(contents[len(prefix):].rstrip(b"\r\n"))
+        if not pointer or os.path.isabs(pointer):
+            return False
+        # Git resolves a gitdir pointer from the directory containing the marker.
+        gitdir = (source.parent / pointer).resolve()
+        relative = os.path.relpath(gitdir, start=staged.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+    (staged / source.name).write_bytes(prefix + os.fsencode(relative) + b"\n")
+    return True
+
+
 @contextmanager
 def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iterator[Path]:
     prefix = "_oc_evaluate_"
@@ -305,6 +323,8 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                     continue
                 is_directory = sibling.is_dir()
                 if is_directory or sibling.is_file():
+                    if sibling.name == ".git" and not is_directory and _stage_relative_gitfile(sibling, staged):
+                        continue
                     (staged / sibling.name).symlink_to(
                         os.path.relpath(sibling, start=staged), target_is_directory=is_directory,
                     )

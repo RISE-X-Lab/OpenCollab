@@ -16,6 +16,7 @@ from opencollab import OpenCollab
 from opencollab.adapters.llm.types import LLMResponse, Usage
 from opencollab.builtin_workflows import ReconstructionTask, register_task
 from opencollab.tools import builtin_tools
+from tests.support.worktree_delivery_support import git, make_repo
 
 SOURCE = """import json
 import sys
@@ -181,6 +182,64 @@ solve = adjust
     assert result.output["iterations"] == 1 and result.output["promotions"] == 1
     assert (tmp_path / filename).read_text(encoding="utf-8") == correct
     assert not list(tmp_path.glob("_oc_evaluate_*"))
+
+
+@pytest.mark.parametrize("layout", ["repository", "worktree", "submodule", "nested-submodule"])
+async def test_reconstruct_evaluation_resolves_linked_git_metadata(tmp_path: Path, layout: str) -> None:
+    repository = make_repo(tmp_path / "repository")
+    git(repository, "-c", "tag.gpgsign=false", "tag", "v1.2.3")
+    workspace = checkout = repository
+    if layout == "worktree":
+        workspace = checkout = tmp_path / "linked"
+        git(repository, "worktree", "add", "--detach", str(workspace))
+    elif layout in {"submodule", "nested-submodule"}:
+        parent = make_repo(tmp_path / "parent")
+        git(parent, "-c", "tag.gpgsign=false", "tag", "v9.0.0")
+        git(parent, "-c", "protocol.file.allow=always", "submodule", "add", str(repository), "inventory")
+        checkout = parent / "inventory"
+        workspace = parent if layout == "nested-submodule" else checkout
+        assert (checkout / ".git").read_text(encoding="utf-8").startswith("gitdir: ../")
+    marker = checkout / ".git"
+    original = marker.read_bytes() if marker.is_file() else None
+    filename = (checkout / "version_report.py").relative_to(workspace).as_posix()
+    git_source = """
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+def report(value):
+    version = subprocess.check_output(
+        ["git", "describe", "--tags", "--exact-match"], cwd=Path(__file__).absolute().parent, text=True
+    ).strip()
+    return f"{value} [{version}]"
+
+if __name__ == "__main__":
+    print(json.dumps([report(value) for value in json.loads(sys.argv[1])]))
+"""
+    observed = []
+
+    async def evaluate(candidate, inputs):
+        output = await execute(candidate, inputs, workspace)
+        observed.append(output)
+        return [{"ok": True, "output": value} for value in output]
+
+    task = ReconstructionTask(
+        input_type="text", input_constraints="Any label.", function_name="report",
+        candidate_file=filename, workspace=workspace, oracle=lambda label: f"{label} [v1.2.3]",
+        evaluate=evaluate, random_inputs=lambda *_: ["apple", "pear"], tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(workspace, model="scripted-local-model").workflow(
+        "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
+        llm=Model(filename, [git_source]), budget=60_000, limit_mode="explicit", trace=False,
+    )
+    assert result.ok, result.reason
+    assert result.tokens == 12 and result.output["promotions"] == 1
+    assert result.output["final_program"] == "iter_001.py"
+    assert observed == [["apple [v1.2.3]", "pear [v1.2.3]"]] * 2
+    assert await execute(workspace / filename, ["plum"], workspace) == ["plum [v1.2.3]"]
+    assert (marker.read_bytes() if marker.is_file() else None) == original
+    assert not list(workspace.rglob("_oc_evaluate_*"))
 
 
 @pytest.mark.parametrize("archive_fallback", [False, True], ids=["workspace", "archive"])
