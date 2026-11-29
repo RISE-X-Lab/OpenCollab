@@ -41,6 +41,14 @@ class _WorkflowSourceLoader(importlib.abc.Loader):
     def get_resource_reader(self, fullname: str):
         return importlib.machinery.SourceFileLoader(fullname, self._path).get_resource_reader(fullname)
 
+def _workflow_package_spec(package_name: str, directory: str) -> importlib.machinery.ModuleSpec:
+    # The synthetic package exposes adjacent resources without running __init__.py.
+    return importlib.machinery.ModuleSpec(
+        package_name,
+        loader=_WorkflowSourceLoader(os.path.join(directory, "__init__.py"), b""),
+        is_package=True,
+    )
+
 class _WorkflowImportFinder(importlib.abc.MetaPathFinder):
     """Resolve local workflow imports through the bounded source loader."""
 
@@ -288,14 +296,7 @@ def _load_workflow_specs(path: str) -> list[WorkflowSpec]:
     if "." in module_basename:
         module_basename = package_name
     module_name = f"{package_name}.{module_basename}"
-    package_spec = importlib.machinery.ModuleSpec(
-        package_name,
-        # Empty source preserves the synthetic package while locating its resources.
-        loader=_WorkflowSourceLoader(os.path.join(os.path.dirname(path), "__init__.py"), b""),
-        is_package=True,
-    )
-    package_spec.submodule_search_locations = []
-    package = importlib.util.module_from_spec(package_spec)
+    package = importlib.util.module_from_spec(_workflow_package_spec(package_name, os.path.dirname(path)))
     loader = _WorkflowSourceLoader(path, source)
     module_spec = importlib.util.spec_from_loader(
         module_name,

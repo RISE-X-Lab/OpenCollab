@@ -17,6 +17,7 @@ from opencollab.adapters.env import LocalEnvironment
 from opencollab.application.run_control import RunControl, RunEvent
 from opencollab.application.structured_output import StructuredOutputTool
 from opencollab.application.submit_findings import SubmitFindingsTool
+from opencollab.bootstrap._workflow_runtime_discovery import _workflow_package_spec
 from opencollab.bootstrap.authored_workflow_bridge import BridgeClient, BridgeLLM
 from opencollab.bootstrap.session_factory import build_session
 from opencollab.bootstrap.workflow_runtime import WorkflowRuntimeResult, run_workflow
@@ -93,12 +94,18 @@ async def _run(request: dict[str, Any]) -> dict[str, Any]:
         if source.suffix != ".py":
             raise ValueError("workflow source must be a Python file")
         sys.dont_write_bytecode = True
-        spec = importlib.util.spec_from_file_location(f"_oc_child_{request['id']}", source)
+        package_name = f"_oc_child_{request['id'].replace('-', '_')}"
+        source_directory = str(source.parent)
+        package_spec = _workflow_package_spec(package_name, source_directory)
+        package_spec.submodule_search_locations = [source_directory]
+        sys.modules[package_name] = importlib.util.module_from_spec(package_spec)
+        entry_name = source.stem if source.stem.isidentifier() else "_entry"
+        spec = importlib.util.spec_from_file_location(f"{package_name}.{entry_name}", source)
         if spec is None or spec.loader is None:
             raise ValueError("workflow source cannot be loaded")
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
-        sys.path.insert(0, str(source.parent))
+        sys.path.insert(0, source_directory)
         spec.loader.exec_module(module)
         flow = getattr(module, request["entry"])
         if not callable(flow) and not callable(getattr(flow, "fn", None)):
