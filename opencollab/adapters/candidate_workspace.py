@@ -17,6 +17,7 @@ from opencollab.adapters._candidate_adoption import _mounted_recovery_paths
 from opencollab.adapters._candidate_casepaths import (
     _capture_case_renames,
     _case_rename_files,
+    _case_workspace_hint,
     _seed_case_rename_index,
 )
 from opencollab.adapters._candidate_increment import _apply_increment as _apply_increment
@@ -274,7 +275,7 @@ class _CandidateLease:
             ignore_case = _complete(
                 await self.base_environment.exec_cmd(
                     f"{git} read-tree HEAD && {git} add --all -- . && "
-                    f"({git} config --bool --get core.ignorecase || test $? = 1)",
+                    f"{_case_workspace_hint(self.candidate_workspace, git)}",
                     timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
                 ),
                 "candidate contents capture",

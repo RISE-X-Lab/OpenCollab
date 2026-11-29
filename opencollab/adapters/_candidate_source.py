@@ -8,12 +8,17 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any
 
+from opencollab.adapters._candidate_case_publish import (
+    _case_identity,
+    _case_move,
+    _case_targets,
+    _current_spelling,
+    _normalize_case_index,
+)
 from opencollab.adapters._candidate_casepaths import (
-    _case_aliases,
     _case_rename_files,
-    _case_rename_pairs,
+    _case_workspace_hint,
     _find_case_renames,
-    _recase_owned_parents,
 )
 from opencollab.adapters._candidate_physical import (
     _has_worktree_conversions,
@@ -25,7 +30,7 @@ from opencollab.adapters._candidate_physical import (
 )
 from opencollab.adapters._git_patch_bytes import _complete, _complete_patch, _patch_temporary
 from opencollab.adapters.git_patch import _git_command_and_config_guard, guarded_staged_diff_command
-from opencollab.patches import patch_entries
+from opencollab.patches import patch_paths
 
 
 async def _strict_source_patch(
@@ -34,7 +39,7 @@ async def _strict_source_patch(
     git, guard = _git_command_and_config_guard()
     prefix = f"cd -- {shlex.quote(workspace)} && "
     ignore_case = _complete(await environment.exec_cmd(
-        f"{prefix}({git} config --bool --get core.ignorecase || test $? = 1)", timeout=900,
+        prefix + _case_workspace_hint(workspace, git), timeout=900,
     ), "team source case matching").strip()
     async with AsyncExitStack() as files:
         case_names = None
@@ -63,10 +68,8 @@ async def _strict_source_patch(
 async def _apply_owned_source_patch(
     environment: Any, workspace: str, base_revision: str, patch: str, patch_file: str, *, git: str, guard: str,
 ) -> None:
-    entries = patch_entries(patch)
-    before = {old for old, _new in entries if old}
-    after = {new for _old, new in entries if new}
-    aliases = await _case_aliases(environment, workspace, _case_rename_pairs(after - before, before - after))
+    paths = patch_paths(patch)
+    aliases = await _case_targets(environment, workspace, paths)
     command = f"cd -- {shlex.quote(workspace)} && {guard}"
     options = f"--binary --whitespace=nowarn -- {shlex.quote(patch_file)}"
     if not aliases:
@@ -77,14 +80,30 @@ async def _apply_owned_source_patch(
     async with _patch_temporary(environment, workspace, "", prefix=".candidate-source-checkout-") as index:
         before_tree = shlex.quote(base_revision)
         indexed = f"GIT_INDEX_FILE={shlex.quote(index)} {git}"
-        # Cached apply resolves the two names in the index before Git checks out the result.
-        _complete(await environment.exec_cmd(
+        target_tree = _complete(await environment.exec_cmd(
             f"{command}{indexed} read-tree {before_tree} && {indexed} apply --cached {options} && "
-            f"tree=$({indexed} write-tree) && {git} update-index --refresh && "
-            f'{git} read-tree -m -u --no-recurse-submodules {before_tree} "$tree"',
+            f"{indexed} write-tree",
+            timeout=900,
+        ), "candidate source target tree").strip()
+        paths_on_disk = {path: _current_spelling(path, aliases) for path in paths}
+        moves = await _normalize_case_index(
+            environment, workspace, lambda arguments: f"{command}{indexed} {arguments}", paths_on_disk, aliases,
+        )
+        checkout_tree = _complete(await environment.exec_cmd(
+            f"{command}{indexed} write-tree", timeout=900,
+        ), "candidate source checkout tree").strip()
+        # Keep Git's sparse checkout behavior while moving case aliases explicitly.
+        _complete(await environment.exec_cmd(
+            f"{command}{git} update-index --refresh && {git} read-tree -m -u --no-recurse-submodules "
+            f"{before_tree} {shlex.quote(checkout_tree)}",
             timeout=900,
         ), "candidate source contents")
-    await _recase_owned_parents(environment, workspace, tuple((old, new) for new, old in aliases))
+    for source, destination in moves:
+        identity = await _case_identity(environment, workspace, source)
+        await _case_move(environment, workspace, source, destination, identity)
+    _complete(await environment.exec_cmd(
+        f"{command}{git} read-tree {shlex.quote(target_tree)}", timeout=900,
+    ), "candidate source index")
 
 
 @dataclass(slots=True)

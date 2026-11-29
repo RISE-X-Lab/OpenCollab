@@ -15,7 +15,7 @@ from opencollab.adapters._candidate_case_publish import (
     _case_targets,
     _normalized_case_patch,
 )
-from opencollab.adapters._candidate_casepaths import _find_case_renames, _stage_case_renames
+from opencollab.adapters._candidate_casepaths import _case_workspace_hint, _find_case_renames, _stage_case_renames
 from opencollab.adapters._env_worktree_submodules import _source_available_submodule_paths
 from opencollab.adapters._git_patch_bytes import _complete, _complete_patch, _patch_temporary
 from opencollab.adapters.git_patch import _RAW_ATTRIBUTES, _submodule_patch_guard
@@ -184,7 +184,7 @@ async def _physical_tree(
                 ignore_case = _complete(await environment.exec_cmd(
                     f"{git} read-tree {shlex.quote(base_revision)} && "
                     f"{git} update-index -z --index-info < {shlex.quote(staged_file)} && "
-                    f"({real_git} config --bool --get core.ignorecase || test $? = 1)",
+                    f"{_case_workspace_hint(workspace, real_git)}",
                     timeout=900,
                 ), "physical candidate index initialization").strip()
                 if ignore_case == "true":

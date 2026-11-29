@@ -6,7 +6,7 @@ import posixpath
 import shlex
 import sys
 from collections import defaultdict
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -79,6 +79,51 @@ async def _case_move(
     _complete(await environment.exec_cmd(script, timeout=120), f"candidate spelling change for {source}")
 
 
+async def _normalize_case_index(
+    environment: Any, workspace: str, indexed: Callable[[str], str],
+    current: dict[str, str], aliases: dict[str, str], *, repository: bool = True,
+) -> tuple[tuple[str, str], ...]:
+    renamed = {path: old for path, old in current.items() if path != old}
+    inspected = sorted(set(renamed) | set(renamed.values()))
+    entries: dict[str, str] = {}
+    for start in range(0, len(inspected), 128):
+        batch = shlex.join(inspected[start:start + 128])
+        output = _complete(await environment.exec_cmd(
+            indexed(f"--literal-pathspecs ls-files --stage -z -- {batch}"), timeout=120,
+        ), "candidate case postimage")
+        for line in filter(None, output.split("\0")):
+            metadata, _, path = line.partition("\t")
+            entries[path] = metadata
+    destinations = {path: renamed[path] for path in entries.keys() & renamed.keys()}
+    if len(set(destinations.values())) != len(destinations) or entries.keys() & destinations.values():
+        raise RuntimeError("candidate patch uses multiple spellings for the same worktree path")
+
+    moves = set()
+    if destinations:
+        originals = "".join(f"{path}\0" for path in sorted(destinations))
+        index_entries = []
+        for path, old in sorted(destinations.items()):
+            mode, blob, _stage = entries[path].split()
+            index_entries.append(f"{mode} {blob}\t{old}\0")
+            for name in _ancestors(path):
+                present_name = aliases.get(name)
+                if present_name and posixpath.basename(present_name) != posixpath.basename(name):
+                    target = posixpath.join(posixpath.dirname(present_name), posixpath.basename(name))
+                    moves.add((present_name, target))
+        async with _patch_temporary(
+            environment, workspace, originals, prefix=".candidate-case-remove-", repository=repository,
+        ) as remove, _patch_temporary(
+            environment, workspace, "".join(index_entries), prefix=".candidate-case-index-",
+            repository=repository,
+        ) as replace:
+            _complete(await environment.exec_cmd(
+                indexed(f"update-index --force-remove -z --stdin < {shlex.quote(remove)}") + " && "
+                + indexed(f"update-index -z --index-info < {shlex.quote(replace)}"), timeout=900,
+            ), "candidate case index spelling")
+    # Rename the leaves before their parent directories.
+    return tuple(sorted(moves, key=lambda change: (-change[0].count("/"), change[0])))
+
+
 @asynccontextmanager
 async def _normalized_case_patch(
     environment: Any, workspace: str, command: str, patch_file: str, paths: Sequence[str],
@@ -134,43 +179,9 @@ async def _normalized_case_patch(
                 indexed(f"apply --cached --binary --whitespace=nowarn -- {shlex.quote(patch_file)}"), timeout=120,
             ), "candidate case patch preparation")
 
-            renamed = {path: old for path, old in current.items() if path != old}
-            inspected = sorted(set(renamed) | set(renamed.values()))
-            entries: dict[str, str] = {}
-            for start in range(0, len(inspected), 128):
-                batch = shlex.join(inspected[start:start + 128])
-                output = _complete(await environment.exec_cmd(
-                    indexed(f"--literal-pathspecs ls-files --stage -z -- {batch}"), timeout=120,
-                ), "candidate case postimage")
-                for line in filter(None, output.split("\0")):
-                    metadata, _, path = line.partition("\t")
-                    entries[path] = metadata
-            destinations = {path: renamed[path] for path in entries.keys() & renamed.keys()}
-            if len(set(destinations.values())) != len(destinations) or entries.keys() & destinations.values():
-                raise RuntimeError("candidate patch uses multiple spellings for the same worktree path")
-
-            moves = set()
-            if destinations:
-                originals = "".join(f"{path}\0" for path in sorted(destinations))
-                index_entries = []
-                for path, old in sorted(destinations.items()):
-                    mode, blob, _stage = entries[path].split()
-                    index_entries.append(f"{mode} {blob}\t{old}\0")
-                    for name in _ancestors(path):
-                        present_name = aliases.get(name)
-                        if present_name and posixpath.basename(present_name) != posixpath.basename(name):
-                            target = posixpath.join(posixpath.dirname(present_name), posixpath.basename(name))
-                            moves.add((present_name, target))
-                async with _patch_temporary(
-                    environment, workspace, originals, prefix=".candidate-case-remove-", repository=repository,
-                ) as remove, _patch_temporary(
-                    environment, workspace, "".join(index_entries), prefix=".candidate-case-index-",
-                    repository=repository,
-                ) as replace:
-                    _complete(await environment.exec_cmd(
-                        indexed(f"update-index --force-remove -z --stdin < {shlex.quote(remove)}") + " && "
-                        + indexed(f"update-index -z --index-info < {shlex.quote(replace)}"), timeout=900,
-                    ), "candidate case index spelling")
+            moves = await _normalize_case_index(
+                environment, workspace, indexed, current, aliases, repository=repository,
+            )
 
             normalized = marker + ".files/apply.patch"
             _complete(await environment.exec_cmd(
@@ -182,10 +193,7 @@ async def _normalized_case_patch(
             ), "candidate worktree patch preparation")
             result = await environment.exec_cmd(f"test -s {shlex.quote(normalized)}", timeout=30)
             _complete(result, "candidate worktree patch inspection", allowed=(0, 1))
-            # Rename leaves before their parent directories.
-            yield normalized if result.returncode == 0 else None, worktree_paths, tuple(
-                sorted(moves, key=lambda change: (-change[0].count("/"), change[0]))
-            )
+            yield normalized if result.returncode == 0 else None, worktree_paths, moves
         except BaseException as error:
             failure = error
             raise

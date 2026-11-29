@@ -59,6 +59,8 @@ def _repository(
     ("Inventory/Inner/Record.txt", "inventory/inner/RECORD.txt", "directory"),
     ("Inventory/Inner/Record.txt", "inventory/inner/RECORD.txt", "preserved"),
     ("Inventory.data", "inventory.data", "crlf"),
+    ("État.txt", "état.txt", "unicode"),
+    ("Record.txt", "record.txt", "ignorecase-disabled"),
 ])
 async def test_candidate_adopts_exact_case_spelling(tmp_path, old, new, form):
     original = bytes(range(256)) if form == "binary" else _TEXT.encode()
@@ -67,6 +69,8 @@ async def test_candidate_adopts_exact_case_spelling(tmp_path, old, new, form):
     repo = _repository(tmp_path, old, original, ignored=new if form == "ignored" else "",
                        symlink=form == "symlink", crlf=form == "crlf")
     case_insensitive = (repo / new).exists()
+    if form == "ignorecase-disabled":
+        _git(repo, "config", "core.ignorecase", "false")
     original_worktrees = _git(repo, "worktree", "list", "--porcelain")
     (repo / "notes.txt").write_text("staged notes\n")
     _git(repo, "add", "notes.txt")
@@ -85,7 +89,7 @@ async def test_candidate_adopts_exact_case_spelling(tmp_path, old, new, form):
             (workspace / "Inventory").rename(workspace / "inventory")
             (workspace / "inventory/Inner").rename(workspace / "inventory/inner")
             (workspace / "inventory/inner/Record.txt").rename(workspace / new)
-        elif form == "ignored" and case_insensitive:
+        elif form in {"unicode", "ignorecase-disabled"} or (form == "ignored" and case_insensitive):
             (workspace / old).rename(workspace / new)
         else:
             _git(workspace, "mv", "--", old, new)

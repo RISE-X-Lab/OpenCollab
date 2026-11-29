@@ -32,11 +32,17 @@ from tests.workflows.test_workflow_candidate_workspace import _git, _repository
         (False, False, True, "team"),
         (True, False, False, "submodules"),
         (False, False, True, "sparse-index"),
+        (True, False, False, "unicode"),
+        (False, False, False, "unicode"),
+        (True, False, False, "ignorecase-disabled"),
+        (False, False, False, "ignorecase-disabled"),
     ],
 )
 async def test_candidate_starts_with_exact_source_spelling(tmp_path, staged, directory, upper, checkout):
     repo = _partly_initialized_source(tmp_path) if checkout == "submodules" else _repository(tmp_path)
     old_name, new_name = ("NOTES", "notes") if upper else ("notes", "NOTES")
+    if checkout == "unicode":
+        old_name, new_name = "État.txt", "état.txt"
     old = repo / old_name
     new = repo / new_name
     if directory:
@@ -65,13 +71,15 @@ async def test_candidate_starts_with_exact_source_spelling(tmp_path, staged, dir
         assert not (repo / "archive" / "untouched.txt").exists()
     if staged:
         # Git treats an existing directory destination as a container.
-        if directory and new.exists():
+        if (directory and new.exists()) or checkout == "unicode":
             _git(repo, "mv", old_name, "intermediate")
             _git(repo, "mv", "intermediate", new_name)
         else:
             _git(repo, "mv", old_name, new_name)
     else:
         old.rename(new)
+    if checkout == "ignorecase-disabled":
+        _git(repo, "config", "core.ignorecase", "false")
     assert new.name in {entry.name for entry in repo.iterdir()}
     source_bytes = b"unstaged notes\nsource notes\nsource notes\nsource notes\n"
     renamed.write_bytes(source_bytes)

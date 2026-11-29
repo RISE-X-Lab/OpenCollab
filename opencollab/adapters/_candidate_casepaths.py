@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import shlex
 from collections import defaultdict
 from collections.abc import AsyncIterator, Iterable, Sequence
@@ -34,6 +35,21 @@ exact_path() (
 
 identity() { stat -c '%d:%i' -- "$1" 2>/dev/null || stat -f '%d:%i' -- "$1" 2>/dev/null; }
 '''
+
+
+def _case_workspace_hint(workspace: str, git: str) -> str:
+    configured = f"({git} config --bool --get core.ignorecase || test $? = 1)"
+    directory = posixpath.normpath(workspace)
+    while directory and directory != "/":
+        parent, name = posixpath.split(directory)
+        for index, character in enumerate(name):
+            if character.isascii() and character.isalpha():
+                other = name[:index] + character.swapcase() + name[index + 1:]
+                alternate = shlex.quote(posixpath.join(parent, other))
+                # Git configuration can travel with a repository to a different filesystem.
+                return f"if [ {shlex.quote(directory)} -ef {alternate} ]; then printf true; else {configured}; fi"
+        directory = parent
+    return configured
 
 
 async def _case_aliases(
@@ -124,49 +140,15 @@ async def _stage_case_renames(
 
 
 async def _capture_case_renames(environment: Any, workspace: str, git: str) -> None:
-    await _stage_case_renames(environment, workspace, git, await _find_case_renames(environment, workspace, git))
+    aliases = await _find_case_renames(environment, workspace, git, base_revision="HEAD")
+    await _stage_case_renames(environment, workspace, git, aliases)
 
 
 async def _seed_case_rename_index(
     environment: Any, workspace: str, git: str, base_revision: str,
 ) -> tuple[tuple[str, str], ...]:
     ignore_case = _complete(await environment.exec_cmd(
-        f"{git} read-tree {shlex.quote(base_revision)} && "
-        f"({git} config --bool --get core.ignorecase || test $? = 1)",
+        f"{git} read-tree {shlex.quote(base_revision)} && {_case_workspace_hint(workspace, git)}",
         timeout=900,
     ), "candidate index initialization").strip()
     return await _find_case_renames(environment, workspace, git) if ignore_case == "true" else ()
-
-
-async def _recase_owned_parents(
-    environment: Any, workspace: str, renames: Sequence[tuple[str, str]],
-) -> None:
-    directories = set()
-    for old, new in renames:
-        old_parts, new_parts = old.split("/")[:-1], new.split("/")[:-1]
-        for depth, (old_part, new_part) in enumerate(zip(old_parts, new_parts)):
-            if old_part != new_part:
-                prefix = new_parts[:depth]
-                directories.add(("/".join((*prefix, old_part)), "/".join((*prefix, new_part))))
-    if not directories:
-        return
-    pairs = sorted(directories, key=lambda pair: (pair[0].count("/"), pair))
-    paths = shlex.join(path for pair in pairs for path in pair)
-    script = (
-        f"cd -- {shlex.quote(workspace)} || exit\n" + _EXACT_ENTRIES
-        + f"set -- {paths}\n"
-        + r'''
-while [ "$#" -gt 0 ]; do
-    old=$1; new=$2; shift 2
-    if exact_path "$new" || ! exact_path "$old" || [ ! -d "$old" ] || [ -L "$old" ]; then continue; fi
-    from=$(identity "$old") && to=$(identity "$new") || continue
-    [ "$from" = "$to" ] || continue
-    parent=${old%/*}
-    if [ "$parent" = "$old" ]; then parent=.; fi
-    holder=$(mktemp -d "$parent/.candidate-recase-XXXXXXXX") || exit
-    mv -- "$old" "$holder/original" && mv -- "$holder/original" "$new" && rmdir -- "$holder" || exit
-done
-'''
-    )
-    async with _adoption_command(environment, workspace, script, repository=True) as command:
-        _complete(await environment.exec_cmd(command, timeout=120), "candidate source parent spelling")
