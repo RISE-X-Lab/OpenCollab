@@ -347,6 +347,9 @@ async def _verify_commands(ctx: Any, commands: Sequence[Any], seconds: float | N
                 if row["ok"] and not records and _static_printer_supplies(command, expected):
                     row["ok"] = False
                     row["reason"] = "expected output is supplied by a static printer"
+            if truncated:
+                row["output_truncated"] = True
+                row["reason"] = "verification command output was truncated"
             if timed_out:
                 row["timed_out"] = True
                 row["reason"] = "verification command timed out"
@@ -355,5 +358,6 @@ async def _verify_commands(ctx: Any, commands: Sequence[Any], seconds: float | N
         "ok": bool(checks) and all(row["ok"] for row in checks),
         "executed": bool(checks) and all(row["executed"] for row in checks),
         "timed_out": any(row.get("timed_out") for row in checks),
+        "evidence_incomplete": any(row.get("output_truncated") and row.get("exit_code") == 0 for row in checks),
         "checks": checks,
     }

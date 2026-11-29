@@ -1043,6 +1043,74 @@ print("RESULT_OK")
     assert [kind for kind, _ in adapter.updates].count("repair_finished") == 1
 
 
+@pytest.mark.parametrize("noisy_failure", [False, True], ids=["concise-failure", "truncated-failure"])
+async def test_repair_stays_pending_after_truncated_pytest_output(tmp_path, noisy_failure):
+    test_file = tmp_path / "test_delivery.py"
+    test_file.write_text(
+        "from pathlib import Path\n"
+        "def test_delivery():\n"
+        "    correct = Path('result.txt').read_text() == 'correct\\n'\n"
+        f"    if not Path('quiet-logs').exists() and (correct or {noisy_failure!r}):\n"
+        "        for index in range(12000):\n"
+        "            print(f'Processed example {index:05d}: ' + 'sample ' * 14)\n"
+        "    assert correct\n",
+        encoding="utf-8",
+    )
+    command = f"{shlex.quote(sys.executable)} -m pytest -q -s -p no:cacheprovider {test_file.name}"
+
+    class PytestChecks(FileChecks):
+        def __init__(self):
+            super().__init__(tmp_path)
+            self.check_commands = (command,)
+
+    adapter = PytestChecks()
+    model = FileModel()
+    config = _config(max_repair_rounds=1, stagnant_round_limit=1)
+
+    async def flow(ctx, args):
+        return await run_weave(
+            ctx, [WeaveGroup("result", "write-stage")], config=config, adapter=adapter,
+            state=WeaveState(args["state"]) if "state" in args else None,
+        )
+
+    options = dict(llm=model, budget=20_000, limit_mode="explicit", trace=False, run_id="resume-truncated-pytest")
+    first = await _client(tmp_path).workflow(flow, **options)
+    assert first.ok and first.output["status"] == "unverified"
+    assert first.output["repair_stop_reason"] == "environment_or_unverified"
+    assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "correct\n"
+    assert first.tokens == 24 and len(model.calls) == 4
+    failed, = adapter.checks[1].report["checks"]
+    assert failed["exit_code"] == 1 and failed["ok"] is False
+    assert failed.get("output_truncated", False) is noisy_failure
+    assert adapter.checks[1].report["evidence_incomplete"] is False
+    assert adapter.checks[1].repair_targets == (command,)
+    report = first.output["verification"]["report"]
+    assert report["evidence_incomplete"] is True
+    truncated, = report["checks"]
+    assert truncated["executed"] and truncated["exit_code"] == 0
+    assert truncated["output_truncated"] and truncated["reason"] == "verification command output was truncated"
+    assert truncated["test_records"][0]["verified"] is False
+    assert adapter.checks[-1].repair_targets == ()
+
+    saved = json.loads(json.dumps(adapter.saved[-1]))
+    pending, = saved["repair_rounds"]
+    assert pending["status"] == "running" and pending["result"]["status"] == "completed"
+    assert "stagnant_rounds" not in pending
+    assert not any(kind == "repair_finished" for kind, _ in adapter.updates)
+
+    (tmp_path / "quiet-logs").touch()
+    adapter = PytestChecks()
+    resumed = await _client(tmp_path).workflow(flow, {"state": saved}, **options)
+    assert resumed.ok and resumed.output["delivery_ok"] is True
+    assert resumed.tokens == 0 and resumed.output["total_tokens"] == 24 and len(model.calls) == 4
+    verified, = adapter.checks
+    assert verified.passed and verified.report["checks"][0]["test_records"][0]["verified"] is True
+    repaired, = resumed.output["repair_rounds"]
+    assert repaired["status"] == "completed" and repaired["session_id"] == pending["result"]["session_id"]
+    assert repaired["observable_progress"] and repaired["stagnant_rounds"] == 0
+    assert [kind for kind, _ in adapter.updates].count("repair_finished") == 1
+
+
 async def test_repair_progress_error_preserves_the_latest_check(tmp_path):
     progress_file = tmp_path / "progress.json"
     progress_file.mkdir()

@@ -74,7 +74,9 @@ class WeaveCheck:
 
     @property
     def _completed(self) -> bool:
-        return self.executed and self.report.get("timed_out") is not True
+        return self.executed and not any(
+            self.report.get(field) is True for field in ("timed_out", "evidence_incomplete")
+        )
 
 @dataclass
 class WeaveConfig:
@@ -236,7 +238,8 @@ class WeaveAdapter:
         return WeaveCheck(
             report["ok"], report["executed"], report,
             tuple(row["command"] for row in rows if row["executed"] and not row["ok"] and not row.get("timed_out") and (
-                row.get("exit_code") not in {0, 5} or (row.get("matched") is False and (
+                row.get("exit_code") not in {0, 5}
+                or (not row.get("output_truncated") and row.get("matched") is False and (
                     row.get("exit_code") != 5 or not row.get("test_records")
                 ))
             )),
