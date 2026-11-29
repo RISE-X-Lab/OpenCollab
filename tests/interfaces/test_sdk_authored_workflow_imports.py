@@ -23,12 +23,22 @@ def _write_inventory_workflow(workspace, import_style, units):
         "def total(count):\n    return count * UNITS_PER_BOX\n",
     )
     (directory / "label.txt").write_text(workspace.name)
+    project_setup = (
+        "from project_measure import UNITS_PER_BOX\n\n"
+        "def total(count):\n    return count * UNITS_PER_BOX"
+    )
     setup = {
         "relative": "from ._inventory.reports.totals import total",
         "absolute": "from _inventory.reports.totals import total",
         "missing": "from _inventory.reports.missing import total",
         "entry": "def total(count):\n    return count * UNITS_PER_BOX",
-        "workspace": "from project_measure import UNITS_PER_BOX\n\ndef total(count):\n    return count * UNITS_PER_BOX",
+        "workspace": project_setup,
+        "src": project_setup,
+        "added-path": (
+            "import sys\n"
+            "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'plans' / 'utilities'))\n"
+            + project_setup
+        ),
     }[import_style]
     label = (
         "files(__package__).joinpath('label.txt').read_text()"
@@ -48,8 +58,10 @@ def _write_inventory_workflow(workspace, import_style, units):
         f"    return {{'summary': summary, 'total': count, 'label': {label}}}\n"
     )
     target = reports.parent / "measure.py"
-    if import_style == "workspace":
-        target = workspace / "project_measure.py"
+    if import_style in {"workspace", "src", "added-path"}:
+        import_root = {"workspace": ".", "src": "src", "added-path": "plans/utilities"}[import_style]
+        target = workspace / import_root / "project_measure.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
     elif import_style == "entry":
         target = entry
     suffix = entry_source if target == entry else ""
@@ -67,7 +79,7 @@ def _edit_source_in_cache_second(source, suffix, stats, units):
     assert int(edited.st_mtime) == int(stats.st_mtime)
 
 
-@pytest.mark.parametrize("import_style", ["relative", "absolute", "missing", "entry", "workspace"])
+@pytest.mark.parametrize("import_style", ["relative", "absolute", "missing", "entry", "workspace", "src", "added-path"])
 async def test_team_can_launch_workflow_with_sibling_module(tmp_path, monkeypatch, import_style):
     team = tmp_path / "team.yaml"
     team.write_text(
@@ -117,6 +129,8 @@ async def test_team_can_launch_workflow_with_sibling_module(tmp_path, monkeypatc
     for name, units in roots:
         workspace = tmp_path / name
         source, suffix = _write_inventory_workflow(workspace, import_style, units)
+        if import_style == "src":
+            monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(REPO_ROOT), str(source.parent))))
         stats = source.stat()
         cache = Path(py_compile.compile(
             str(source), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,

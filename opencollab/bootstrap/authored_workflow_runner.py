@@ -8,6 +8,7 @@ import json
 import re
 import signal
 import sys
+import sysconfig
 from dataclasses import replace
 from functools import partial
 from importlib.machinery import ModuleSpec, PathFinder, SourceFileLoader
@@ -37,26 +38,37 @@ class _CurrentSourceLoader(SourceFileLoader):
 
 
 class _WorkflowPathFinder:
-    def __init__(self, workspace: Path, directory: Path, package_name: str) -> None:
-        self.roots = {workspace, directory}
-        self.package_prefix = package_name + "."
+    _PACKAGE_INSTALL_DIRS = {"site-packages", "dist-packages"}
+
+    def __init__(self, workspace: Path) -> None:
+        self.workspace = workspace
+        paths = sysconfig.get_paths()
+        self.install_roots = {
+            Path(paths[name]).resolve() for name in ("stdlib", "platstdlib", "purelib", "platlib")
+        }
 
     @staticmethod
     def invalidate_caches() -> None:
         PathFinder.invalidate_caches()
 
+    def _uses_current_source(self, path: str) -> bool:
+        origin = Path(path)
+        if self._PACKAGE_INSTALL_DIRS.intersection(origin.parent.parts):
+            return False
+        try:
+            resolved = origin.resolve()
+        except (OSError, RuntimeError):
+            return False
+        return (
+            resolved.is_relative_to(self.workspace)
+            and self._PACKAGE_INSTALL_DIRS.isdisjoint(resolved.parent.parts)
+            and not any(resolved.is_relative_to(root) for root in self.install_roots)
+        )
+
     def find_spec(self, fullname: str, path=None, target=None) -> ModuleSpec | None:
         spec = PathFinder.find_spec(fullname, path, target)
-        if spec is None or type(spec.loader) is not SourceFileLoader:
-            return spec
-        origin = Path(spec.loader.path)
-        relative = Path(*fullname.removeprefix(self.package_prefix).split("."))
-        if spec.submodule_search_locations is None:
-            relative = relative.with_suffix(origin.suffix)
-        else:
-            relative /= origin.name
-        if any(origin == root / relative for root in self.roots):
-            spec.loader = _CurrentSourceLoader(spec.name, str(origin))
+        if spec is not None and type(spec.loader) is SourceFileLoader and self._uses_current_source(spec.loader.path):
+            spec.loader = _CurrentSourceLoader(spec.name, spec.loader.path)
         return spec
 
 
@@ -141,7 +153,7 @@ async def _run(request: dict[str, Any]) -> dict[str, Any]:
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
         sys.path.insert(0, source_directory)
-        local_finder = _WorkflowPathFinder(workspace, source.parent, package_name)
+        local_finder = _WorkflowPathFinder(workspace)
         sys.meta_path[:] = [local_finder if finder is PathFinder else finder for finder in sys.meta_path]
         spec.loader.exec_module(module)
         flow = getattr(module, request["entry"])
