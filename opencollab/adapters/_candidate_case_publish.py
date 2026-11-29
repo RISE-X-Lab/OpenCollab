@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import posixpath
 import shlex
 from collections import defaultdict
@@ -20,6 +21,8 @@ from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
 from opencollab.adapters.git_patch import _RAW_ATTRIBUTES, _git_command_and_config_guard
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.exception_notes import add_exception_note
+
+logger = logging.getLogger(__name__)
 
 
 def _ancestors(path: str) -> Iterator[str]:
@@ -222,5 +225,9 @@ async def _normalized_case_patch(
                 ), "candidate case publication cleanup")
             except Exception as cleanup:
                 if failure is None:
-                    raise
-                add_exception_note(failure, f"candidate case publication cleanup failed: {cleanup}")
+                    logger.warning(
+                        "Could not confirm cleanup of case publication files at %s", marker + ".files",
+                        exc_info=cleanup,
+                    )
+                else:
+                    add_exception_note(failure, f"candidate case publication cleanup failed: {cleanup}")

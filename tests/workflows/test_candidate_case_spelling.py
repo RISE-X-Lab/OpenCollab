@@ -234,30 +234,35 @@ async def test_case_rename_recovery_after_source_revision_change(tmp_path, old, 
         await owner.cleanup()
 
 
-class _LostRenameResult(LocalEnvironment):
-    def __init__(self, repo: Path, destination: str):
+class _LostCaseResult(LocalEnvironment):
+    def __init__(self, repo: Path, destination: str, operation: str):
         super().__init__(str(repo))
         self.repo = repo
         self.destination = destination
+        self.operation = operation
         self.lost_result = False
 
     async def exec_cmd(self, command, timeout=120.0, **kwargs):
         result = await super().exec_cmd(command, timeout, **kwargs)
+        if self.operation == "rename":
+            matches = 'mv -f -- "$source" "$target"' in command
+        else:
+            matches = command.startswith("rm -rf -- ") and ".candidate-case-publication-" in command
         if (
-            'mv -f -- "$source" "$target"' in command and result.returncode == 0
-            and not self.lost_result and _exact(self.repo, self.destination)
+            matches and result.returncode == 0 and not self.lost_result and _exact(self.repo, self.destination)
         ):
             self.lost_result = True
-            raise RuntimeError("rename response lost")
+            raise RuntimeError(f"{self.operation} response lost")
         return result
 
 
-async def test_case_rename_recovers_when_command_result_is_lost(tmp_path):
+@pytest.mark.parametrize("operation", ["rename", "cleanup"])
+async def test_case_rename_reports_actual_result_when_a_response_is_lost(tmp_path, operation):
     old, new = "Record.txt", "record.txt"
     repo = _repository(tmp_path, old, _TEXT.encode())
     if not (repo / new).exists():
         pytest.skip("case-insensitive directory entries are required")
-    owner = _LostRenameResult(repo, new)
+    owner = _LostCaseResult(repo, new, operation)
     index = (repo / ".git/index").read_bytes()
     original_worktrees = _git(repo, "worktree", "list", "--porcelain")
     inode = (repo / old).stat().st_ino
@@ -278,12 +283,16 @@ async def test_case_rename_recovers_when_command_result_is_lost(tmp_path):
             run, trace=False, limit_mode="explicit", budget=10_000, timeout=120,
         )
         assert owner.lost_result
-        assert result.status == "failed"
-        assert str(result.error) == "rename response lost"
-        assert _exact(repo, old) and not _exact(repo, new)
-        assert (repo / old).stat().st_ino == inode
-        assert (repo / old).read_text() == _TEXT
-        assert (repo / "inventory.txt").read_text() == "7\n"
+        if operation == "rename":
+            assert (result.status, str(result.error)) == ("failed", "rename response lost")
+            expected, removed, inventory = old, new, "7\n"
+        else:
+            assert result.ok, result.error
+            expected, removed, inventory = new, old, "42\n"
+        assert _exact(repo, expected) and not _exact(repo, removed)
+        assert (repo / expected).stat().st_ino == inode
+        assert (repo / expected).read_text() == _TEXT
+        assert (repo / "inventory.txt").read_text() == inventory
         assert (repo / ".git/index").read_bytes() == index
         assert _git(repo, "worktree", "list", "--porcelain") == original_worktrees
     finally:
