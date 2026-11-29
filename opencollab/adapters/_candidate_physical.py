@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from opencollab.adapters._candidate_casepaths import _find_case_renames, _stage_case_renames
 from opencollab.adapters._env_worktree_submodules import _source_available_submodule_paths
 from opencollab.adapters._git_patch_bytes import _complete, _complete_patch, _patch_temporary
 from opencollab.adapters.git_patch import _submodule_patch_guard
@@ -176,9 +177,16 @@ async def _physical_tree(
                 timeout=900,
             ), "physical candidate file enumeration")
             async with _physical_git(environment, workspace, strict=strict, metadata=metadata) as (git, _directory):
-                _complete(await environment.exec_cmd(
+                ignore_case = _complete(await environment.exec_cmd(
                     f"{git} read-tree {shlex.quote(base_revision)} && "
                     f"{git} update-index -z --index-info < {shlex.quote(staged_file)} && "
+                    f"({real_git} config --bool --get core.ignorecase || test $? = 1)",
+                    timeout=900,
+                ), "physical candidate index initialization").strip()
+                if ignore_case == "true":
+                    aliases = await _find_case_renames(environment, workspace, git, base_revision=base_revision)
+                    await _stage_case_renames(environment, workspace, git, aliases)
+                _complete(await environment.exec_cmd(
                     f"{git} add -u && "
                     f"if [ -s {shlex.quote(paths_file)} ]; then "
                     f"{git} --literal-pathspecs add --force --pathspec-from-file={shlex.quote(paths_file)} "

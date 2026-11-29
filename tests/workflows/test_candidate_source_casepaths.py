@@ -1,0 +1,191 @@
+"""Verify exact source path spelling through public candidate worktree creation."""
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from opencollab import OpenCollab
+from opencollab.adapters.worktree_pool import WorktreePool
+from opencollab.application.workflow_candidates import CandidateWorkspaceTrackingError
+from opencollab.patches import patch_entries
+from opencollab.tools import builtin_tools
+from tests.workflows.test_candidate_workspace_submodules import _partly_initialized_source
+from tests.workflows.test_workflow_candidate_workspace import _git, _repository
+
+
+@pytest.mark.parametrize(
+    "staged,directory,upper,checkout",
+    [
+        (True, False, False, "ordinary"),
+        (True, False, True, "ordinary"),
+        (False, False, False, "ordinary"),
+        (False, False, True, "ordinary"),
+        (True, True, False, "ordinary"),
+        (True, True, True, "ordinary"),
+        (False, True, False, "ordinary"),
+        (False, True, True, "ordinary"),
+        (False, False, False, "ignored"),
+        (True, False, False, "converted"),
+        (False, False, False, "converted-target"),
+        (True, True, False, "team"),
+        (False, False, True, "team"),
+        (True, False, False, "submodules"),
+        (False, False, True, "sparse-index"),
+    ],
+)
+async def test_candidate_starts_with_exact_source_spelling(tmp_path, staged, directory, upper, checkout):
+    repo = _partly_initialized_source(tmp_path) if checkout == "submodules" else _repository(tmp_path)
+    old_name, new_name = ("NOTES", "notes") if upper else ("notes", "NOTES")
+    old = repo / old_name
+    new = repo / new_name
+    if directory:
+        old.mkdir()
+        (old / "nested").mkdir()
+        original = old / "nested" / "document.txt"
+        renamed = new / "nested" / "document.txt"
+        (old / "tracked-sibling.txt").write_text("tracked sibling\n")
+    else:
+        original, renamed = old, new
+    original.write_bytes(b"source notes\n" * 4)
+    if checkout == "converted":
+        (repo / ".gitattributes").write_text(f"{old_name} text eol=crlf\n{new_name} text eol=crlf\n")
+    if checkout == "converted-target":
+        (repo / ".gitattributes").write_text(f"{new_name} text eol=crlf\n")
+    if checkout == "ignored":
+        (repo / ".gitignore").write_text(f"/{new_name}\n")
+        _git(repo, "add", "--force", "--", old_name)
+    if checkout == "sparse-index":
+        (repo / "archive").mkdir()
+        (repo / "archive" / "untouched.txt").write_text("out of cone\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "test: add inventory source")
+    if checkout == "sparse-index":
+        _git(repo, "sparse-checkout", "set", "--cone", "--sparse-index", "other")
+        assert not (repo / "archive" / "untouched.txt").exists()
+    if staged:
+        # Git treats an existing directory destination as a container.
+        if directory and new.exists():
+            _git(repo, "mv", old_name, "intermediate")
+            _git(repo, "mv", "intermediate", new_name)
+        else:
+            _git(repo, "mv", old_name, new_name)
+    else:
+        old.rename(new)
+    assert new.name in {entry.name for entry in repo.iterdir()}
+    source_bytes = b"unstaged notes\nsource notes\nsource notes\nsource notes\n"
+    renamed.write_bytes(source_bytes)
+    if directory:
+        (new / "draft.txt").write_text("user untracked draft\n")
+    (repo / "source.py").write_text("value = 2\n")
+    _git(repo, "add", "source.py")
+    (repo / "source.py").write_text("value = 3\n")
+    index_file = repo / ".git/index"
+    index_before = index_file.read_bytes()
+    worktrees_before = _git(repo, "worktree", "list", "--porcelain")
+    observed = []
+
+    async def examine(child, _inputs):
+        candidate_repo = Path(child.workspace_root)
+        observed.append(candidate_repo)
+        names = {entry.name for entry in candidate_repo.iterdir()}
+        assert new_name in names and old_name not in names
+        assert (candidate_repo / renamed.relative_to(repo)).read_bytes() == source_bytes
+        if directory:
+            assert (candidate_repo / new_name / "tracked-sibling.txt").read_text() == "tracked sibling\n"
+            assert (candidate_repo / new_name / "draft.txt").read_text() == "user untracked draft\n"
+        if checkout == "submodules":
+            assert (candidate_repo / "vendor/required/source.py").read_text() == "value = 1\n"
+            assert not list((candidate_repo / "vendor/optional").iterdir())
+        assert (candidate_repo / "source.py").read_text() == "value = 3\n"
+        (candidate_repo / "source.py").write_text("value = 42\n")
+        return "checked source spelling"
+
+    async def flow(ctx, inputs):
+        run = await ctx.candidate_workflow(examine, inputs, label="inventory candidate")
+        assert run.output == "checked source spelling"
+        assert patch_entries(run.diff) == [("source.py", "source.py")]
+        await ctx.adopt_candidate(run)
+        return run.output
+
+    if checkout == "team":
+        pool = WorktreePool(str(repo), use_worktrees=True, enable_adoption=True)
+        try:
+            environment = await pool.acquire("coder")
+            await examine(SimpleNamespace(workspace_root=environment.workspace), {})
+            patch = await environment.get_diff()
+            assert patch_entries(patch) == [("source.py", "source.py")]
+            await pool.adopt(patch)
+        finally:
+            await pool.release()
+    else:
+        result = await OpenCollab(repo, model="offline").workflow(flow, trace=False)
+        assert result.ok, result.reason
+    assert (repo / "source.py").read_text() == "value = 42\n"
+    assert renamed.read_bytes() == source_bytes
+    assert index_file.read_bytes() == index_before
+    assert _git(repo, "show", ":source.py").strip() == "value = 2"
+    assert observed and all(not path.exists() for path in observed)
+    assert _git(repo, "worktree", "list", "--porcelain") == worktrees_before
+
+
+async def test_source_spelling_change_preserves_candidate_for_recovery(tmp_path):
+    repo = _repository(tmp_path)
+    (repo / "notes").write_text("source notes\n")
+    _git(repo, "add", "notes")
+    _git(repo, "commit", "-m", "test: add source notes")
+    index_before = (repo / ".git/index").read_bytes()
+    candidate_paths = []
+
+    async def change_source(child, _inputs):
+        path = Path(child.workspace_root)
+        candidate_paths.append(path)
+        (path / "source.py").write_text("value = 42\n")
+        (repo / "notes").rename(repo / "NOTES")
+        return "source changed"
+
+    async def flow(ctx, inputs):
+        return (await ctx.candidate_workflow(change_source, inputs, label="source spelling drift")).output
+
+    try:
+        result = await OpenCollab(repo, model="offline").workflow(flow, trace=False)
+        assert isinstance(result.error, CandidateWorkspaceTrackingError)
+        assert candidate_paths and (candidate_paths[0] / "source.py").read_text() == "value = 42\n"
+        assert {path.name for path in repo.iterdir() if path.name.lower() == "notes"} == {"NOTES"}
+        assert (repo / "source.py").read_text() == "value = 1\n"
+        assert (repo / ".git/index").read_bytes() == index_before
+    finally:
+        for path in candidate_paths:
+            if path.exists():
+                _git(repo, "worktree", "remove", "--force", "--", str(path))
+
+
+async def test_candidate_file_tool_uses_the_recased_source_directory(tmp_path):
+    repo = _repository(tmp_path)
+    old = repo / "inventory"
+    old.mkdir()
+    (old / "notes.txt").write_text("retained\n")
+    _git(repo, "add", "inventory")
+    _git(repo, "commit", "-m", "test: prepare source subdirectory")
+    current = repo / "Inventory"
+    old.rename(current)
+    (current / "draft.txt").write_text("user draft\n")
+    index_before = (repo / ".git/index").read_bytes()
+    write, = builtin_tools("file_write", headless=False)
+
+    async def examine(child, _inputs):
+        assert Path(child.workspace_root).name == "Inventory"
+        assert Path(child.workspace_root, "draft.txt").read_text() == "user draft\n"
+        return await child.execute_verification(write, {
+            "path": "notes.txt", "mode": "create", "content": "updated\n",
+        })
+
+    async def flow(ctx, inputs):
+        run = await ctx.candidate_workflow(examine, inputs, label="source subdirectory")
+        assert patch_entries(run.diff) == [("Inventory/notes.txt", "Inventory/notes.txt")]
+        await ctx.adopt_candidate(run)
+
+    result = await OpenCollab(current, model="offline").workflow(flow, trace=False)
+    assert result.ok, result.reason
+    assert (current / "notes.txt").read_text() == "updated\n"
+    assert (repo / ".git/index").read_bytes() == index_before

@@ -3,9 +3,18 @@
 from __future__ import annotations
 
 import shlex
+from collections.abc import Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any
 
+from opencollab.adapters._candidate_casepaths import (
+    _case_aliases,
+    _case_rename_files,
+    _case_rename_pairs,
+    _find_case_renames,
+    _recase_owned_parents,
+)
 from opencollab.adapters._candidate_physical import (
     _has_worktree_conversions,
     _initialized_submodule_paths,
@@ -14,7 +23,68 @@ from opencollab.adapters._candidate_physical import (
     _submodule_base_tree,
     _tree_patch,
 )
-from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
+from opencollab.adapters._git_patch_bytes import _complete, _complete_patch, _patch_temporary
+from opencollab.adapters.git_patch import _git_command_and_config_guard, guarded_staged_diff_command
+from opencollab.patches import patch_entries
+
+
+async def _strict_source_patch(
+    environment: Any, workspace: str, revision: str, untracked_exclusions: Sequence[str],
+) -> str:
+    git, guard = _git_command_and_config_guard()
+    prefix = f"cd -- {shlex.quote(workspace)} && "
+    ignore_case = _complete(await environment.exec_cmd(
+        f"{prefix}({git} config --bool --get core.ignorecase || test $? = 1)", timeout=900,
+    ), "team source case matching").strip()
+    async with AsyncExitStack() as files:
+        case_names = None
+        if ignore_case == "true":
+            index = await files.enter_async_context(_patch_temporary(
+                environment, workspace, "", prefix=".candidate-team-source-index-",
+            ))
+            indexed = f"GIT_INDEX_FILE={shlex.quote(index)} {git}"
+            _complete(await environment.exec_cmd(
+                f"{prefix}{guard}{indexed} read-tree {shlex.quote(revision)}", timeout=900,
+            ), "team source rename index")
+            git_at_root = f"{indexed} -C {shlex.quote(workspace)} -c safe.directory={shlex.quote(workspace)}"
+            aliases = await _find_case_renames(environment, workspace, git_at_root)
+            case_names = await files.enter_async_context(_case_rename_files(environment, workspace, aliases))
+        return await _complete_patch(
+            await environment.exec_cmd(prefix + guarded_staged_diff_command(
+                base_revision=revision,
+                reject_ignored_untracked=False,
+                exclude_untracked_paths=untracked_exclusions,
+                case_rename_files=case_names,
+            ), timeout=900),
+            "team source contents capture", environment, workspace, revision, None, captured_blobs=True,
+        )
+
+
+async def _apply_owned_source_patch(
+    environment: Any, workspace: str, base_revision: str, patch: str, patch_file: str, *, git: str, guard: str,
+) -> None:
+    entries = patch_entries(patch)
+    before = {old for old, _new in entries if old}
+    after = {new for _old, new in entries if new}
+    aliases = await _case_aliases(environment, workspace, _case_rename_pairs(after - before, before - after))
+    command = f"cd -- {shlex.quote(workspace)} && {guard}"
+    options = f"--binary --whitespace=nowarn -- {shlex.quote(patch_file)}"
+    if not aliases:
+        _complete(await environment.exec_cmd(
+            f"{command}{git} apply --index {options}", timeout=900,
+        ), "candidate source contents")
+        return
+    async with _patch_temporary(environment, workspace, "", prefix=".candidate-source-checkout-") as index:
+        before_tree = shlex.quote(base_revision)
+        indexed = f"GIT_INDEX_FILE={shlex.quote(index)} {git}"
+        # Cached apply resolves the two names in the index before Git checks out the result.
+        _complete(await environment.exec_cmd(
+            f"{command}{indexed} read-tree {before_tree} && {indexed} apply --cached {options} && "
+            f"tree=$({indexed} write-tree) && {git} update-index --refresh && "
+            f'{git} read-tree -m -u --no-recurse-submodules {before_tree} "$tree"',
+            timeout=900,
+        ), "candidate source contents")
+    await _recase_owned_parents(environment, workspace, tuple((old, new) for new, old in aliases))
 
 
 @dataclass(slots=True)
