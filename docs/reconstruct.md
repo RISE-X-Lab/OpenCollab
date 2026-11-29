@@ -78,7 +78,8 @@ The staging directory is removed when the evaluation ends.
 
 For a Python package, use the module's configured name and start the
 subprocess in the staged Python import root. The callback path can be under
-any of the staging locations above. Its final path components match
+any of the staging locations above. Temporary directory names may contain
+characters such as hyphens. The final path components match
 `candidate_file` relative to the Python import root. This example assumes a
 local agent environment and a module that takes a JSON input list and prints
 a JSON output list.

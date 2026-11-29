@@ -184,11 +184,13 @@ solve = adjust
 
 
 @pytest.mark.parametrize("archive_fallback", [False, True], ids=["workspace", "archive"])
+@pytest.mark.parametrize("auto_launch", [False, True], ids=["canonical", "automatic"])
 async def test_reconstruct_evaluates_archived_source_with_canonical_imports(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, archive_fallback: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, archive_fallback: bool, auto_launch: bool,
 ) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    package = tmp_path / "src" / "catalog" / "pricing"
+    source_directory = tmp_path if auto_launch else tmp_path / "src"
+    package = source_directory / "catalog" / "pricing"
     package.mkdir(parents=True)
     (package.parent / "__init__.py").touch()
     (package / "__init__.py").write_text(
@@ -223,9 +225,9 @@ def solve(value):
     return value_with_rate(Offer(value))
 """ + entry
     wrong = "def solve(value):\n    return value - 3\n" + entry
-    filename = "src/catalog/pricing/offer.py"
-    module_path = Path(filename).relative_to("src")
-    delivered = tmp_path / filename
+    delivered = package / "offer.py"
+    filename = delivered.relative_to(tmp_path).as_posix()
+    module_path = delivered.relative_to(source_directory)
     if archive_fallback:
         reconstruct_module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
         mkdtemp = reconstruct_module.mkdtemp
@@ -242,6 +244,10 @@ def solve(value):
         if archive_fallback:
             assert candidate.is_relative_to(tmp_path / ".oc_candidates")
         import_root = candidate.parents[len(module_path.parts) - 1]
+        if auto_launch and all(
+            part.isidentifier() for part in candidate.relative_to(tmp_path).with_suffix("").parts
+        ):
+            import_root = tmp_path
         outputs = await execute(candidate, inputs, import_root, as_module=True)
         if candidate.read_text(encoding="utf-8") == correct and delivered.read_text(encoding="utf-8") == wrong:
             reevaluated.append(outputs)
@@ -262,7 +268,7 @@ def solve(value):
     assert result.output["iterations"] == 2 and result.output["promotions"] == 1
     assert reevaluated == [[4, 5, 6, 7, 8]]
     assert delivered.read_text(encoding="utf-8") == correct
-    assert await execute(delivered, [-5, 12], tmp_path / "src", as_module=True) == [-2, 15]
+    assert await execute(delivered, [-5, 12], source_directory, as_module=True) == [-2, 15]
     assert not list(tmp_path.rglob("_oc_evaluate_*"))
 
 

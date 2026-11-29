@@ -281,7 +281,8 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
     error = None
     try:
         # Keep the outer namespace free of __init__.py so package discovery skips it.
-        staged = directory / "workspace"
+        # Callbacks that check identifiers can load the copy under its canonical package name.
+        staged = directory / "workspace-mirror"
         staged.mkdir()
         archive_dir = Path(os.path.abspath(archive.parent))
         for part in relative.parts:

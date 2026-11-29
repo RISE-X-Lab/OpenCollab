@@ -632,7 +632,8 @@ async def test_reconstruct_evaluator_can_run_the_candidate_as_a_module(
     async def evaluate(path, inputs):
         evaluated.append(path)
         parts = path.relative_to(workspace).with_suffix("").parts
-        assert all(part.isidentifier() for part in parts)
+        original_parts = Path(candidate_file).with_suffix("").parts
+        assert parts[-len(original_parts):] == original_parts
         assert path.name == "candidate.py"
         assert parts[0 if writable else 2].startswith("_oc_evaluate_")
         module = ".".join(parts)
