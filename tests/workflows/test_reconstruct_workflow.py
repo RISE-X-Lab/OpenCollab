@@ -594,7 +594,11 @@ async def test_reconstruct_evaluator_can_run_the_candidate_as_a_module(
     helper_package = package.parent / "_oc_evaluate_helpers"
     helper_package.mkdir()
     (helper_package / "__init__.py").write_text("def measure(xs):\n    return sum(abs(x) for x in xs)\n")
-    source = "from .._oc_evaluate_helpers import measure\n"
+    source = (
+        "from pkgutil import resolve_name\n"
+        "from .._oc_evaluate_helpers import measure\n"
+        "assert resolve_name(f\"{__package__.rsplit('.', 1)[0]}._oc_evaluate_helpers:measure\") is measure\n"
+    )
     module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
     make_temporary = module.mkdtemp
 
@@ -625,6 +629,8 @@ async def test_reconstruct_evaluator_can_run_the_candidate_as_a_module(
     source += (
         "if __name__ == '__main__':\n"
         "    import json, sys\n"
+        "    from pathlib import Path\n"
+        "    assert Path(__file__).samefile(sys.argv[2])\n"
         "    print(json.dumps([solve(value) for value in json.loads(sys.argv[1])]))\n"
     )
     evaluated = []
@@ -638,7 +644,7 @@ async def test_reconstruct_evaluator_can_run_the_candidate_as_a_module(
         assert parts[0 if writable else 2].startswith("_oc_evaluate_")
         module = ".".join(parts)
         process = await asyncio.create_subprocess_exec(
-            sys.executable, "-B", "-m", module, json.dumps(inputs),
+            sys.executable, "-B", "-m", module, json.dumps(inputs), str(path.absolute()),
             cwd=workspace, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         stdout, stderr = await process.communicate()
