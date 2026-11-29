@@ -840,15 +840,20 @@ class Session:
                 restored.mark_done()
                 restored.terminal_reason = "submitted"
         if restored.phase is SessionPhase.IDLE:
-            # The cursor can precede the first reply. Resume before later requests
-            # when the transcript contains model or tool output from this turn.
-            has_saved_turn_output = restored_turn_start is not None and any(
-                message.get("role") in {"assistant", "tool"}
-                for message in restored.messages[restored_turn_start:saved_message_count]
+            # Wind-down records its token mark before the protected model call.
+            wind_down_pending = (
+                phase in {SessionPhase.IDLE, SessionPhase.PRECHECK, SessionPhase.AUTOSAVING, SessionPhase.CALLING_LLM}
+                and restored.wind_down_done
+                and restored.used_tokens == restored.wind_down_token_mark
             )
             restored.active_turn_start_message_index = (
                 restored_turn_start
-                if has_saved_turn_output and restored.pending_external_user_turn is None
+                if restored.pending_external_user_turn is None
+                and restored_turn_start is not None
+                and _snapshot_turn_needs_continuation(
+                    restored.messages[restored_turn_start:saved_message_count],
+                    wind_down_pending=wind_down_pending,
+                )
                 else None
             )
         if restored.phase is SessionPhase.DONE or (
@@ -1489,6 +1494,21 @@ def _read_session_snapshot(
     if isinstance(store, SnapshotStorePort):
         return store.load_snapshot(path, system_prompt)
     return {"messages": store.load_messages(path, system_prompt)}
+
+def _snapshot_turn_needs_continuation(
+    messages: list[dict[str, Any]], *, wind_down_pending: bool,
+) -> bool:
+    has_later_input = False
+    for message in reversed(messages):
+        role = message.get("role")
+        if role == "tool":
+            return True
+        if role == "assistant":
+            # A text-only answer can be saved by its observer before the phase reaches DONE.
+            return has_later_input or bool(message.get("tool_calls"))
+        if role == "user" or (role == "system" and wind_down_pending):
+            has_later_input = True
+    return False
 
 def _snapshot_extends_completed_transcript(
     previous: dict[str, Any], messages: list[dict[str, Any]], meta: dict[str, Any],
