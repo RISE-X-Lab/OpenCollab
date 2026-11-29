@@ -441,6 +441,60 @@ async def test_summary_attempts_and_answer_are_each_charged_once(
     assert calls[0]["payload"]["request_tool_choice"] is None
     assert calls[0]["payload"].get("status") == ("error" if failed_summary else None)
 
+@pytest.mark.parametrize(("model", "summary_specs", "charged"), [
+    ("gpt-4o", [{"kind": "filter"}], 37),
+    ("gpt-4o", [{"kind": "failed"}, {"kind": "filter"}], 74),
+    ("o1-pro", [{"kind": "filter"}], 37),
+    ("gpt-4o", [{"kind": "filter", "usage": None}], 0),
+], ids=["stream", "stream-after-retry", "non-stream", "missing-usage"])
+async def test_paid_summary_failure_is_saved_before_fallback_answer(
+    monkeypatch, tmp_path, usage_log, local_environment_factory, model, summary_specs, charged,
+):
+    started, release = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    async def handler(request):
+        index = len(requests)
+        body = json.loads(request.content)
+        requests.append(body)
+        if index < len(summary_specs):
+            spec = summary_specs[index]
+        else:
+            spec = {"text": "answer"}
+            started.set()
+            await release.wait()
+        content_type, content = _payload(body, spec)
+        return http_response(request, 200, headers={"content-type": content_type}, content=content)
+
+    install_sdk_transport(monkeypatch, "openai", handler)
+    path = tmp_path / "session.json"
+    async with _client(model, "https://offline.invalid/v1", retries=1) as client:
+        session = build_session(
+            env=local_environment_factory(), agent=_agent(model), llm=client,
+            auto_save_path=str(path), max_budget_tokens=26_000,
+        )
+        session.messages = history()
+        session.used_tokens = 250
+        session.save(str(path))
+        initial_sequence = OpenCollab.read_session_snapshot(path)["_autosave_sequence"]
+        turn = asyncio.create_task(session.run_loop())
+        try:
+            await asyncio.wait_for(started.wait(), 10)
+            receipt = OpenCollab.read_session_snapshot(path)
+            assert session.used_tokens == receipt["session_state"]["used_tokens"] == 250 + charged
+            assert receipt["_autosave_sequence"] == initial_sequence + (1 if charged else 0)
+        finally:
+            release.set()
+            answer = await turn
+            await session.aclose()
+
+    assert answer == "answer"
+    assert all("Your task is to create a detailed summary" in request["input"][-1]["content"]
+               for request in requests[:-1])
+    assert len(requests) == len(summary_specs) + 1
+    assert [record["usage"]["total_tokens"] for record in _records(usage_log)] == [charged, 37]
+    assert OpenCollab.read_session_snapshot(path)["session_state"]["used_tokens"] == 287 + charged
+
 async def _drain(session):
     while session.pending_cleanup_tasks:
         await asyncio.gather(*session.pending_cleanup_tasks, return_exceptions=True)

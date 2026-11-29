@@ -1120,6 +1120,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             operation = _with_native_completion_controls(operation, scope)
         owner = asyncio.create_task(operation)
         self._track_provider_task(owner)
+        summary_error: Exception | None = None
         try:
             if self._per_call_timeout is None:
                 await asyncio.wait({owner})
@@ -1143,13 +1144,23 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
                     owner.cancel()
                 self._mark_provider_task_draining(owner)
             raise
-        input_tokens, _total_tokens = _normalize_completion_usage(response.usage)
-        self.state.set_context_tokens(input_tokens)
-        # The next model request may be interrupted before the step checkpoint.
-        if usage_accounting.tokens and self.provider_usage_checkpoint is not None:
-            checkpoint = self.provider_usage_checkpoint()
-            if checkpoint is not None:
-                await await_owned_operation(checkpoint, propagate_cancellation=True)
+        except Exception as exc:
+            summary_error = exc
+            raise
+        else:
+            input_tokens, _total_tokens = _normalize_completion_usage(response.usage)
+            self.state.set_context_tokens(input_tokens)
+        finally:
+            # A failed summary can also be followed by a paid answer request.
+            if not abandoned and usage_accounting.tokens and self.provider_usage_checkpoint is not None:
+                try:
+                    checkpoint = self.provider_usage_checkpoint()
+                    if checkpoint is not None:
+                        await await_owned_operation(checkpoint, propagate_cancellation=True)
+                except Exception as checkpoint_error:
+                    if summary_error is None:
+                        raise
+                    add_exception_note(summary_error, f"summary usage checkpoint failed: {checkpoint_error}")
         return response
 
     async def _invoke_llm(
