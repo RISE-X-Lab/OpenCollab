@@ -591,8 +591,10 @@ async def test_reconstruct_evaluator_can_run_the_candidate_as_a_module(
     package.mkdir(parents=True)
     (package / "__init__.py").touch()
     (package.parent / "__init__.py").touch()
-    (package.parent / "helper.py").write_text("def measure(xs):\n    return sum(abs(x) for x in xs)\n")
-    source = "from ..helper import measure\n"
+    helper_package = package.parent / "_oc_evaluate_helpers"
+    helper_package.mkdir()
+    (helper_package / "__init__.py").write_text("def measure(xs):\n    return sum(abs(x) for x in xs)\n")
+    source = "from .._oc_evaluate_helpers import measure\n"
     module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
     make_temporary = module.mkdtemp
 

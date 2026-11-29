@@ -272,7 +272,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
         locations.insert(1, workspace / relative.parent)
     for parent in locations:
         try:
-            directory = Path(mkdtemp(dir=parent, prefix=prefix)).absolute()
+            directory = Path(os.path.abspath(mkdtemp(dir=parent, prefix=prefix)))
         except OSError as exc:
             if parent == archive.parent or exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS}:
                 raise
@@ -291,11 +291,9 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             except PermissionError:
                 siblings = []
             for sibling in siblings:
-                if sibling == target or sibling == archive_dir:
+                if sibling in (target, directory, archive_dir) or sibling.name == "__pycache__":
                     continue
                 is_directory = sibling.is_dir()
-                if is_directory and sibling.name.startswith(prefix):
-                    continue
                 if is_directory or sibling.is_file():
                     (staged / sibling.name).symlink_to(
                         os.path.relpath(sibling, start=staged), target_is_directory=is_directory,

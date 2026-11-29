@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import py_compile
 import subprocess
 import sys
 from pathlib import Path
@@ -177,3 +179,62 @@ solve = adjust
     assert result.output["iterations"] == 1 and result.output["promotions"] == 1
     assert (tmp_path / filename).read_text(encoding="utf-8") == correct
     assert not list(tmp_path.glob("_oc_evaluate_*"))
+
+
+@pytest.mark.parametrize("stale_seconds", [0, 2], ids=["matching-header", "invalid-header"])
+async def test_reconstruct_evaluation_uses_its_own_bytecode_cache(tmp_path: Path, stale_seconds: int) -> None:
+    workspace = tmp_path / "workspace"
+    package = workspace / "plugins"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+    filename = "plugins/candidate.py"
+    source = "def solve(value):\n    return value + 3\n"
+    stale_source = tmp_path / "previous.py"
+    stale_source.write_text("def solve(value):\n    return value + 7\n", encoding="utf-8")
+    cache_name = f"candidate.{sys.implementation.cache_tag}.pyc"
+    source_cache = package / "__pycache__" / cache_name
+    source_cache.parent.mkdir()
+    observations = []
+    script = (
+        "import importlib, json, sys;"
+        "module = importlib.import_module(sys.argv[1]);"
+        "print(json.dumps([module.solve(value) for value in json.loads(sys.argv[2])]))"
+    )
+
+    async def evaluate(candidate, inputs):
+        timestamp = candidate.stat().st_mtime_ns - stale_seconds * 1_000_000_000
+        os.utime(stale_source, ns=(timestamp, timestamp))
+        py_compile.compile(
+            str(stale_source), cfile=str(source_cache), dfile=str(workspace / filename), doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+        )
+        before = source_cache.read_bytes()
+        module = ".".join(candidate.relative_to(workspace).with_suffix("").parts)
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-E", "-c", script, module, json.dumps(inputs),
+            cwd=workspace, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await process.communicate()
+        assert process.returncode == 0, stderr.decode()
+        outputs = json.loads(stdout)
+        stage_cache = candidate.parent / "__pycache__" / cache_name
+        observations.append((outputs, stage_cache, stage_cache.read_bytes() != before))
+        assert source_cache.read_bytes() == before
+        return [{"ok": True, "output": output} for output in outputs]
+
+    task = ReconstructionTask(
+        input_type="integer", input_constraints="Any integer.", function_name="solve",
+        workspace=workspace, candidate_file=filename, oracle=lambda value: value + 3,
+        evaluate=evaluate, random_inputs=lambda count, exclude: [1, 2],
+        tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(workspace, model="scripted-local-model").workflow(
+        "reconstruct",
+        {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
+        llm=Model(filename, [source]), budget=60_000, limit_mode="explicit", trace=False,
+    )
+    assert result.ok, result.reason
+    assert [outputs for outputs, _, _ in observations] == [[4, 5], [4, 5]]
+    assert all(distinct and not cache.exists() for _, cache, distinct in observations)
+    assert result.output["promotions"] == 1
