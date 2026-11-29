@@ -1111,6 +1111,93 @@ async def test_repair_stays_pending_after_truncated_pytest_output(tmp_path, nois
     assert [kind for kind, _ in adapter.updates].count("repair_finished") == 1
 
 
+async def test_truncated_pytest_output_keeps_other_failures_repairable(tmp_path):
+    test_file = tmp_path / "test_verbose.py"
+    test_file.write_text(
+        "from pathlib import Path\n"
+        "def test_delivery():\n"
+        "    if not Path('quiet-logs').exists():\n"
+        "        for index in range(12000):\n"
+        "            print(f'Processed example {index:05d}: ' + 'sample ' * 14)\n"
+        "    assert 6 * 7 == 42\n",
+        encoding="utf-8",
+    )
+    verbose = f"{shlex.quote(sys.executable)} -m pytest -q -s -p no:cacheprovider {test_file.name}"
+    model = FileModel()
+
+    class MixedChecks(FileChecks):
+        def __init__(self):
+            super().__init__(tmp_path)
+            self.check_commands = (*self.check_commands, verbose)
+
+        def repair_prompt(self, check, state):
+            model.repaired = "partially corrected\n" if len(state.data["repair_rounds"]) == 1 else "correct\n"
+            return super().repair_prompt(check, state)
+
+    adapter = MixedChecks()
+    config = _config(max_repair_rounds=2, stagnant_round_limit=2)
+
+    async def flow(ctx, args):
+        return await run_weave(
+            ctx, [WeaveGroup("result", "write-stage")], config=config, adapter=adapter,
+            state=WeaveState(args["state"]) if "state" in args else None,
+        )
+
+    options = dict(llm=model, budget=20_000, limit_mode="explicit", trace=False, run_id="mixed-truncated-pytest")
+    first = await _client(tmp_path).workflow(flow, **options)
+    assert first.ok and first.output["status"] == "unverified"
+    assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "correct\n"
+    assert first.tokens == 36 and len(model.calls) == 6
+    first_repair, second_repair = first.output["repair_rounds"]
+    assert first_repair["status"] == "completed" and first_repair["stagnant_rounds"] == 1
+    assert second_repair["status"] == "running" and second_repair["result"]["status"] == "completed"
+    remaining_failure = adapter.checks[-2]
+    assert remaining_failure.repair_targets == (adapter.check_commands[0]["command"],)
+    assert remaining_failure.report["evidence_incomplete"] is True
+    fixed, truncated = first.output["verification"]["report"]["checks"]
+    assert fixed["ok"] is True and truncated["output_truncated"] and truncated["ok"] is False
+
+    saved = json.loads(json.dumps(adapter.saved[-1]))
+    (tmp_path / "quiet-logs").touch()
+    adapter = MixedChecks()
+    resumed = await _client(tmp_path).workflow(flow, {"state": saved}, **options)
+    assert resumed.ok and resumed.output["delivery_ok"] is True
+    assert resumed.tokens == 0 and len(model.calls) == 6
+    original, verified = resumed.output["repair_rounds"]
+    assert original == first_repair
+    assert verified["status"] == "completed" and verified["session_id"] == second_repair["result"]["session_id"]
+    assert verified["observable_progress"] and verified["stagnant_rounds"] == 0
+
+
+async def test_truncated_nonpytest_exit_five_is_repairable(tmp_path):
+    adapter = FileChecks(tmp_path)
+    (tmp_path / "check_result.py").write_text(
+        "from pathlib import Path\n"
+        "if Path('result.txt').read_text() != 'correct\\n':\n"
+        "    for index in range(12000):\n"
+        "        print(f'Analyzed record {index:05d}: ' + 'unmatched ' * 12)\n"
+        "    raise SystemExit(5)\n"
+        "print('RESULT_OK')\n",
+        encoding="utf-8",
+    )
+    model = FileModel()
+
+    async def flow(ctx, _args):
+        return await run_weave(
+            ctx, [WeaveGroup("result", "write-stage")], config=_config(max_repair_rounds=1), adapter=adapter,
+        )
+
+    result = await _client(tmp_path).workflow(flow, llm=model, budget=20_000, limit_mode="explicit", trace=False)
+    assert result.ok and result.output["delivery_ok"] is True
+    assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "correct\n"
+    assert result.tokens == 24 and len(model.calls) == 4
+    failed, = adapter.checks[1].report["checks"]
+    assert failed["exit_code"] == 5 and failed["output_truncated"] and failed["ok"] is False
+    assert adapter.checks[1].repair_targets == (failed["command"],)
+    repaired, = result.output["repair_rounds"]
+    assert repaired["status"] == "completed"
+
+
 async def test_repair_progress_error_preserves_the_latest_check(tmp_path):
     progress_file = tmp_path / "progress.json"
     progress_file.mkdir()

@@ -78,6 +78,12 @@ class WeaveCheck:
             self.report.get(field) is True for field in ("timed_out", "evidence_incomplete")
         )
 
+    @property
+    def _can_finish_repair(self) -> bool:
+        return self._completed or (
+            self.executed and self.report.get("timed_out") is not True and bool(self.repair_targets)
+        )
+
 @dataclass
 class WeaveConfig:
     """Optional resource limits and scheduling ratios for a concrete invocation."""
@@ -239,8 +245,9 @@ class WeaveAdapter:
             report["ok"], report["executed"], report,
             tuple(row["command"] for row in rows if row["executed"] and not row["ok"] and not row.get("timed_out") and (
                 row.get("exit_code") not in {0, 5}
-                or (not row.get("output_truncated") and row.get("matched") is False and (
-                    row.get("exit_code") != 5 or not row.get("test_records")
+                or (row.get("matched") is False and (
+                    (row["exit_code"] == 0 and not row.get("output_truncated"))
+                    or (row["exit_code"] == 5 and not row.get("test_records"))
                 ))
             )),
             tuple(row["command"] for row in rows if row["ok"]),
@@ -513,7 +520,7 @@ class _WeaveRun:
         if "before_verification" not in row:
             row["before_verification"] = asdict(before)
         self.record_full_check(report)
-        if not report._completed:
+        if not report._can_finish_repair:
             return report, stagnant
         advanced = self.adapter.improved(before, report)
         stagnant = 0 if advanced else stagnant + 1
@@ -533,7 +540,7 @@ class _WeaveRun:
             pending = rounds[-1]
             before = WeaveCheck(**pending.get("before_verification", self.state.data["verification"]))
             report, stagnant = await self.finish_repair(pending, before, stagnant)
-            if not report._completed:
+            if not report._can_finish_repair:
                 return report, "environment_or_unverified"
         else:
             report = await self.full_check()
@@ -568,7 +575,7 @@ class _WeaveRun:
             )
             self.persist()
             report, stagnant = await self.finish_repair(row, report, stagnant)
-            if not report._completed:
+            if not report._can_finish_repair:
                 return report, "environment_or_unverified"
             if report.passed:
                 stop = "passed"
