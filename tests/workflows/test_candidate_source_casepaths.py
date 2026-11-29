@@ -73,7 +73,8 @@ async def test_candidate_starts_with_exact_source_spelling(tmp_path, staged, dir
     if checkout == "sparse-index":
         _git(repo, "sparse-checkout", "set", "--cone", "--sparse-index", "other")
         assert not (repo / "archive" / "untouched.txt").exists()
-    if staged:
+    # A distinct ignored destination needs a staged move on case-sensitive volumes.
+    if staged or (checkout == "ignored" and not new.exists()):
         # Git treats an existing directory destination as a container.
         if (directory and new.exists()) or checkout == "unicode":
             _git(repo, "mv", old_name, "intermediate")
