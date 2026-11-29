@@ -353,14 +353,22 @@ async def test_directory_copy_delivers_case_rename(tmp_path):
     assert not worktree.exists()
 
 
-@pytest.mark.parametrize("staged", [False, True])
-async def test_team_adopts_exact_candidate_spelling(tmp_path, monkeypatch, staged):
-    old, new = "Report.sh", "report.sh"
+@pytest.mark.parametrize(("change", "old", "new"), [
+    ("unstaged", "Report.sh", "report.sh"),
+    ("staged", "Report.sh", "report.sh"),
+    ("staged-addition", "Report.sh", "report.sh"),
+    ("staged-directory", "Reports/Report.sh", "reports/Report.sh"),
+])
+async def test_team_adopts_exact_candidate_spelling(tmp_path, monkeypatch, change, old, new):
+    addition = change.startswith("staged-")
     script = b"#!/bin/sh\nprintf '%s\\n' 42\n"
     source = _repository(tmp_path, old, script)
-    (source / old).chmod(0o755)
-    _git(source, "add", old)
-    _git(source, "-c", "commit.gpgsign=false", "commit", "-qm", "Make the report executable")
+    if addition:
+        _git(source, "rm", old)
+    else:
+        (source / old).chmod(0o755)
+        _git(source, "add", old)
+    _git(source, "-c", "commit.gpgsign=false", "commit", "-qm", "Prepare the report fixture")
     (source / "notes.txt").write_text("staged notes\n")
     _git(source, "add", "notes.txt")
     (source / "notes.txt").write_text("unstaged notes\n")
@@ -390,6 +398,7 @@ topology:
     monkeypatch.setattr(Scheduler, "__init__", remember_scheduler)
     calls = {"fixture-analyst": 0, "fixture-coder": 0}
     captured = []
+    inspected = []
 
     async def handler(request):
         body = json.loads(request.content)
@@ -400,14 +409,30 @@ topology:
         if model == "fixture-coder":
             if turn == 2:
                 assert "REPORT_PASS" in latest, latest
+                workspace = Path(schedulers[0]._sessions[1].env.workspace)
+                index_path = Path(_git(workspace, "rev-parse", "--absolute-git-dir").rstrip("\n")) / "index"
+                if addition:
+                    assert f"H {old}" in _git(workspace, "ls-files", "-v").splitlines()
+                    assert (workspace / new).read_bytes() == script
+                inspected.append((index_path, index_path.read_bytes()))
                 return completion_http_response(request, text="Renamed and executed the report.")
             rename = (
                 f"subprocess.run(['git', 'mv', {old!r}, {new!r}], check=True); "
-                if staged else f"Path({old!r}).rename({new!r}); "
+                if change == "staged" else f"Path({old!r}).rename({new!r}); "
             )
+            if addition:
+                if change == "staged-directory":
+                    rename = "Path('Reports').rename('reports'); "
+                rename = (
+                    f"Path({old!r}).parent.mkdir(exist_ok=True); "
+                    f"Path({old!r}).write_bytes({script!r}); Path({old!r}).chmod(0o755); "
+                    f"subprocess.run(['git', 'add', {old!r}], check=True); "
+                    + rename
+                )
             probe = (
                 "import subprocess; from pathlib import Path; " + rename
-                + f"names = {{path.name for path in Path.cwd().iterdir()}}; assert {new!r} in names; "
+                + "names = {path.as_posix() for path in Path('.').rglob('*')}; "
+                + f"assert {new!r} in names; "
                 + f"assert {old!r} not in names; "
                 + f"assert subprocess.check_output(['./{new}']).strip() == b'42'; print('REPORT_PASS')"
             )
@@ -422,6 +447,8 @@ topology:
             driver = scheduler._tasks.get(1)
             if driver is not None:
                 await asyncio.shield(driver)
+            index_path, original_index = inspected[0]
+            assert index_path.read_bytes() == original_index
             captured.append(scheduler._completed_coder_diffs[1].patch)
             name, args = "adopt_agent", {"aid": 1}
         else:
@@ -448,7 +475,8 @@ topology:
     assert result.ok, (result.reason, result.error)
     assert result.output == "Delivered the report."
     assert calls == {"fixture-analyst": 3, "fixture-coder": 2}
-    assert len(captured) == 1 and {old, new} == set(patch_paths(captured[0]))
+    expected_paths = {new} if addition else {old, new}
+    assert len(captured) == 1 and expected_paths == set(patch_paths(captured[0]))
     assert _exact(source, new) and not _exact(source, old)
     assert (source / new).read_bytes() == script
     assert subprocess.check_output([f"./{new}"], cwd=source) == b"42\n"

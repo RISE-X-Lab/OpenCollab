@@ -38,6 +38,10 @@ from tests.workflows.test_workflow_candidate_workspace import _git, _repository
         (False, False, False, "decomposed"),
         (True, False, False, "ignorecase-disabled"),
         (False, False, False, "ignorecase-disabled"),
+        (False, False, False, "staged-addition"),
+        (False, True, False, "staged-addition"),
+        (False, False, False, "team-staged-addition"),
+        (False, True, False, "team-staged-addition"),
     ],
 )
 async def test_candidate_starts_with_exact_source_spelling(tmp_path, staged, directory, upper, checkout):
@@ -69,7 +73,10 @@ async def test_candidate_starts_with_exact_source_spelling(tmp_path, staged, dir
         (repo / "archive").mkdir()
         (repo / "archive" / "untouched.txt").write_text("out of cone\n")
     _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "test: add inventory source")
+    if not checkout.endswith("staged-addition"):
+        _git(repo, "commit", "-m", "test: add inventory source")
+    else:
+        _git(repo, "update-index", "--assume-unchanged", "--", original.relative_to(repo).as_posix())
     if checkout == "sparse-index":
         _git(repo, "sparse-checkout", "set", "--cone", "--sparse-index", "other")
         assert not (repo / "archive" / "untouched.txt").exists()
@@ -95,6 +102,7 @@ async def test_candidate_starts_with_exact_source_spelling(tmp_path, staged, dir
     (repo / "source.py").write_text("value = 3\n")
     index_file = repo / ".git/index"
     index_before = index_file.read_bytes()
+    index_entries = _git(repo, "ls-files", "-v")
     worktrees_before = _git(repo, "worktree", "list", "--porcelain")
     observed = []
 
@@ -108,6 +116,13 @@ async def test_candidate_starts_with_exact_source_spelling(tmp_path, staged, dir
         else:
             assert new_name in names and old_name not in names
         assert (candidate_repo / renamed.relative_to(repo)).read_bytes() == source_bytes
+        if checkout.endswith("staged-addition"):
+            old_path = original.relative_to(repo).as_posix()
+            new_path = renamed.relative_to(repo).as_posix()
+            assert f"h {old_path}" in index_entries.splitlines()
+            candidate_entries = _git(candidate_repo, "ls-files", "-v").splitlines()
+            assert f"H {new_path}" in candidate_entries
+            assert all(entry[2:] != old_path for entry in candidate_entries)
         if directory:
             assert (candidate_repo / new_name / "tracked-sibling.txt").read_text() == "tracked sibling\n"
             assert (candidate_repo / new_name / "draft.txt").read_text() == "user untracked draft\n"
@@ -125,7 +140,7 @@ async def test_candidate_starts_with_exact_source_spelling(tmp_path, staged, dir
         await ctx.adopt_candidate(run)
         return run.output
 
-    if checkout == "team":
+    if checkout in {"team", "team-staged-addition"}:
         pool = WorktreePool(str(repo), use_worktrees=True, enable_adoption=True)
         try:
             environment = await pool.acquire("coder")
@@ -141,6 +156,7 @@ async def test_candidate_starts_with_exact_source_spelling(tmp_path, staged, dir
     assert (repo / "source.py").read_text() == "value = 42\n"
     assert renamed.read_bytes() == source_bytes
     assert index_file.read_bytes() == index_before
+    assert _git(repo, "ls-files", "-v") == index_entries
     assert _git(repo, "show", ":source.py").strip() == "value = 2"
     assert observed and all(not path.exists() for path in observed)
     assert _git(repo, "worktree", "list", "--porcelain") == worktrees_before

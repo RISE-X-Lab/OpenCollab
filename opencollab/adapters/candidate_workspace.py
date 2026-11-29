@@ -484,7 +484,9 @@ class EnvCandidateWorkspace:
                 f"GIT_INDEX_FILE={shlex.quote(source_index)} "
                 f"git --no-optional-locks -c core.filemode=true -C {shlex.quote(repository_root)}"
             )
-            aliases = await _seed_case_rename_index(self._environment, repository_root, git, base_revision)
+            aliases = await _seed_case_rename_index(
+                self._environment, repository_root, git, base_revision, worktree_git=repository_git,
+            )
             async with _case_rename_files(self._environment, repository_root, aliases) as names:
                 recase = _stage_case_rename_command(git, names) + " && " if names else ""
                 _complete(

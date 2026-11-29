@@ -155,7 +155,8 @@ def _case_rename_pairs(old_names: Iterable[str], new_names: Iterable[str]) -> tu
 
 
 async def _find_case_renames(
-    environment: Any, workspace: str, git: str, *, base_revision: str | None = None, repository: bool = True,
+    environment: Any, workspace: str, git: str, *,
+    base_revision: str | None = None, worktree_git: str | None = None, repository: bool = True,
 ) -> tuple[tuple[str, str], ...]:
     untracked = _complete(await environment.exec_cmd(
         f"{git} -c core.ignorecase=false ls-files --others -z", timeout=900,
@@ -168,11 +169,14 @@ async def _find_case_renames(
         ), "candidate staged case names")
     if not untracked and not staged:
         return ()
+    tracked_paths = f"{git} ls-files --cached -z"
+    if worktree_git is not None:
+        tracked_paths += f" && {worktree_git} ls-files --cached -z"
     listing = _complete(await environment.exec_cmd(
-        f"{git} ls-files --cached -z", timeout=900,
+        tracked_paths, timeout=900,
     ), "candidate tracked case names")
     others = tuple(filter(None, untracked.split("\0")))
-    tracked = tuple(filter(None, listing.split("\0")))
+    tracked = tuple(dict.fromkeys(filter(None, listing.split("\0"))))
     staged_names = {_case_key(path) for path in filter(None, staged.split("\0"))}
     # An overlay can contain the stale and exact names together.
     targets = (*others, *(name for name in tracked if _case_key(name) in staged_names))
@@ -218,10 +222,12 @@ async def _capture_case_renames(environment: Any, workspace: str, git: str) -> N
 
 
 async def _seed_case_rename_index(
-    environment: Any, workspace: str, git: str, base_revision: str,
+    environment: Any, workspace: str, git: str, base_revision: str, *, worktree_git: str,
 ) -> tuple[tuple[str, str], ...]:
     ignore_case = _complete(await environment.exec_cmd(
         f"{git} read-tree {shlex.quote(base_revision)} && {_case_workspace_hint(workspace, git)}",
         timeout=900,
     ), "candidate index initialization").strip()
-    return await _find_case_renames(environment, workspace, git) if ignore_case == "true" else ()
+    if ignore_case != "true":
+        return ()
+    return await _find_case_renames(environment, workspace, git, worktree_git=worktree_git)
