@@ -840,6 +840,16 @@ class Session:
                 restored.mark_done()
                 restored.terminal_reason = "submitted"
         if restored.phase is SessionPhase.IDLE:
+            # A saved step can precede its first response. Restored teammate
+            # messages keep their existing recovery order in that case.
+            started_user_call = (
+                raw_state.get("phase") in (SessionPhase.CALLING_LLM.value, SessionPhase.IDLE.value)
+                and restored.step_count > 0
+                and saved_message_count > 0
+                and restored_turn_start == saved_message_count
+                and restored.messages[saved_message_count - 1].get("role") == "user"
+                and not restored.pending_user_messages
+            )
             # Wind-down records its token mark before the protected model call.
             wind_down_pending = (
                 phase in {SessionPhase.IDLE, SessionPhase.PRECHECK, SessionPhase.AUTOSAVING, SessionPhase.CALLING_LLM}
@@ -850,9 +860,12 @@ class Session:
                 restored_turn_start
                 if restored.pending_external_user_turn is None
                 and restored_turn_start is not None
-                and _snapshot_turn_needs_continuation(
-                    restored.messages[restored_turn_start:saved_message_count],
-                    wind_down_pending=wind_down_pending,
+                and (
+                    started_user_call
+                    or _snapshot_turn_needs_continuation(
+                        restored.messages[restored_turn_start:saved_message_count],
+                        wind_down_pending=wind_down_pending,
+                    )
                 )
                 else None
             )
