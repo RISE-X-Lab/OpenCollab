@@ -16,6 +16,7 @@ from typing import Any, ClassVar
 from opencollab.adapters._candidate_adoption import _mounted_recovery_paths
 from opencollab.adapters._candidate_casepaths import (
     _capture_case_renames,
+    _case_key,
     _case_rename_files,
     _case_workspace_hint,
     _seed_case_rename_index,
@@ -51,6 +52,7 @@ from opencollab.adapters.git_patch import (
 )
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.exception_notes import add_exception_note
+from opencollab.patches import patch_paths
 
 CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS = 900.0
 
@@ -650,6 +652,31 @@ class EnvCandidateWorkspace:
                     except ValueError as exc:
                         raise RuntimeError("candidate source workspace is outside its Git repository") from exc
 
+                candidate_workspace = posixpath.join(path, _safe_path(workspace_prefix)) if workspace_prefix else path
+
+                async def start_environment() -> None:
+                    if workspace_prefix:
+                        _complete(
+                            await self._environment.exec_cmd(
+                                f"mkdir -p -- {shlex.quote(candidate_workspace)}",
+                                timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
+                            ),
+                            "candidate workspace directory",
+                        )
+                    lease.environment = await self._candidate_environment(candidate_workspace)
+                    await lease.environment.setup()
+
+                # Source materialization can replace a scoped local directory.
+                scope = _case_key(workspace_prefix.rstrip("/"))
+                defer_anchor = isinstance(self._environment, LocalEnvironment) and bool(scope) and (
+                    source_capture is not None or any(
+                        relative == scope or relative.startswith(scope + "/") or scope.startswith(relative + "/")
+                        for relative in map(_case_key, patch_paths(source_patch))
+                    )
+                )
+                if not defer_anchor:
+                    await start_environment()
+
                 async def git_in(workspace: str, *arguments: str) -> Any:
                     return await self._environment.exec_cmd(
                         shlex.join(("git", "-C", workspace, *arguments)),
@@ -723,8 +750,6 @@ class EnvCandidateWorkspace:
                         strict=strict_capture,
                     )
                     if physical_source_patch.strip():
-                        from opencollab.patches import patch_paths
-
                         async with _candidate_temporary(
                             self._environment, path, physical_source_patch,
                             prefix=".candidate-physical-source-", suffix=".patch",
@@ -737,19 +762,8 @@ class EnvCandidateWorkspace:
                         f"git -C {shlex.quote(path)} update-ref refs/worktree/opencollab-physical-source "
                         f"{shlex.quote(source_capture.tree)}",
                     ), "candidate physical source reference")
-                candidate_workspace = path
-                if workspace_prefix:
-                    candidate_workspace = posixpath.join(path, _safe_path(workspace_prefix))
-                    _complete(
-                        await self._environment.exec_cmd(
-                            f"mkdir -p -- {shlex.quote(candidate_workspace)}",
-                            timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
-                        ),
-                        "candidate workspace directory",
-                    )
-                # Local file operations anchor this directory after Git has populated it.
-                lease.environment = await self._candidate_environment(candidate_workspace)
-                await lease.environment.setup()
+                if defer_anchor:
+                    await start_environment()
                 # A worktree-local ref retains the original contents for recovery
                 # throughout the lease, including after commits or Git collection.
                 _complete(
