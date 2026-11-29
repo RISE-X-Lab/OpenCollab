@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-_native_usage_owner: ContextVar[object | None] = ContextVar("native_usage_owner", default=None)
+_native_usage_owner: ContextVar[_UsageOrigin | None] = ContextVar("native_usage_owner", default=None)
 _native_usage_observer: ContextVar[Callable[[Any, BaseException | None, object | None], None] | None] = ContextVar(
     "native_usage_observer", default=None,
 )
@@ -23,7 +23,19 @@ def _own_native_usage() -> Iterator[_UsageOrigin | None]:
     try:
         yield origin if _native_usage_observer.get() is not None else None
     finally:
+        origin.retry_usage_save = None
         _native_usage_owner.reset(token)
+
+
+async def _save_native_retry_usage() -> None:
+    owner = _native_usage_owner.get()
+    if owner is None or owner.retry_usage_save is None:
+        return
+    save = owner.retry_usage_save
+    owner.retry_usage_save = None
+    checkpoint = save()
+    if checkpoint is not None:
+        await asyncio.shield(checkpoint)
 
 
 def _observe_native_usage(usage: Any, error: BaseException | None, response: Any) -> None:
@@ -67,7 +79,10 @@ def _same_token_counts(first: Any, second: Any) -> bool:
 
 
 class _UsageOrigin:
-    __slots__ = ()
+    __slots__ = ("retry_usage_save",)
+
+    def __init__(self) -> None:
+        self.retry_usage_save: Callable[[], asyncio.Task[None] | None] | None = None
 
     def __deepcopy__(self, _memo: dict[int, Any]) -> _UsageOrigin:
         return self
@@ -163,6 +178,8 @@ class _CompletionUsageAccounting:
         tokens = _normalize_completion_usage(usage)[1]
         self._charge(tokens)
         self._attempt_tokens[owner] = self._attempt_tokens.get(owner, 0) + tokens
+        if owner is not None and tokens:
+            owner.retry_usage_save = self.runner.provider_usage_checkpoint
 
     def mark_request_revalidated(self) -> None:
         owner = _native_usage_owner.get()

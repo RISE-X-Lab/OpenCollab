@@ -482,7 +482,7 @@ async def test_paid_summary_failure_is_saved_before_fallback_answer(
             await asyncio.wait_for(started.wait(), 10)
             receipt = OpenCollab.read_session_snapshot(path)
             assert session.used_tokens == receipt["session_state"]["used_tokens"] == 250 + charged
-            assert receipt["_autosave_sequence"] == initial_sequence + (1 if charged else 0)
+            assert receipt["_autosave_sequence"] == initial_sequence + (len(summary_specs) if charged else 0)
         finally:
             release.set()
             answer = await turn
@@ -499,6 +499,72 @@ async def _drain(session):
     while session.pending_cleanup_tasks:
         await asyncio.gather(*session.pending_cleanup_tasks, return_exceptions=True)
         await asyncio.sleep(0)
+
+@pytest.mark.parametrize(("summary", "retry_budget", "known_usage"), [
+    (False, 0.0, True),
+    (False, 30.0, True),
+    (True, 0.0, True),
+    (True, 30.0, True),
+    (False, 0.0, False),
+], ids=["answer", "answer-shared-time", "summary", "summary-shared-time", "unreported"])
+async def test_settled_attempt_usage_is_saved_before_retry(
+    monkeypatch, tmp_path, usage_log, local_environment_factory, summary, retry_budget, known_usage,
+):
+    sleeping, release = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    async def sleep(delay):
+        assert delay == 1.0
+        sleeping.set()
+        await release.wait()
+
+    monkeypatch.setattr(retry, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(retry, "extract_retry_after_seconds", lambda _error: 1.0)
+
+    async def handler(request):
+        body = json.loads(request.content)
+        is_summary = "Your task is to create a detailed summary" in body["input"][-1]["content"]
+        requests.append("summary" if is_summary else "answer")
+        if len(requests) == 1:
+            spec = {"kind": "failed"}
+            if not known_usage:
+                spec["usage"] = None
+        else:
+            spec = {"text": "<summary>Earlier context.</summary>" if is_summary else "answer"}
+        content_type, content = _payload(body, spec)
+        return http_response(request, 200, headers={"content-type": content_type}, content=content)
+
+    install_sdk_transport(monkeypatch, "openai", handler)
+    path = tmp_path / "session.json"
+    async with LLMClient(
+        model="gpt-4o", wire_protocol="responses", api_key=tmp_path.name,
+        base_url="https://offline.invalid/v1", max_retries=1, context_window=40_000,
+        provider_error_time_budget=retry_budget, first_event_timeout=None, request_timeout=None,
+    ) as client:
+        session = build_session(
+            agent=_agent(), env=local_environment_factory(), llm=client,
+            auto_save_path=str(path), max_budget_tokens=26_000,
+        )
+        session.messages = history(summary)
+        session.used_tokens = 250
+        session.save(str(path))
+        initial_sequence = OpenCollab.read_session_snapshot(path)["_autosave_sequence"]
+        turn = asyncio.create_task(session.run_loop())
+        try:
+            await asyncio.wait_for(sleeping.wait(), 10)
+            snapshot = OpenCollab.read_session_snapshot(path)
+            assert requests == (["summary"] if summary else ["answer"])
+            assert session.used_tokens == snapshot["session_state"]["used_tokens"] == (287 if known_usage else 250)
+            assert snapshot["_autosave_sequence"] == initial_sequence + (1 if known_usage else 0)
+        finally:
+            release.set()
+            answer = await turn
+            await session.aclose()
+
+    assert answer == "answer"
+    assert requests == (["summary", "summary", "answer"] if summary else ["answer", "answer"])
+    expected = 250 + 37 * (len(requests) if known_usage else len(requests) - 1)
+    assert OpenCollab.read_session_snapshot(path)["session_state"]["used_tokens"] == expected
 
 @pytest.mark.parametrize("cancel", [False, True])
 @pytest.mark.parametrize("retry_budget", [0.0, 15.0])

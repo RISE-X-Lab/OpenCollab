@@ -15,6 +15,7 @@ from functools import wraps
 from typing import Any, ParamSpec, TypeVar
 
 from opencollab.adapters.llm.errors import TransientProviderError, is_context_overflow_error
+from opencollab.application._session_run_usage import _save_native_retry_usage
 from opencollab.application.ports import ProviderTerminalEventError
 
 # HTTP statuses worth retrying: timeouts, conflicts, rate limits, server errors.
@@ -110,11 +111,13 @@ class RetryTimeBudget:
     async def _wait_for_retry(self, delay: float) -> bool:
         if delay > self.remaining_seconds or not self.consume(delay):
             return False
-        started = time.monotonic()
+        started = None
         try:
+            await _save_native_retry_usage()
+            started = time.monotonic()
             await asyncio.sleep(delay)
         except BaseException:
-            elapsed = max(0.0, time.monotonic() - started)
+            elapsed = 0.0 if started is None else max(0.0, time.monotonic() - started)
             self._balance_seconds += max(0.0, delay - elapsed)
             raise
         return True
@@ -190,6 +193,7 @@ async def with_retry(
             )
             delay = max(0.0, base + random.uniform(0.0, RETRY_JITTER_MAX_SECONDS))
             if retry_time_budget is None:
+                await _save_native_retry_usage()
                 await asyncio.sleep(delay)
             elif not await retry_time_budget._wait_for_retry(delay):
                 raise
