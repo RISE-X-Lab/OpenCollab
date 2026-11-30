@@ -379,17 +379,23 @@ def test_invoice_migration():
 
 @pytest.mark.parametrize("copy_files", [False, True], ids=["same-filesystem", "copy-fallback"])
 async def test_reconstruct_fallback_preserves_dependency_git_metadata(tmp_path, monkeypatch, copy_files):
-    package = tmp_path / "src" / "solver"
+    external = tmp_path / "external_rules"
+    external.mkdir()
+    (external / "rates.txt").write_text("1\n", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    package = workspace / "src" / "solver"
     package.mkdir(parents=True)
     (package.parent / "__init__.py").touch()
     (package / "__init__.py").touch()
-    repository = make_repo(tmp_path / "inventory_rules")
+    repository = make_repo(workspace / "inventory_rules")
     rules = repository / "rules.txt"
     rules.write_text("5\n", encoding="utf-8")
     rules.chmod(0o755)
     (repository / "current_rules.txt").symlink_to("rules.txt")
-    (tmp_path / "shared_rules.txt").write_text("2\n", encoding="utf-8")
+    (workspace / "shared_rules.txt").write_text("2\n", encoding="utf-8")
     (repository / "shared_rules.txt").symlink_to("../shared_rules.txt")
+    (repository / "external_rates.txt").symlink_to("../../external_rules/rates.txt")
+    (repository / "catalog").symlink_to(external, target_is_directory=True)
     git(repository, "add", ".")
     git(repository, "commit", "-qm", "Record inventory rules")
     git(repository, "-c", "tag.gpgsign=false", "tag", "v1.2.3")
@@ -398,7 +404,7 @@ async def test_reconstruct_fallback_preserves_dependency_git_metadata(tmp_path, 
     allocate = reconstruct_module._allocate_evaluation_directory
 
     def allocate_allowed(parent):
-        if parent == tmp_path:
+        if parent == workspace:
             raise PermissionError(errno.EACCES, "staging directory creation denied")
         return allocate(parent)
 
@@ -423,7 +429,9 @@ def solve(value):
         ["git", "--no-optional-locks", "-C", str(repository), "describe", "--tags", "--dirty"],
         text=True,
     ).strip()
-    adjustment = sum(int((repository / name).read_text()) for name in ("current_rules.txt", "shared_rules.txt"))
+    adjustment = sum(int((repository / name).read_text()) for name in (
+        "current_rules.txt", "shared_rules.txt", "external_rates.txt", "catalog/rates.txt",
+    ))
     return [value + adjustment, tag]
 
 if __name__ == "__main__":
@@ -438,14 +446,16 @@ if __name__ == "__main__":
         assert (dependency / "rules.txt").stat().st_mode & 0o777 == 0o755
         assert (dependency / "current_rules.txt").readlink() == Path("rules.txt")
         assert (dependency / "shared_rules.txt").readlink() == Path("../shared_rules.txt")
+        assert (dependency / "external_rates.txt").readlink() == Path("../../external_rules/rates.txt")
+        assert (dependency / "catalog").readlink() == external
         return [{"ok": True, "output": output} for output in outputs]
 
     task = ReconstructionTask(
-        input_type="integer", input_constraints="Any integer.", function_name="solve", workspace=tmp_path,
-        oracle=lambda value: [value + 7, "v1.2.3"], evaluate=evaluate, candidate_file=filename,
+        input_type="integer", input_constraints="Any integer.", function_name="solve", workspace=workspace,
+        oracle=lambda value: [value + 9, "v1.2.3"], evaluate=evaluate, candidate_file=filename,
         random_inputs=lambda count, exclude: [1, 2], tools=builtin_tools("file_write"),
     )
-    result = await OpenCollab(tmp_path, model="scripted-local-model").workflow(
+    result = await OpenCollab(workspace, model="scripted-local-model").workflow(
         "reconstruct",
         {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
         llm=Model(filename, [program]), budget=60_000, limit_mode="explicit", trace=False,
@@ -453,7 +463,7 @@ if __name__ == "__main__":
     assert result.ok, result.reason
     assert result.output["promotions"] == 1
     assert git(repository, "--no-optional-locks", "status", "--porcelain") == ""
-    assert await execute(tmp_path / filename, [9], tmp_path, as_module=True) == [[16, "v1.2.3"]]
+    assert await execute(workspace / filename, [9], workspace, as_module=True) == [[18, "v1.2.3"]]
 
 
 @pytest.mark.parametrize("layout", ["repository", "worktree", "submodule", "nested-submodule"])

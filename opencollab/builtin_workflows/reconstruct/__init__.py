@@ -382,31 +382,39 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             staged.mkdir()
         archive_dir = Path(os.path.abspath(archive.parent))
         source_root, staged_root = source, staged
-        dependency_root = directory / "dependencies" if parent != workspace else None
-        physical_root = source_root.resolve() if dependency_root is not None else source_root
+        filter_dependencies = parent != workspace
+        dependency_base = directory / "dependencies"
+        # Keep ancestor positions for relative links that leave the workspace.
+        dependency_root = dependency_base.joinpath(*source_root.parts[1:])
+        physical_root = source_root.resolve() if filter_dependencies else source_root
         excluded = {directory, owner, archive_dir}
-        dependency_references: set[Path] = set()
+        dependency_references: dict[Path, Path] = {}
 
-        def link_dependency(sibling: Path, destination: Path, *, mirror_source: Path | None = None) -> None:
+        def link_dependency(sibling: Path, destination: Path) -> None:
             if sibling in excluded or _is_evaluation_artifact(sibling):
                 return
             is_directory = sibling.is_dir()
-            is_symlink = dependency_root is not None and sibling.is_symlink()
-            if not is_directory and not sibling.is_file() and not (mirror_source is not None and is_symlink):
+            is_symlink = filter_dependencies and sibling.is_symlink()
+            mirrored = filter_dependencies and destination.is_relative_to(dependency_root)
+            if not is_directory and not sibling.is_file() and not (mirrored and is_symlink):
                 return
             if sibling.name == ".git" and not is_directory and _stage_relative_gitfile(sibling, destination.parent):
                 return
 
-            if mirror_source is not None:
+            if mirrored:
                 if is_symlink:
                     pointer = sibling.readlink()
                     if pointer.is_absolute():
-                        preserve_pointer = not is_directory
+                        preserve_pointer = not is_directory or not pointer.resolve().is_relative_to(physical_root)
                     else:
                         referent = Path(os.path.abspath(sibling.parent / pointer))
-                        preserve_pointer = referent.is_relative_to(source_root)
-                        if preserve_pointer and not referent.is_relative_to(mirror_source):
-                            dependency_references.add(referent.relative_to(source_root))
+                        alias = Path(os.path.abspath(destination.parent / pointer))
+                        preserve_pointer = alias == dependency_base.joinpath(*referent.parts[1:])
+                        if preserve_pointer:
+                            dependency_references[alias] = (
+                                staged_root / referent.relative_to(source_root)
+                                if referent.is_relative_to(source_root) else referent
+                            )
                     if preserve_pointer:
                         destination.symlink_to(pointer, target_is_directory=is_directory)
                         return
@@ -415,7 +423,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                     _materialize_evaluation_file(sibling, destination)
                     return
             link_target = sibling
-            if dependency_root is not None and is_directory and sibling.name != ".git":
+            if filter_dependencies and is_directory and sibling.name != ".git":
                 if is_symlink:
                     try:
                         target = sibling.resolve(strict=True)
@@ -435,7 +443,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                         link_target = dependency_root / sibling.relative_to(source_root)
                         link_target.mkdir(parents=True)
                         for entry in entries:
-                            link_dependency(entry, link_target / entry.name, mirror_source=mirror_source or sibling)
+                            link_dependency(entry, link_target / entry.name)
                         if link_target == destination:
                             return
             destination.symlink_to(
@@ -456,11 +464,10 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             if source != original:
                 staged.mkdir()
         shutil.copy(archive, staged)
-        if dependency_root is not None and dependency_references:
+        if dependency_references:
             temporary_root = directory.resolve()
-            for relative_target in sorted(dependency_references, key=lambda path: (len(path.parts), path)):
-                alias = dependency_root / relative_target
-                target = staged_root / relative_target
+            for alias in sorted(dependency_references, key=lambda path: (len(path.parts), path)):
+                target = dependency_references[alias]
                 if alias.exists() or alias.is_symlink() or not (target.exists() or target.is_symlink()):
                     continue
                 try:
