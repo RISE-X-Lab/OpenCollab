@@ -23,6 +23,7 @@ def call(name, arguments):
     "failed-workflow-manifest-missing", "process-write-fails", "result-write-fails",
 ])
 async def test_authored_terminal_acknowledgement_references_persistent_artifacts(tmp_path, monkeypatch, scene):
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     team = tmp_path / "team.yaml"
