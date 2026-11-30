@@ -9,6 +9,7 @@ import re
 import signal
 import sys
 import sysconfig
+from contextlib import suppress
 from dataclasses import replace
 from functools import partial
 from importlib.machinery import ModuleSpec, PathFinder, SourceFileLoader
@@ -17,11 +18,12 @@ from types import CodeType
 from typing import Any
 
 from opencollab.adapters.env import LocalEnvironment
+from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.run_control import RunControl, RunEvent
 from opencollab.application.structured_output import StructuredOutputTool
 from opencollab.application.submit_findings import SubmitFindingsTool
 from opencollab.bootstrap._workflow_runtime_discovery import _workflow_package_spec
-from opencollab.bootstrap.authored_workflow_bridge import BridgeClient, BridgeLLM
+from opencollab.bootstrap.authored_workflow_bridge import _CLEANUP_STARTED, BridgeClient, BridgeLLM
 from opencollab.bootstrap.session_factory import build_session
 from opencollab.bootstrap.workflow_runtime import WorkflowRuntimeResult, run_workflow
 
@@ -132,7 +134,10 @@ async def _run(request: dict[str, Any]) -> dict[str, Any]:
             _write_json(artifacts / "artifact_files.json", artifact_files)
         return session
 
+    cancelled_notes: tuple[str, ...] = ()
+
     async def execute() -> Any:
+        nonlocal cancelled_notes
         workspace = Path.cwd().resolve()
         source = (workspace / request["source"]).resolve(strict=True)
         source.relative_to(workspace)
@@ -161,7 +166,13 @@ async def _run(request: dict[str, Any]) -> dict[str, Any]:
             raise TypeError("workflow entry must be callable")
         environment = LocalEnvironment(str(workspace))
         environment.process_isolated = request["process_isolated"]
-        environment_deferred = False
+        cleanup_timeout = request.get("cleanup_timeout", 2.0)
+        cleanup_owner = None
+
+        def mark_cleanup_started() -> None:
+            with suppress(OSError):
+                (artifacts / _CLEANUP_STARTED).touch()
+
         try:
             return await run_workflow(
                 flow, request["args"], cfg=request["config"], workspace=str(workspace),
@@ -170,19 +181,26 @@ async def _run(request: dict[str, Any]) -> dict[str, Any]:
                 save_dir=str(artifacts), trace=False, run_id=request["id"],
                 session_builder=build_child, return_details=True, limit_mode="explicit",
                 format_output=_format_workflow_output,
-                cleanup_timeout=request.get("cleanup_timeout", 2.0),
+                cleanup_timeout=cleanup_timeout,
+                on_cleanup_started=mark_cleanup_started,
                 **({"isolation": request["bridge"]["isolation"],
                     "environment_providers": {name: partial(bridge.provider, name)
                                               for name in request["bridge"]["strategies"]}}
                    if bridge is not None else {}),
             )
         except BaseException as failure:
+            if isinstance(failure, asyncio.CancelledError):
+                # Python 3.10 can drop exception attributes at a Task boundary.
+                cancelled_notes = tuple(getattr(failure, "__notes__", ()))
             result = getattr(failure, "runtime_result", None)
-            environment_deferred = getattr(result, "environment_cleanup_deferred", False)
+            cleanup_owner = getattr(result, "environment_cleanup_owner", None)
             raise
         finally:
-            if not environment_deferred:
+            if cleanup_owner is None:
                 await environment.cleanup()
+            else:
+                # asyncio.run cancels pending work when the runner exits.
+                await await_owned_operation(asyncio.wait({cleanup_owner}, timeout=cleanup_timeout))
 
     owner = asyncio.create_task(execute())
     loop = asyncio.get_running_loop()
@@ -206,7 +224,7 @@ async def _run(request: dict[str, Any]) -> dict[str, Any]:
             agent_failures=details.agent_failures,
         )
     except asyncio.CancelledError as exc:
-        notes = tuple(getattr(exc, "__notes__", ()))
+        notes = cancelled_notes or tuple(getattr(exc, "__notes__", ()))
         result.update(status="failed" if notes else "stopped", output=None,
                       reason="cancelled", cleanup_errors=notes)
     except _WorkflowOutputError as exc:

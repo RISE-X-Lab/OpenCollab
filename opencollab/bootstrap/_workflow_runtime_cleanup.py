@@ -260,9 +260,9 @@ async def _release_isolated_workspaces(
 
 def _defer_owned_environment_cleanup(
     env: Any, pending: tuple[asyncio.Future[Any], ...], *, timeout: float,
-) -> bool:
+) -> asyncio.Task[None] | None:
     if env is None or not pending:
-        return False
+        return None
 
     async def close_after_pending() -> None:
         await asyncio.wait(pending)
@@ -271,7 +271,7 @@ def _defer_owned_environment_cleanup(
 
     owner = asyncio.create_task(close_after_pending())
     owner.add_done_callback(consume_task_result)
-    return True
+    return owner
 
 async def _await_owned_with_cancellation(
     task: asyncio.Task[T],

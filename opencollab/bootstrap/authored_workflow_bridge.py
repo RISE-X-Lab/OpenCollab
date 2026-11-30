@@ -27,6 +27,7 @@ from opencollab.application.run_control import _RunCancelled
 from opencollab.domain.agent import DEFAULT_MAX_TOKENS_PER_STEP
 
 _METADATA = {"context_window", "estimate_request_tokens", "estimate_context_tokens", "minimum_output_tokens"}
+_CLEANUP_STARTED = "cleanup-started"
 _COMPLETION = {"messages", "tools", "temperature", "thinking", "thinking_params", "reasoning_effort",
                "tool_choice", "top_p", "max_output_tokens", "response_session_id"}
 _ENVIRONMENT = {"exec_cmd", "read_file", "read_text_range", "write_file", "write_temp_file", "remove_file",

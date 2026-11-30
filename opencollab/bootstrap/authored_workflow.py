@@ -25,7 +25,7 @@ from opencollab.adapters.tools.base import Tool
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.isolation import isolation_name
 from opencollab.application.tool_execution import ToolRuntime
-from opencollab.bootstrap.authored_workflow_bridge import AuthoredWorkflowBridge
+from opencollab.bootstrap.authored_workflow_bridge import _CLEANUP_STARTED, AuthoredWorkflowBridge
 from opencollab.bootstrap.tool_registry import TOOL_LIMIT_FIELDS
 
 if TYPE_CHECKING:
@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from opencollab.bootstrap.context_builder import SpawnConfig
 
 _RUNNER_STOP_GRACE_SECONDS = 5.0
+# The runner can use four quiescence waits, then save, close, release, and drain.
+_RUNNER_CLEANUP_WINDOWS = 8
 _ISOLATION_DESCRIPTIONS = {
     "shared": "Share the member's execution environment and workspace.",
     "worktree": "Use separate worktrees inside the inherited execution environment.",
@@ -459,8 +461,21 @@ class AuthoredWorkflowTool(Tool):
         child.stop_requested = True
         try:
             await child.environment.write_file(posixpath.join(child.artifacts, "stop"), "stop")
-            await asyncio.wait_for(asyncio.shield(child.task),
-                                   timeout=max(_RUNNER_STOP_GRACE_SECONDS, child.cleanup_timeout))
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            done, _ = await asyncio.wait(
+                {child.task}, timeout=max(_RUNNER_STOP_GRACE_SECONDS, child.cleanup_timeout),
+            )
+            if done:
+                child.task.result()
+            else:
+                # Keep the original stop bound until the child's workflow body exits.
+                await asyncio.wait_for(
+                    child.environment.read_file(posixpath.join(child.artifacts, _CLEANUP_STARTED)),
+                    timeout=_RUNNER_STOP_GRACE_SECONDS,
+                )
+                deadline = started + _RUNNER_STOP_GRACE_SECONDS + _RUNNER_CLEANUP_WINDOWS * child.cleanup_timeout
+                await asyncio.wait_for(asyncio.shield(child.task), timeout=deadline - loop.time())
         except (OSError, RuntimeError, asyncio.TimeoutError):
             if child.execution is not None and not child.execution.done():
                 child.execution.cancel()

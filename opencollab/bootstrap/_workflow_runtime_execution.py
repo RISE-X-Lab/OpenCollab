@@ -46,7 +46,7 @@ def _runtime_result(
     stop_reason: Literal["budget_exceeded"] | None,
     evidence_complete: bool,
     body_returned_before_deadline: bool,
-    environment_cleanup_deferred: bool,
+    environment_cleanup_owner: asyncio.Task[None] | None,
     startup_cleanup_deferred: bool,
 ) -> WorkflowRuntimeResult:
     sessions = tuple(ctx.sessions)
@@ -65,7 +65,7 @@ def _runtime_result(
         stop_reason=stop_reason,
         evidence_complete=evidence_complete,
         body_returned_before_deadline=body_returned_before_deadline,
-        environment_cleanup_deferred=environment_cleanup_deferred,
+        environment_cleanup_owner=environment_cleanup_owner,
         startup_cleanup_deferred=startup_cleanup_deferred,
     )
 
@@ -95,6 +95,7 @@ async def run_workflow(
     manifest_args: dict[str, Any] | None = None,
     trace: bool = True,
     cleanup_timeout: float = DEFAULT_WORKFLOW_CLEANUP_TIMEOUT_SECONDS,
+    on_cleanup_started: Callable[[], None] | None = None,
     env: Any | None = None,
     source_root: str | None = None,
     deadline_monotonic: float | None = None,
@@ -193,6 +194,8 @@ async def run_workflow(
         if isinstance(exc, asyncio.CancelledError):
             cancellation = exc
 
+    if on_cleanup_started is not None:
+        on_cleanup_started()
     cleanup_failure: BaseException | None = None
     cleanup_succeeded = False
     startup_pending = not ctx.sessions and bool(ctx._environment_acquisitions)
@@ -212,9 +215,9 @@ async def run_workflow(
         ctx._workflow_imports = None
         imports.close()
 
-    environment_cleanup_deferred = cleanup_environment and _defer_owned_environment_cleanup(
-        env, lingering, timeout=cleanup_timeout,
-    )
+    environment_cleanup_owner = None
+    if cleanup_environment:
+        environment_cleanup_owner = _defer_owned_environment_cleanup(env, lingering, timeout=cleanup_timeout)
     startup_cleanup_deferred = startup_pending and bool(lingering)
     tracer_failure = _close_tracer_capture(tracer) if owns_tracer else None
     tracer_write_error, tracer_dropped_steps, inspection_failure = _inspect_tracer(tracer)
@@ -302,7 +305,7 @@ async def run_workflow(
         stop_reason=stop_reason,
         evidence_complete=evidence_complete,
         body_returned_before_deadline=body_returned_before_deadline,
-        environment_cleanup_deferred=environment_cleanup_deferred,
+        environment_cleanup_owner=environment_cleanup_owner,
         startup_cleanup_deferred=startup_cleanup_deferred,
     )
     _attach_runtime_result(cancellation, runtime_result)
