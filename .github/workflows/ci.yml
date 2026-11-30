@@ -352,6 +352,10 @@ jobs:
           uv run pytest -q -p no:cacheprovider
           tests/workflows/test_candidate_case_spelling.py
           tests/workflows/test_candidate_source_casepaths.py
+      - name: Exercise Reconstruct Unicode tracking on macOS
+        run: >-
+          uv run pytest -q -p no:cacheprovider
+          tests/workflows/test_reconstruct_observation_delivery.py::test_reconstruct_preserves_git_precomposed_resource
 
   arcbench-checkers:
     name: ARC-Bench browser and SQLite fixtures
