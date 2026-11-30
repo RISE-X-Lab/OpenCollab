@@ -14,21 +14,24 @@ See FromIO, arXiv 2605.15334, Section 4.6.
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import importlib
 import json
 import os
 import shutil
+import stat
 import tokenize
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import mkstemp
 from typing import Any, Awaitable, Callable, Sequence
 
+from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.exception_notes import add_exception_note
 from opencollab.workflows import workflow
 
@@ -367,31 +370,31 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             break
     error = None
     try:
-        # Keep the outer namespace free of __init__.py so package discovery skips it.
-        staged = directory / "workspace.copy"
-        # Match the nested module path that -m derives from the dotted filesystem name.
-        module_path = directory / "workspace" / "copy"
-        module_path.parent.mkdir()
-        try:
-            module_path.symlink_to(Path("..") / staged.name, target_is_directory=True)
-        except OSError as exc:
-            if exc.errno not in {errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}:
-                raise
-            staged = module_path.parent
-        else:
-            staged.mkdir()
-        archive_dir = Path(os.path.abspath(archive.parent))
-        source_root, staged_root = source, staged
-        filter_dependencies = parent != workspace
-        dependency_base = directory / "dependencies"
-        physical_root = source_root.resolve() if filter_dependencies else source_root
+        source_root = source
+        physical_root = source_root.resolve()
+        dependency_base = directory / ".projected" / "dependencies"
 
         def dependency_path(path: Path) -> Path:
             return dependency_base.joinpath(*path.parts[1:])
 
-        # Keep ancestor positions for relative links that leave the workspace.
+        # Keep the source hierarchy for relative links that leave the workspace.
         dependency_root = dependency_path(physical_root)
-        excluded = {directory, owner, archive_dir}
+        staged = dependency_root
+        visible = directory / "workspace.copy"
+        # Python -m resolves the dotted staging component as two packages.
+        module_path = directory / "workspace" / "copy"
+        module_path.parent.mkdir()
+        try:
+            module_path.symlink_to(Path("..") / visible.name, target_is_directory=True)
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}:
+                raise
+            visible = staged = module_path.parent
+        else:
+            staged.mkdir(parents=True)
+            visible.symlink_to(staged.relative_to(directory), target_is_directory=True)
+        staged_root = staged
+        excluded = {directory, owner, Path(os.path.abspath(archive.parent))}
         dependency_directories: set[Path] = set()
         dependency_references: dict[Path, tuple[Path, bool]] = {}
 
@@ -435,42 +438,36 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             dependency_references.update(references)
             return True
 
-        def link_dependency(sibling: Path, destination: Path) -> None:
+        def stage_dependency(sibling: Path, destination: Path, *, materialize_files: bool) -> None:
             if sibling in excluded or _is_evaluation_artifact(sibling):
                 return
-            is_directory = sibling.is_dir()
-            is_symlink = filter_dependencies and sibling.is_symlink()
-            mirrored = filter_dependencies and destination.is_relative_to(dependency_root)
-            if not is_directory and not sibling.is_file() and not (mirrored and is_symlink):
+            try:
+                mode = sibling.lstat().st_mode
+            except FileNotFoundError:
                 return
-            if sibling.name == ".git" and not is_directory and _stage_relative_gitfile(sibling, destination.parent):
-                return
-
-            if mirrored:
-                if is_symlink:
-                    pointer_text = os.readlink(sibling)
-                    pointer = Path(pointer_text)
-                    if pointer.is_absolute():
-                        preserve_pointer = not is_directory or not pointer.resolve().is_relative_to(physical_root)
-                    else:
-                        preserve_pointer = preserve_relative_pointer(sibling, destination, pointer)
-                    if preserve_pointer:
-                        destination.symlink_to(pointer_text, target_is_directory=is_directory)
-                        return
-                elif not is_directory:
-                    # Git and other readers distinguish regular files from symlinks.
-                    _materialize_evaluation_file(sibling, destination)
+            if stat.S_ISREG(mode):
+                if sibling.name == ".git" and _stage_relative_gitfile(sibling, destination.parent):
                     return
-            link_target = sibling
-            if filter_dependencies and is_directory and sibling.name != ".git":
-                if is_symlink:
-                    try:
-                        target = sibling.resolve(strict=True)
-                        if target.is_relative_to(physical_root):
-                            link_target = staged_root / target.relative_to(physical_root)
-                    except (OSError, RuntimeError):
-                        pass
+                if materialize_files:
+                    _materialize_evaluation_file(sibling, destination)
                 else:
+                    destination.symlink_to(os.path.relpath(sibling, destination.parent))
+            elif stat.S_ISLNK(mode):
+                is_directory = sibling.is_dir()
+                if sibling.name == ".git" and not is_directory and _stage_relative_gitfile(sibling, destination.parent):
+                    return
+                pointer_text = os.readlink(sibling)
+                pointer = Path(pointer_text)
+                if pointer.is_absolute():
+                    target = pointer.resolve() if is_directory else pointer
+                    if is_directory and target.is_relative_to(physical_root):
+                        project_target = staged_root / target.relative_to(physical_root)
+                        pointer_text = os.path.relpath(project_target, destination.parent)
+                elif not preserve_relative_pointer(sibling, destination, pointer):
+                    pointer_text = os.path.relpath(sibling, destination.parent)
+                destination.symlink_to(pointer_text, target_is_directory=is_directory)
+            elif stat.S_ISDIR(mode):
+                if sibling.name != ".git":
                     try:
                         entries = list(sibling.iterdir())
                     except PermissionError:
@@ -478,26 +475,26 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                     except FileNotFoundError:
                         return
                     else:
-                        # A fallback can place peer stages under arbitrary source packages.
-                        link_target = dependency_root / sibling.relative_to(source_root)
-                        link_target.mkdir(parents=True)
+                        destination.mkdir()
+                        # Git checks regular file types in nested repositories.
+                        materialize_files = materialize_files or any(entry.name == ".git" for entry in entries)
                         for entry in entries:
-                            link_dependency(entry, link_target / entry.name)
-                        if link_target == destination:
-                            return
-            destination.symlink_to(
-                os.path.relpath(link_target, start=destination.parent), target_is_directory=is_directory,
-            )
+                            stage_dependency(entry, destination / entry.name, materialize_files=materialize_files)
+                        return
+                destination.symlink_to(os.path.relpath(sibling, destination.parent), target_is_directory=True)
 
+        materialize_files = parent != workspace or staged == module_path.parent
         for part in relative.parts:
             target = source / part
             try:
                 siblings = list(source.iterdir())
             except PermissionError:
                 siblings = []
+            if source != source_root:
+                materialize_files = materialize_files or any(sibling.name == ".git" for sibling in siblings)
             for sibling in siblings:
                 if sibling != target:
-                    link_dependency(sibling, staged / sibling.name)
+                    stage_dependency(sibling, staged / sibling.name, materialize_files=materialize_files)
             source = target
             staged /= part
             if source != original:
@@ -522,7 +519,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                         alias.parent.mkdir(parents=True, exist_ok=True)
                         alias.symlink_to(os.path.relpath(target, start=alias_parent), target_is_directory=is_directory)
         directory.chmod((parent.stat().st_mode & 0o777) | 0o700)
-        yield parent / staged.relative_to(directory.parent)
+        yield parent / visible.relative_to(directory.parent) / relative
     except BaseException as exc:
         error = exc
         raise
@@ -535,6 +532,33 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             add_exception_note(error, f"candidate evaluation directory cleanup failed for {directory.name} ({exc})")
         else:
             _remove_candidate_file(owner, "evaluation registration", error)
+
+
+@asynccontextmanager
+async def _open_evaluation_directory(archive: Path, program: Path, workspace: Path) -> AsyncIterator[Path]:
+    stage = _evaluation_directory(archive, program, workspace)
+    path: Path | None = None
+
+    async def prepare() -> Path:
+        nonlocal path
+        path = await asyncio.to_thread(stage.__enter__)
+        return path
+
+    error: BaseException | None = None
+    try:
+        yield await await_owned_operation(prepare(), propagate_cancellation=True)
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        if path is not None:
+            await await_owned_operation(
+                asyncio.to_thread(
+                    stage.__exit__, type(error) if error is not None else None,
+                    error, error.__traceback__ if error is not None else None,
+                ),
+                propagate_cancellation=error is None,
+            )
 
 
 @workflow(
@@ -617,7 +641,7 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     async def failures(path: Path | None) -> list[str]:
         if path is None or not path.is_file():
             return [f"{task.candidate_file} is missing"]
-        with _evaluation_directory(path, program, workspace) as evaluation_path:
+        async with _open_evaluation_directory(path, program, workspace) as evaluation_path:
             results = await task.evaluate(evaluation_path, deepcopy([inp for inp, _ in examples]))
             if len(results) != len(examples):
                 raise RuntimeError(

@@ -739,12 +739,12 @@ async def test_reconstruct_evaluates_a_writable_file_in_a_read_only_workspace(
         assert path.name == program.name and not path.is_symlink()
         assert path.read_text(encoding="utf-8") == source
         for sibling in (helper, resource):
-            link = path.with_name(sibling.name)
-            assert not link.readlink().is_absolute()
-            assert link.read_bytes() == sibling.read_bytes()
-        package_link = path.with_name(package.name)
-        assert not package_link.readlink().is_absolute()
-        assert (package_link / arithmetic.name).read_bytes() == arithmetic.read_bytes()
+            staged_file = path.with_name(sibling.name)
+            assert staged_file.stat().st_mode == sibling.stat().st_mode
+            assert staged_file.read_bytes() == sibling.read_bytes()
+        staged_package = path.with_name(package.name)
+        assert staged_package.resolve().parent == path.parent.resolve()
+        assert (staged_package / arithmetic.name).read_bytes() == arithmetic.read_bytes()
         evaluated.append(path)
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-B", str(path.relative_to(workspace)), json.dumps(inputs),

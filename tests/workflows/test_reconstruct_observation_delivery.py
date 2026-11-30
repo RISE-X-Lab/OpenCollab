@@ -11,6 +11,7 @@ import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -255,6 +256,110 @@ solve = adjust
     assert not list(tmp_path.glob("_oc_evaluate_*"))
 
 
+@pytest.mark.parametrize("archive_fallback", [False, True], ids=["workspace", "archive"])
+async def test_reconstruct_evaluation_preserves_recursive_resource_discovery(
+    tmp_path: Path, monkeypatch, archive_fallback: bool,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'inventory'\n", encoding="utf-8")
+    batches = {"east": "E-123", "west": "W-456", "north": "N-789"}
+    for name, batch in batches.items():
+        folder = tmp_path / "inventory" / name
+        folder.mkdir(parents=True)
+        (folder / f"{name}.batch.json").write_text(json.dumps(batch), encoding="utf-8")
+    if archive_fallback:
+        module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
+        allocate = module._allocate_evaluation_directory
+
+        def allocate_in_archive(parent):
+            if parent == tmp_path:
+                raise PermissionError(errno.EACCES, "staging directory creation denied")
+            return allocate(parent)
+
+        monkeypatch.setattr(module, "_allocate_evaluation_directory", allocate_in_archive)
+
+    source = '''import json
+import sys
+from pathlib import Path
+
+def solve(region):
+    root = next(parent for parent in Path(__file__).resolve().parents if (parent / "pyproject.toml").is_file())
+    batches = {path.stem: json.loads(path.read_text()) for path in root.rglob("*.batch.json")}
+    return batches.get(region + ".batch", "unknown")
+
+if __name__ == "__main__":
+    print(json.dumps([solve(region) for region in json.loads(sys.argv[1])]))
+'''
+    fallback = source.replace(
+        'return batches.get(region + ".batch", "unknown")',
+        'return {"east": "E-123", "west": "W-456"}.get(region, "unknown")',
+    )
+    observed = []
+
+    async def evaluate(candidate, inputs):
+        values = await execute(candidate, inputs, tmp_path)
+        observed.append(values)
+        return [{"ok": True, "output": value} for value in values]
+
+    task = ReconstructionTask(
+        input_type="text", input_constraints="A region name.", function_name="solve", workspace=tmp_path,
+        oracle=batches.__getitem__, evaluate=evaluate, random_inputs=lambda *_: ["east", "west"],
+        tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(tmp_path, model="scripted-local-model").workflow(
+        "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 2},
+        llm=Model(sources=[source, fallback]), budget=60_000, limit_mode="explicit", trace=False,
+    )
+    assert result.ok, result.reason
+    assert await execute(tmp_path / "candidate.py", ["north"], tmp_path) == ["N-789"]
+    assert observed == [["E-123", "W-456"]] * 2
+    assert result.tokens == 12 and result.output["final_program"] == "iter_001.py"
+    assert not list(tmp_path.rglob("_oc_evaluate_*"))
+
+
+async def test_reconstruct_cancellation_during_evaluation_preparation_removes_stage(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
+    allocate = module._allocate_evaluation_directory
+    loop = asyncio.get_running_loop()
+    allocated = asyncio.Event()
+    finish_preparation = Event()
+    spawn_paths = []
+
+    def allocate_stage(parent):
+        stage = allocate(parent)
+        spawn_paths.extend(stage)
+        loop.call_soon_threadsafe(allocated.set)
+        assert finish_preparation.wait(10)
+        return stage
+
+    monkeypatch.setattr(module, "_allocate_evaluation_directory", allocate_stage)
+
+    async def evaluate(candidate, inputs):
+        pytest.fail("evaluation began after cancellation")
+
+    task = ReconstructionTask(
+        input_type="integer list", input_constraints="A list of integers.", function_name="solve",
+        workspace=tmp_path, oracle=sum, evaluate=evaluate, random_inputs=lambda *_: [[1, 2], [2, 3]],
+        tools=builtin_tools("file_write"),
+    )
+    run = asyncio.create_task(OpenCollab(tmp_path, model="scripted-local-model").workflow(
+        "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1},
+        llm=Model(), budget=60_000, limit_mode="explicit", trace=False,
+    ))
+    try:
+        await asyncio.wait_for(allocated.wait(), timeout=5)
+        run.cancel()
+    finally:
+        finish_preparation.set()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert spawn_paths and all(not path.exists() for path in spawn_paths)
+    assert not list((tmp_path / ".oc_candidates").iterdir())
+    assert (tmp_path / "candidate.py").read_text(encoding="utf-8") == SOURCE
+    assert await execute(tmp_path / "candidate.py", [[7, 11]], tmp_path) == [18]
+
+
 @pytest.mark.parametrize("placement", ["workspace", "nested-fallback", "mixed-fallback"])
 async def test_overlapping_reconstruct_evaluations_keep_test_discovery_in_one_checkout(
     tmp_path: Path, monkeypatch, placement: str,
@@ -377,8 +482,12 @@ def test_invoice_migration():
     assert not list(workspace.rglob("._oc_evaluate_*.reconstruct-stage"))
 
 
-@pytest.mark.parametrize("copy_files", [False, True], ids=["same-filesystem", "copy-fallback"])
-async def test_reconstruct_fallback_preserves_dependency_git_metadata(tmp_path, monkeypatch, copy_files):
+@pytest.mark.parametrize(
+    ("archive_fallback", "copy_files"),
+    [(False, False), (True, False), (True, True)],
+    ids=["workspace", "same-filesystem-fallback", "copy-fallback"],
+)
+async def test_reconstruct_preserves_dependency_git_metadata(tmp_path, monkeypatch, archive_fallback, copy_files):
     projects = tmp_path / "projects"
     projects.mkdir()
     external = projects / "external_rules"
@@ -424,7 +533,7 @@ async def test_reconstruct_fallback_preserves_dependency_git_metadata(tmp_path, 
     allocate = reconstruct_module._allocate_evaluation_directory
 
     def allocate_allowed(parent):
-        if parent == workspace:
+        if archive_fallback and parent == workspace:
             raise PermissionError(errno.EACCES, "staging directory creation denied")
         return allocate(parent)
 

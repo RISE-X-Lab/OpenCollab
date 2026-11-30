@@ -68,14 +68,13 @@ task = ReconstructionTask(
 )
 ```
 
-`evaluate` receives a temporary copy of the archived candidate, with the same
-filename and permissions. The staging directory preserves the candidate's
-package layout and links to accessible sibling files, such as
-`candidate.json`, and packages. Staging uses the workspace root when writable,
-then the candidate's parent, then the archive directory.
-Fallback staging links packages through a filtered directory view that
-excludes other evaluations' temporary checkouts. The view preserves regular
-file metadata and the destinations of linked resources.
+`evaluate` receives a temporary copy of the archived candidate with the same
+filename and permissions. The staged workspace preserves the package layout
+and linked resource destinations. It projects ordinary directories for
+recursive discovery and preserves regular file metadata in nested Git
+dependencies. Staging excludes other evaluations' temporary checkouts and
+uses the workspace root when writable, then the candidate's parent, then the
+archive directory.
 Run the copy in the agent's execution environment, never in the harness process.
 The staging directory is removed when the evaluation ends.
 
