@@ -189,17 +189,19 @@ class SchedulerCleanupMixin:
         self._turn_started_at.clear()
         self._turn_cancel_events.clear()
 
-        persistence_quiesced = await self._wait_for_session_persistence(
-            persistence_sessions,
-            timeout=timeout,
-        )
-        if persistence_quiesced:
-            self._autosave_all_sessions()
-            self._write_manifest()
+        execution_settled = not pending and environments_aborted
+        if execution_settled:
+            persistence_quiesced = await self._settle_terminal_persistence(persistence_sessions, timeout=timeout)
+        else:
             persistence_quiesced = await self._wait_for_session_persistence(
-                persistence_sessions,
-                timeout=max(0.1, timeout),
+                persistence_sessions, timeout=timeout,
             )
+            if persistence_quiesced:
+                self._autosave_all_sessions()
+                self._write_manifest()
+                persistence_quiesced = await self._wait_for_session_persistence(
+                    persistence_sessions, timeout=max(0.1, timeout),
+                )
         persistence_errors = self._session_persistence_errors(persistence_sessions)
         if not persistence_quiesced:
             failures.append("session-owned tasks did not quiesce")
@@ -232,10 +234,9 @@ class SchedulerCleanupMixin:
             if isinstance(error, BaseException):
                 lifecycle_errors.append(error)
 
-        execution_settled = not pending and environments_aborted and persistence_quiesced
-        if execution_settled and not closed:
+        if execution_settled and (not closed or not persistence_quiesced):
             self._continue_worktree_release(close_task, persistence_sessions, timeout=timeout)
-        release_safe = execution_settled and session_resources_closed and lifecycle_quiesced
+        release_safe = execution_settled and persistence_quiesced and session_resources_closed and lifecycle_quiesced
         worktrees_released = release_safe and await self._release_worktree_pool_bounded(timeout=timeout)
         if not worktrees_released:
             failures.append(
@@ -294,18 +295,49 @@ class SchedulerCleanupMixin:
         owner = self._deferred_worktree_release
         if owner is not None and not owner.done():
             return
-
         async def release_after_close() -> None:
             if not await asyncio.shield(close_task):
                 return
-            while tasks := self._pending_session_persistence_tasks(sessions):
-                await asyncio.wait(tasks)
+            while True:
+                persistence = self._terminal_persistence_task
+                if persistence is not None:
+                    await asyncio.shield(persistence)
+                await self._drain_session_persistence(sessions)
+                if self._terminal_persistence_task is persistence:
+                    break
             if all(getattr(resource, "cleanup_quiesced", False) is True for _, resource in self._lifecycle_resources):
                 await self._release_worktree_pool_bounded(timeout=timeout)
 
         owner = asyncio.create_task(release_after_close())
         self._deferred_worktree_release = owner
         owner.add_done_callback(consume_task_result)
+
+    async def _settle_terminal_persistence(self, sessions: tuple[Any, ...], *, timeout: float) -> bool:
+        task = self._terminal_persistence_task
+        if task is None or (task.done() and self._session_persistence_errors(sessions)):
+            quiesced = await self._wait_for_session_persistence(sessions, timeout=timeout)
+
+            async def persist() -> None:
+                await self._drain_session_persistence(sessions)
+                self._autosave_all_sessions()
+                self._write_manifest()
+                await self._drain_session_persistence(sessions)
+
+            # One terminal write owns its completion even past the caller's wait.
+            task = asyncio.create_task(persist())
+            self._terminal_persistence_task = task
+            task.add_done_callback(consume_task_result)
+            if not quiesced:
+                return False
+        done, _ = await asyncio.wait({task}, timeout=max(0.1, timeout))
+        if not done:
+            return False
+        task.result()
+        return True
+
+    async def _drain_session_persistence(self, sessions: tuple[Any, ...]) -> None:
+        while tasks := self._pending_session_persistence_tasks(sessions):
+            await asyncio.wait(tasks)
 
     def _pending_session_persistence_tasks(
         self,

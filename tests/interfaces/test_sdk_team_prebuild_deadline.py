@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from opencollab import OpenCollab
 from opencollab.adapters.env import LocalEnvironment
 from opencollab.adapters.llm.types import LLMResponse, Usage
+from opencollab.adapters.storage import SessionStore
 from opencollab.adapters.worktree_pool import WorktreePool
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.bootstrap import container, programmatic
@@ -16,7 +18,7 @@ from tests.interfaces.test_session_isolation import _repo
 
 @pytest.mark.parametrize("stop", [
     "none", "deadline", "caller", "retry", "deadline-settles", "caller-settles",
-    "caller-unbounded", "caller-unbounded-settles",
+    "caller-unbounded", "caller-unbounded-settles", "caller-pending-manifest", "caller-final-manifest",
 ])
 async def test_team_deadline_during_owned_prebuild_releases_after_startup_stops(tmp_path, monkeypatch, stop):
     workspace = tmp_path / "source"
@@ -29,6 +31,22 @@ async def test_team_deadline_during_owned_prebuild_releases_after_startup_stops(
     deadline_stops = stop in {"deadline", "retry", "deadline-settles"}
     finishes_on_cancel = stop.endswith("-settles")
     deadline = 1.5 if deadline_stops else None if stop.startswith("caller-unbounded") else 8
+    slow_manifest = stop.endswith("-manifest")
+    hold_manifest, write_started, release_write = (threading.Event() for _ in range(3))
+    terminal_batches = []
+
+    if slow_manifest:
+        save_manifest = SessionStore.save_manifest
+
+        def delayed_manifest(store, path, value):
+            if hold_manifest.is_set() and not write_started.is_set():
+                write_started.set()
+                assert release_write.wait(12)
+            return save_manifest(store, path, value)
+
+        monkeypatch.setattr(SessionStore, "save_manifest", delayed_manifest)
+        if stop == "caller-pending-manifest":
+            hold_manifest.set()
 
     class LocalModel:
         def __init__(self, **kwargs):
@@ -76,6 +94,15 @@ async def test_team_deadline_during_owned_prebuild_releases_after_startup_stops(
     def build(*args, **kwargs):
         scheduler = original(*args, **kwargs)
         objects["scheduler"] = scheduler
+        if slow_manifest:
+            autosave = scheduler._autosave_all_sessions
+
+            def observe_terminal_batch():
+                if setup_done.is_set():
+                    terminal_batches.append(True)
+                return autosave()
+
+            monkeypatch.setattr(scheduler, "_autosave_all_sessions", observe_terminal_batch)
         return scheduler
 
     monkeypatch.setattr(container, "LLMClient", LocalModel)
@@ -146,14 +173,30 @@ topology:
             with pytest.raises(RuntimeError, match="execution tasks did not quiesce"):
                 await asyncio.wait_for(objects["scheduler"].cleanup(cleanup_timeout=.1), 2)
             assert checkout.is_dir() and not pool_released.is_set()
+        if stop == "caller-final-manifest":
+            hold_manifest.set()
         continue_setup.set()
         await asyncio.wait_for(setup_done.wait(), 5)
         assert objects["read"] == "initial"
+        if slow_manifest:
+            assert await asyncio.to_thread(write_started.wait, 6)
+            continuation = objects["scheduler"]._deferred_turn_cleanup
+            assert continuation is not None
+            await asyncio.wait_for(asyncio.shield(continuation), 4)
+            if stop == "caller-final-manifest":
+                with pytest.raises(RuntimeError, match="session-owned tasks did not quiesce"):
+                    await objects["scheduler"].cleanup(cleanup_timeout=.1)
+                assert terminal_batches == [True]
+            assert checkout.is_dir() and not pool_released.is_set()
+            release_write.set()
         await asyncio.wait_for(pool_released.wait(), 5)
+        if slow_manifest:
+            assert terminal_batches == [True]
         assert not checkout.exists()
         assert await source.read_file("seed.txt") == "initial"
         assert len(requests) == (1 if stop == "none" else 0)
     finally:
+        release_write.set()
         continue_setup.set()
         await asyncio.gather(operation, return_exceptions=True)
         if entered.is_set():

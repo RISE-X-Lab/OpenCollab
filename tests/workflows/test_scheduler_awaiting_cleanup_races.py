@@ -178,6 +178,10 @@ def test_cleanup_does_not_release_pool_while_session_owned_task_survives():
         finally:
             release.set()
             await asyncio.wait_for(owner, timeout=0.5)
+        deferred = scheduler._deferred_worktree_release
+        assert deferred is not None
+        await asyncio.wait_for(asyncio.shield(deferred), timeout=0.5)
+        assert pool.release_calls == 1
 
     run(scenario())
 

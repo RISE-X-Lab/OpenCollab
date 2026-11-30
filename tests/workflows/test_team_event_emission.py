@@ -195,10 +195,13 @@ def test_cleanup_reports_nonquiescent_autosave_before_late_release(tmp_path):
         assert pending
         release.set()
         await asyncio.gather(*pending, return_exceptions=True)
+        deferred = scheduler._deferred_worktree_release
+        assert deferred is not None
+        await asyncio.wait_for(asyncio.shield(deferred), 1)
 
     run(scenario())
     with open(save_path, encoding="utf-8") as handle:
-        assert json.load(handle)["messages"][-1]["content"] == "late-old"
+        assert json.load(handle)["messages"][-1]["content"] == "latest"
 
 def test_cleanup_surfaces_sticky_subscriber_persistence_error(tmp_path):
     error = OSError("background snapshot failed")
