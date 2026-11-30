@@ -8,12 +8,13 @@ from opencollab.adapters.llm.types import Usage
 
 
 def _optional_usage_int(source: Any, key: str) -> int | None:
-    if not isinstance(source, dict) or source.get(key) is None:
+    raw = source.get(key) if isinstance(source, dict) else None
+    if raw is None or isinstance(raw, bool):
         return None
-    if isinstance(source[key], bool):
+    if isinstance(raw, float) and not raw.is_integer():
         return None
     try:
-        value = int(source[key])
+        value = int(raw)
     except (TypeError, ValueError, OverflowError):
         return None
     return value if value >= 0 else None
