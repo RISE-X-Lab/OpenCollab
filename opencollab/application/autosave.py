@@ -55,6 +55,7 @@ class AutoSaveSubscriber(EventPublisherPort):
         self._last_error: Exception | None = None
         self._failure_count = 0
         self._pending = False
+        self._pending_results: list[asyncio.Future[bool | Exception]] = []
 
     @property
     def last_error(self) -> Exception | None:
@@ -82,7 +83,12 @@ class AutoSaveSubscriber(EventPublisherPort):
         """Flush the latest generation through the owned persistence worker."""
         return self._enqueue()
 
-    def _enqueue(self) -> asyncio.Task[None]:
+    def enqueue_with_result(self) -> tuple[asyncio.Task[None], asyncio.Future[bool | Exception]]:
+        """Report whether this or a newer coalesced snapshot was saved."""
+        result: asyncio.Future[bool | Exception] = asyncio.get_running_loop().create_future()
+        return self._enqueue(result), result
+
+    def _enqueue(self, result: asyncio.Future[bool | Exception] | None = None) -> asyncio.Task[None]:
         """Queue one generation, coalescing it behind an active write."""
         loop = asyncio.get_running_loop()
         self._pending = True
@@ -93,6 +99,8 @@ class AutoSaveSubscriber(EventPublisherPort):
                 self._record_failure(error)
                 raise error
             owner = None
+        if result is not None:
+            self._pending_results.append(result)
         if owner is not None and not owner.done():
             return owner
         owner = loop.create_task(self._drain_latest())
@@ -101,28 +109,39 @@ class AutoSaveSubscriber(EventPublisherPort):
         owner.add_done_callback(self._save_done)
         return owner
 
-    def _prepare_operation(self) -> SaveOperation | None:
-        if self._prepare is None:
-            return self._save
-        try:
-            return self._prepare()
-        except Exception as exc:
-            self._record_failure(exc)
-            return None
-
     async def _drain_latest(self) -> None:
         cancelled = False
+        waiting: list[asyncio.Future[bool | Exception]] = []
+        latest_failure: Exception | None = None
         while self._pending:
             self._pending = False
-            operation = self._prepare_operation()
-            if operation is not None:
+            waiting.extend(self._pending_results)
+            self._pending_results.clear()
+            try:
+                operation = self._save if self._prepare is None else self._prepare()
+            except Exception as exc:
+                error = exc
+            else:
+                if operation is None:
+                    continue
                 # Submit before a short-lived loop can cancel its remaining tasks.
                 loop = asyncio.get_running_loop()
                 write = loop.run_in_executor(None, copy_context().run, _run_save, operation)
                 cancelled = await self._wait_owned(write) or cancelled
                 error = write.result()
-                if error is not None:
-                    self._record_failure(error)
+            if error is not None:
+                if waiting:
+                    latest_failure = error
+                self._record_failure(error)
+                continue
+            for result in waiting:
+                if not result.done():
+                    result.set_result(True)
+            waiting.clear()
+            latest_failure = None
+        for result in waiting:
+            if not result.done():
+                result.set_result(latest_failure if latest_failure is not None else False)
         if cancelled:
             raise asyncio.CancelledError
 

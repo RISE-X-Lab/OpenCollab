@@ -1467,20 +1467,13 @@ class Session:
         subscriber = self._auto_save_subscriber
         if subscriber is None:
             return False
-        failures = subscriber.failure_count
-        with self._auto_save_lock:
-            reserved_sequence = self._auto_save_reserved_sequence
-        owner = self.enqueue_auto_save()
-        if owner is None:
-            return False
+        with self._autosave_access(self._auto_save_path, settle=True, require_current=True):
+            owner, result = subscriber.enqueue_with_result()
         await asyncio.shield(owner)
-        if subscriber.failure_count != failures:
-            # An older queued write can fail before the retry snapshot succeeds.
-            with self._auto_save_lock:
-                saved_retry_usage = self._auto_save_sequence > reserved_sequence
-            if not saved_retry_usage:
-                raise RuntimeError("provider retry usage could not be persisted") from subscriber.last_error
-        return True
+        outcome = result.result()
+        if isinstance(outcome, Exception):
+            raise RuntimeError("provider retry usage could not be persisted") from outcome
+        return outcome
 
     def _track_tool_results(self, completed_results: list[dict]) -> None:
         pending = [

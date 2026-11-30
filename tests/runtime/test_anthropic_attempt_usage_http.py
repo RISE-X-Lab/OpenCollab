@@ -277,24 +277,38 @@ async def test_anthropic_retry_accounts_gateway_usage_before_the_next_attempt(
 
 
 @pytest.mark.parametrize("failed_checkpoint", ["retry", "preceding"])
+@pytest.mark.parametrize("storage_kind", ["journal", "snapshot"])
 async def test_anthropic_retry_waits_for_a_successful_usage_checkpoint(
-    local_environment_factory, monkeypatch, tmp_path, usage_log, failed_checkpoint,
+    local_environment_factory, monkeypatch, tmp_path, usage_log, failed_checkpoint, storage_kind,
 ):
     snapshot_path = tmp_path / "snapshot.json"
     storage_error = OSError(ENOSPC, "Disk is full")
     requests, checkpoint_tokens = [], []
     release_preceding = threading.Event()
     failed_at = 34 if failed_checkpoint == "retry" else 0
+    armed = False
     append = SessionStore.append_snapshot_delta
+    backing_store = SessionStore()
 
-    def fail_first_usage_checkpoint(store, path, **kwargs):
-        used = kwargs["meta"]["session_state"]["used_tokens"]
-        if used == failed_at and not checkpoint_tokens:
+    def fail_first_usage_checkpoint(meta):
+        used = meta["session_state"]["used_tokens"]
+        if armed and used == failed_at and not checkpoint_tokens:
             checkpoint_tokens.append(used)
             if failed_checkpoint == "preceding":
                 assert release_preceding.wait(3)
             raise storage_error
+
+    def append_with_fault(store, path, **kwargs):
+        fail_first_usage_checkpoint(kwargs["meta"])
         return append(store, path, **kwargs)
+
+    class SnapshotStore:
+        load_messages = staticmethod(backing_store.load_messages)
+        save_manifest = staticmethod(backing_store.save_manifest)
+
+        def save(self, path, messages, *, meta=None):
+            fail_first_usage_checkpoint(meta)
+            backing_store.save(path, messages, meta=meta)
 
     def handle(request):
         requests.append(request.url.path)
@@ -303,17 +317,21 @@ async def test_anthropic_retry_waits_for_a_successful_usage_checkpoint(
         assert OpenCollab.read_session_snapshot(snapshot_path)["session_state"]["used_tokens"] == 34
         return _reply(request, _FINAL_USAGE)
 
-    monkeypatch.setattr(SessionStore, "append_snapshot_delta", fail_first_usage_checkpoint)
+    if storage_kind == "journal":
+        monkeypatch.setattr(SessionStore, "append_snapshot_delta", append_with_fault)
     monkeypatch.setattr(retry, "RETRY_JITTER_MAX_SECONDS", 0)
     install_sdk_transport(monkeypatch, "anthropic", handle)
 
     async with _client(max_retries=1, provider_error_time_budget=1) as client:
         session = build_session(
             env=local_environment_factory(), llm=client, auto_save_path=str(snapshot_path),
+            store=backing_store if storage_kind == "journal" else SnapshotStore(),
             agent=Agent(name="worker", system_prompt="Answer directly.", provider="anthropic", model=_MODEL),
         )
         session.save(str(snapshot_path))
-        enqueue = session.enqueue_auto_save
+        armed = True
+        subscriber = session._auto_save_subscriber
+        enqueue = subscriber.enqueue_with_result
 
         def enqueue_and_release_preceding():
             owner = enqueue()
@@ -321,7 +339,7 @@ async def test_anthropic_retry_waits_for_a_successful_usage_checkpoint(
                 release_preceding.set()
             return owner
 
-        monkeypatch.setattr(session, "enqueue_auto_save", enqueue_and_release_preceding)
+        monkeypatch.setattr(subscriber, "enqueue_with_result", enqueue_and_release_preceding)
         await session.add_user_message("Return the available answer.")
         try:
             if failed_checkpoint == "retry":
