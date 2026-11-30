@@ -8,6 +8,7 @@ import pytest
 
 from opencollab import OpenCollab
 from opencollab.application.session import Session
+from opencollab.bootstrap import _workflow_runtime_session as runtime_session
 from opencollab.tools import builtin_tools
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 from tests.support.worktree_delivery_support import make_repo
@@ -17,6 +18,8 @@ from tests.support.worktree_delivery_support import make_repo
     ("text", "fast"), ("text", "checkpoint"), ("text", "late"),
     ("candidate", "fast"), ("candidate", "checkpoint"), ("candidate", "late"),
     ("scout", "fast"), ("scout", "checkpoint"),
+    ("text", "observer"), ("candidate", "observer"), ("scout", "observer"),
+    ("candidate", "truncated_observer"),
 ])
 async def test_workflow_delivers_reports_accepted_before_the_deadline(tmp_path, monkeypatch, entry, scene):
     workspace = make_repo(tmp_path / "workspace")
@@ -24,7 +27,10 @@ async def test_workflow_delivers_reports_accepted_before_the_deadline(tmp_path, 
     answer = "I recorded all 42 inventory items."
     contents = "COUNT = 42\n"
     checkpoint, release = threading.Event(), threading.Event()
+    event_seen = asyncio.Event()
     late = scene == "late"
+    truncated = scene == "truncated_observer"
+    hold_observer = scene in {"observer", "truncated_observer"}
     requests = []
     save = Session.save
 
@@ -35,6 +41,23 @@ async def test_workflow_delivers_reports_accepted_before_the_deadline(tmp_path, 
             assert release.wait(8)
         return save(session, path)
 
+    if hold_observer:
+        build = runtime_session.build_session
+
+        def watch_terminal_step(**kwargs):
+            session = build(**kwargs)
+
+            async def observe(event):
+                phase = "stopped" if truncated else "done"
+                if event.type == "step_end" and session.phase.value == phase:
+                    event_seen.set()
+                    await asyncio.Future()
+
+            session.event_bus.subscribe(observe)
+            return session
+
+        monkeypatch.setattr(runtime_session, "build_session", watch_terminal_step)
+
     async def respond(request):
         messages = json.loads(request.content)["messages"]
         if any(message["role"] == "tool" for message in messages):
@@ -44,7 +67,12 @@ async def test_workflow_delivers_reports_accepted_before_the_deadline(tmp_path, 
                     await asyncio.Future()
                 except asyncio.CancelledError:
                     requests.append("late completion")
-            return completion_http_response(request, text=answer, output_tokens=5)
+            response = completion_http_response(request, text=answer, output_tokens=5)
+            if truncated:
+                payload = response.json()
+                payload["choices"][0]["finish_reason"] = "length"
+                return http_response(request, 200, json=payload)
+            return response
         requests.append("write")
         response = completion_http_response(request).json()
         response["choices"][0]["finish_reason"] = "tool_calls"
@@ -97,13 +125,15 @@ async def test_workflow_delivers_reports_accepted_before_the_deadline(tmp_path, 
             await asyncio.gather(timer, return_exceptions=True)
     (snapshot_path,) = artifacts.glob("*_inventory.json")
     snapshot = app.read_session_snapshot(snapshot_path)
+    assert event_seen.is_set() is hold_observer
     assert (workspace / "inventory.py").read_text() == contents
     assert requests == (["write", "report", "late completion"] if late else ["write", "report"])
     assert result.ok and result.tokens == snapshot["session_state"]["used_tokens"] == 11
     if late:
         assert snapshot["messages"][-1]["role"] == "tool"
     else:
-        assert snapshot["messages"][-1]["content"] == answer
+        assert [message["content"] for message in snapshot["messages"]
+                if message["role"] == "assistant" and message.get("content")] == [answer]
     trace = (artifacts / "orchestration.jsonl").read_text()
     assert ("timed out (inventory)" in trace) == (scene != "fast")
     assert result.output == (None if late else answer)

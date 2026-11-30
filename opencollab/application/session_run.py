@@ -129,6 +129,9 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         self.budget_reservations: list[Callable[[], int]] = []
         self._request_budget_recovery: _RequestBudgetRecovery | None = None
         self._budget_replay_partial: tuple[float, str] | None = None
+        self._completed_turn_output: tuple[float, str] | None = None
+        if isinstance(tool_execution, ToolExecutionUseCase):
+            tool_execution._on_submission_accepted = self._remember_completed_turn_output
         self._initialize_run_control(run_control, run_id)
         self.max_steps = max_steps
         self.deferrable_tool_names = deferrable_tool_names
@@ -205,6 +208,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         self._preserve_submit_reserve = False
         self._required_tool_retried = False
         self._budget_replay_partial = None
+        self._completed_turn_output = None
         self._run_final_prompt = None
 
     def reset_for_restore(self) -> None:
@@ -359,6 +363,10 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
 
     def _last_turn_answer(self) -> str:
         return _last_assistant_answer(self.state.messages, self._turn_start_message_index)
+
+    def _remember_completed_turn_output(self, answer: str) -> None:
+        if answer:
+            self._completed_turn_output = (time.monotonic(), answer)
 
     def is_terminal_phase(self) -> bool:
         """Whether the session has finished its turn (done/failed/limits)."""
@@ -856,6 +864,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
                 # Team failure delivery reads this reply while the public turn keeps its answer lookup.
                 self.state.start_active_turn(reply_start)
                 self.state.clear_active_turn(retain_answer=True)
+                self._remember_completed_turn_output(response.content)
 
         if has_content:
             await self.event_publisher.emit(self.event_factory.text_delta(response.content))
@@ -930,4 +939,6 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         self.clear_pending_step()
         self.state.transition_to(SessionPhase.DONE, reason="completed")
         self.state.clear_active_turn()
+        if has_content:
+            self._remember_completed_turn_output(response.content)
         await self.finish_step(pending.latency)

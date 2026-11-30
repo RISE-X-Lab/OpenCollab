@@ -348,6 +348,7 @@ class ToolExecutionUseCase(ToolExecutionRuntimeMixin):
         self._pending_cleanup_tasks: set[asyncio.Task[Any]] = set()
         self.loop_reservation_checkpoint: Callable[[list[dict]], Awaitable[None]] | None = None
         self.tool_results_checkpoint: Callable[[list[dict]], None] | None = None
+        self._on_submission_accepted: Callable[[str], None] | None = None
 
     @property
     def pending_cleanup_tasks(self) -> tuple[asyncio.Task[Any], ...]:
@@ -567,9 +568,12 @@ class ToolExecutionUseCase(ToolExecutionRuntimeMixin):
 
             result.messages_to_append.append(self.tool_result_message(tool_id, tool_output))
             loop_batch.sync_completed_prefix()
-            submitted = tool_succeeded and facts.submitted_summary is not None
-            if submitted:
-                self.state.submitted_summary = facts.submitted_summary
+            summary = facts.submitted_summary if tool_succeeded else None
+            submitted = summary is not None
+            if summary is not None:
+                self.state.submitted_summary = summary
+                if self._on_submission_accepted is not None:
+                    self._on_submission_accepted(summary)
             await self._emit_observation(
                 lambda: self.event_factory.tool_end(
                     tool.name, tool_latency, tool_id
