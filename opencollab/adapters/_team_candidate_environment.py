@@ -142,7 +142,8 @@ class _TeamCandidateEnvironment:
             await self._source_owner.cleanup()
 
     async def abort(self) -> None:
-        # Stop processes and files before releasing any workspace. A failed
-        # export continues to retain the physical checkout for recovery.
-        await self._delegate.abort()
+        await self.abort_execution()
         await self.cleanup()
+
+    async def abort_execution(self) -> None:
+        await self._delegate.abort()

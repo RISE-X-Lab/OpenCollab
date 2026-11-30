@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import subprocess
 import sys
@@ -10,12 +11,15 @@ import pytest
 
 from opencollab import OpenCollab
 from opencollab.application.scheduler import Scheduler
+from opencollab.bootstrap import scheduler_factory
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 from tests.support.worktree_delivery_support import make_repo
 
 
 @pytest.mark.parametrize(('outcome', 'pause'), [
     ('completed', 'trace'), ('deadline', 'trace'), ('caller', 'trace'), ('caller', 'publication'),
+    ('caller', 'late-publication'), ('deadline', 'late-publication'),
+    ('caller', 'late-io-error'), ('deadline', 'late-io-error'),
 ])
 async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, monkeypatch, outcome, pause):
     source = make_repo(tmp_path / 'source')
@@ -31,7 +35,10 @@ async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, mon
     solution = 'print(42)\n'
     run_id = 'checkout-delivery'
     requests = []
+    failed_writes = []
     captured = {}
+    late_publication = pause.startswith('late-')
+    publication_fails = pause == 'late-io-error'
     observation_entered = asyncio.Event()
     publication_allowed = asyncio.Event()
     observation = Scheduler._trace_worktree_changes
@@ -49,13 +56,20 @@ async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, mon
     monkeypatch.setattr(Scheduler, '_trace_worktree_changes', observe)
 
     async def wait_to_publish(scheduler, aid, diff):
-        captured.update(checkout=Path(scheduler._sessions[aid].env.workspace), diff=diff)
+        env = scheduler._sessions[aid].env
+        captured.update(checkout=Path(env.workspace), diff=diff, env=env, scheduler=scheduler)
         observation_entered.set()
         await publication_allowed.wait()
         return await publish(scheduler, aid, diff)
 
-    if pause == 'publication':
+    if pause != 'trace':
         monkeypatch.setattr(Scheduler, '_preserve_adoption_candidate', wait_to_publish)
+    if publication_fails:
+        def fail_patch_write(path, data):
+            failed_writes.append((Path(path), data))
+            raise OSError(errno.EIO, 'cannot write candidate patch')
+
+        monkeypatch.setattr(scheduler_factory, 'write_regular_bytes_atomic', fail_patch_write)
 
     def respond(request):
         messages = json.loads(request.content)['messages']
@@ -94,6 +108,7 @@ async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, mon
             raise
 
     task = asyncio.create_task(run())
+    deferred_cleanup = None
     try:
         await asyncio.wait_for(observation_entered.wait(), 20)
         if outcome == 'caller':
@@ -103,15 +118,24 @@ async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, mon
                 assert task not in done and captured['checkout'].is_dir()
                 publication_allowed.set()
             with pytest.raises(asyncio.CancelledError):
-                await task
+                await asyncio.wait_for(asyncio.shield(task), timeout=10)
             result = None
         else:
-            result = await task
+            result = await asyncio.wait_for(asyncio.shield(task), timeout=20)
+        if late_publication:
+            scheduler = captured['scheduler']
+            deferred_cleanup = scheduler._deferred_turn_cleanup
+            assert captured['checkout'].is_dir()
+            assert captured['env'].revoked
+            assert deferred_cleanup is not None and not deferred_cleanup.done()
+            assert not list(artifacts.glob('agent_0_*.patch'))
     finally:
         publication_allowed.set()
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        if deferred_cleanup is not None:
+            await asyncio.wait_for(asyncio.shield(deferred_cleanup), timeout=10)
 
     manifest = json.loads((artifacts / 'team.json').read_text())
     trajectory = [json.loads(line) for line in (artifacts / 'trajectory.jsonl').read_text().splitlines()]
@@ -130,18 +154,32 @@ async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, mon
     assert {row['run_id'] for row in trajectory} == {run_id}
     assert '+print(42)' in captured['diff']
     assert not (source / 'solution.py').exists()
-    assert not captured['checkout'].exists()
-    patch, = patches
-    assert patch.read_text() == captured['diff']
     if result is not None:
         assert result.metrics['run_id'] == run_id
-        assert result.metrics['entry_patch'] == str(patch)
-        assert result.metrics['execution_quiesced'] is True
+        assert result.metrics['execution_quiesced'] is not late_publication
         assert result.output == answer
         assert result.tokens == sum(usage)
         assert (result.status, result.reason) == (
             ('completed', None) if outcome == 'completed' else ('stopped', 'timeout')
         )
+    if publication_fails:
+        checkout = captured['checkout']
+        (path, data), = failed_writes
+        assert path.suffix == '.patch' and data == captured['diff'].encode('utf-8')
+        assert captured['scheduler'].entry_patch_path == str(checkout)
+        assert not patches
+        executed = subprocess.run(
+            [sys.executable, str(checkout / 'solution.py')], check=True, capture_output=True, text=True,
+        )
+        assert executed.stdout == '42\n'
+        subprocess.run(['git', '-C', str(source), 'worktree', 'remove', '--force', str(checkout)],
+                       check=True, capture_output=True)
+        return
+    assert not captured['checkout'].exists()
+    patch, = patches
+    assert patch.read_text() == captured['diff']
+    if result is not None and not late_publication:
+        assert result.metrics['entry_patch'] == str(patch)
     subprocess.run(['git', '-C', str(source), 'apply', str(patch)], check=True, capture_output=True)
     executed = subprocess.run([sys.executable, str(source / 'solution.py')], check=True, capture_output=True, text=True)
     assert executed.stdout == '42\n'

@@ -840,11 +840,15 @@ class WorktreeEnvironment(Environment):
         await await_owned_operation(self._abort(), propagate_cancellation=True)
 
     async def _abort(self) -> None:
+        await self.abort_execution()
+        await self._cleanup()
+
+    async def abort_execution(self) -> None:
+        self.revoke()
         async with self._lifecycle_lock:
             if self._local_env is not None:
                 await self._local_env.abort()
                 self._local_env = None
-        await self._cleanup()
 
     async def _cleanup(self) -> None:
         async with self._lifecycle_lock:

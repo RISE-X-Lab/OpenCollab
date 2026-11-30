@@ -576,7 +576,12 @@ class SchedulerTeamMixin:
             async def publish_entry_patch() -> None:
                 self.entry_patch_path = await self._preserve_adoption_candidate(aid, diff)
 
-            await await_owned_operation(publish_entry_patch(), propagate_cancellation=True)
+            publication = asyncio.create_task(publish_entry_patch())
+            self._entry_patch_publication = (env, publication)
+            try:
+                await await_owned_operation(publication, propagate_cancellation=True)
+            finally:
+                self._entry_patch_publication = None
             recovery = f"\n\n[Entry changes saved at {self.entry_patch_path}]"
         if aid is not None:
             await self._trace_worktree_changes(aid, role, env, diff=diff)
