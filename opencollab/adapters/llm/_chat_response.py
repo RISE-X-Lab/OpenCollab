@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any
 
-from opencollab.adapters.llm._attempt_usage import _optional_usage_int
+from opencollab.adapters.llm._attempt_usage import _optional_usage_int, _reported_token_counts
 from opencollab.adapters.llm.types import (
     LLMResponse,
     Usage,
@@ -240,56 +240,39 @@ def _parse_usage(
     message: Any,
     tools: list[dict] | None = None,
 ) -> Usage:
-    """Build a ``Usage`` from an OpenAI-compatible response, with estimate fallback.
-
-    Some OpenAI-compatible endpoints (proxies, certain streaming configs,
-    vLLM/Ollama) omit the ``usage`` block or report zero token counts. Left
-    untreated the call would contribute 0 to the budget meter, so the budget
-    would never trip and only ``max_steps`` would bound the session. When the
-    reported counts are missing or zero we fall back to a non-zero estimate
-    derived from the request messages (input) and response text (output).
-
-    Note: OpenAI-compatible ``prompt_tokens`` ALREADY includes cached tokens
-    (``cached_tokens`` appears only as a sub-detail under
-    ``prompt_tokens_details``), so we do NOT add any cache field here — that
-    would double-count. The additive cache fix applies only to Anthropic.
-    """
-    usage = getattr(resp, "usage", None)
-    raw_usage = usage_to_dict(usage)
-    input_tokens = _usage_int(raw_usage, "prompt_tokens")
-    output_tokens = _usage_int(raw_usage, "completion_tokens")
-    prompt_details = raw_usage.get("prompt_tokens_details") or {}
-    cached_tokens = _usage_int(prompt_details, "cached_tokens")
-    completion_details = raw_usage.get("completion_tokens_details") or {}
-    reasoning_tokens = _usage_int(completion_details, "reasoning_tokens")
-
-    estimated = False
-    if input_tokens <= 0:
-        input_tokens = estimate_messages_tokens(request_messages, tools)
-        estimated = True
-    if output_tokens <= 0:
+    raw_usage = usage_to_dict(getattr(resp, "usage", None))
+    input_tokens, output_tokens, total = _reported_token_counts(
+        raw_usage, "prompt_tokens", "completion_tokens", zero_is_missing=True,
+    )
+    reasoning_tokens = _usage_int(raw_usage.get("completion_tokens_details"), "reasoning_tokens")
+    if input_tokens == 0:
+        input_tokens = total = None
+    if output_tokens == 0:
         plain_message = to_plain_data(message)
-        # An empty completed turn can legitimately report zero output. Keep
-        # that exact counter when the input and total agree, while retaining
-        # estimates for absent or inconsistent usage and any generated output.
-        reported_empty_turn = (
-            not estimated
-            and _optional_usage_int(raw_usage, "completion_tokens") == 0
-            and _optional_usage_int(raw_usage, "total_tokens") == input_tokens
-            and not reasoning_tokens
-            and isinstance(plain_message, dict)
-            and not any(plain_message.get(key) for key in (
+        # A total implying zero output conflicts with generated content.
+        if reasoning_tokens or not isinstance(plain_message, dict) or any(
+            plain_message.get(key) for key in (
                 "content", "refusal", "reasoning_content", "reasoning", "tool_calls", "function_call", "audio",
-            ))
-        )
-        if not reported_empty_turn:
-            output_tokens = _estimate_output_tokens(message)
-            estimated = True
+            )
+        ):
+            output_tokens = total = None
+
+    total_only = total is not None and input_tokens is None and output_tokens is None
+    unallocated = max(0, (total or 0) - (input_tokens or 0) - (output_tokens or 0))
+    estimated = input_tokens is None or output_tokens is None or bool(unallocated)
+    if input_tokens is None:
+        input_tokens = estimate_messages_tokens(request_messages, tools)
+    if output_tokens is None:
+        output_tokens = _estimate_output_tokens(message)
 
     return Usage(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        cache_read_tokens=cached_tokens,
+        input_tokens=0 if total_only else input_tokens,
+        output_tokens=0 if total_only else output_tokens,
+        unallocated_tokens=unallocated,
+        context_tokens=input_tokens if total_only else None,
+        context_output_tokens=output_tokens if total_only else None,
+        context_tokens_estimated=total_only if unallocated else None,
+        cache_read_tokens=_usage_int(raw_usage.get("prompt_tokens_details"), "cached_tokens"),
         reasoning_tokens=reasoning_tokens or None,
         estimated=estimated,
         raw_usage=raw_usage,
@@ -298,30 +281,23 @@ def _parse_usage(
 def _reported_chat_usage(usage: Any) -> Usage | None:
     """Retain reported counters from an interrupted attempt without estimating."""
     raw = usage_to_dict(usage)
-    input_tokens = _optional_usage_int(raw, "prompt_tokens")
-    output_tokens = _optional_usage_int(raw, "completion_tokens")
-    if input_tokens is None and output_tokens is None:
+    input_tokens, output_tokens, total = _reported_token_counts(raw, "prompt_tokens", "completion_tokens")
+    if input_tokens is None and output_tokens is None and total is None:
         return None
+    unallocated = max(0, (total or 0) - (input_tokens or 0) - (output_tokens or 0))
     return Usage(
         input_tokens=input_tokens or 0,
         output_tokens=output_tokens or 0,
+        unallocated_tokens=unallocated,
+        context_tokens_estimated=(input_tokens is None or output_tokens is None) if unallocated else None,
         cache_read_tokens=_optional_usage_int(raw.get("prompt_tokens_details"), "cached_tokens"),
         reasoning_tokens=_optional_usage_int(raw.get("completion_tokens_details"), "reasoning_tokens"),
-        estimated=input_tokens is None or output_tokens is None,
+        estimated=input_tokens is None or output_tokens is None or bool(unallocated),
         raw_usage=raw,
     )
 
 def _usage_int(source: Any, key: str) -> int:
-    if not isinstance(source, dict):
-        return 0
-    value = source.get(key)
-    if value in (None, ""):
-        return 0
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return max(0, parsed)
+    return _optional_usage_int(source, key) or 0
 
 def _estimate_output_tokens(message: Any) -> int:
     """Estimate visible reply text and the supported structured output fields."""

@@ -248,9 +248,7 @@ def _stream_state_to_response(
         refusal=refusal,
     )
 
-    # Missing requested usage would replace provider counters with estimates in
-    # budget accounting and the USD ledger.
-    if require_reported_usage and response.usage.estimated:
+    if require_reported_usage and response.usage.estimated and not response.usage.unallocated_tokens:
         raise StreamedUsageUnavailableError(
             "chat completion stream reported no usable usage block "
             "(endpoint may not honor stream_options.include_usage)"

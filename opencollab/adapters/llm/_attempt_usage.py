@@ -19,6 +19,26 @@ def _optional_usage_int(source: Any, key: str) -> int | None:
         return None
     return value if value >= 0 else None
 
+def _reported_token_counts(
+    raw: dict[str, Any], input_key: str, output_key: str, *, zero_is_missing: bool = False,
+) -> tuple[int | None, int | None, int | None]:
+    input_tokens = _optional_usage_int(raw, input_key)
+    output_tokens = _optional_usage_int(raw, output_key)
+    total = _optional_usage_int(raw, "total_tokens")
+    invalid_split = (
+        (input_tokens is None and raw.get(input_key) is not None)
+        or (output_tokens is None and raw.get(output_key) is not None)
+    )
+    if zero_is_missing:
+        input_tokens, output_tokens, total = input_tokens or None, output_tokens or None, total or None
+    if invalid_split or total is None or total < (input_tokens or 0) + (output_tokens or 0):
+        return input_tokens, output_tokens, None
+    if input_tokens is None and output_tokens is not None:
+        input_tokens = total - output_tokens
+    elif output_tokens is None and input_tokens is not None:
+        output_tokens = total - input_tokens
+    return input_tokens, output_tokens, total
+
 def _combine_attempt_usage(attempts: list[Usage | None]) -> Usage | None:
     """Sum known attempts and retain omissions in the native usage record."""
     known = [usage for usage in attempts if usage is not None]

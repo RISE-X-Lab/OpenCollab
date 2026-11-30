@@ -7,7 +7,7 @@ from typing import Any
 from opencollab.adapters.llm._attempt_usage import (  # noqa: F401 - compatibility re-export
     _combine_attempt_usage as _combine_responses_usage,
 )
-from opencollab.adapters.llm._attempt_usage import _optional_usage_int
+from opencollab.adapters.llm._attempt_usage import _optional_usage_int, _reported_token_counts
 from opencollab.adapters.llm.types import (
     Usage,
     estimate_messages_tokens,
@@ -16,30 +16,10 @@ from opencollab.adapters.llm.types import (
 )
 
 
-def _reported_token_counts(
-    raw: dict[str, Any], *, zero_is_missing: bool = False,
-) -> tuple[int | None, int | None, int | None]:
-    input_tokens = _optional_usage_int(raw, "input_tokens")
-    output_tokens = _optional_usage_int(raw, "output_tokens")
-    total = _optional_usage_int(raw, "total_tokens")
-    invalid_split = (
-        (input_tokens is None and raw.get("input_tokens") is not None)
-        or (output_tokens is None and raw.get("output_tokens") is not None)
-    )
-    if zero_is_missing:
-        input_tokens, output_tokens, total = input_tokens or None, output_tokens or None, total or None
-    if invalid_split or total is None or total < (input_tokens or 0) + (output_tokens or 0):
-        return input_tokens, output_tokens, None
-    if input_tokens is None and output_tokens is not None:
-        input_tokens = total - output_tokens
-    elif output_tokens is None and input_tokens is not None:
-        output_tokens = total - input_tokens
-    return input_tokens, output_tokens, total
-
 def _reported_responses_usage(response: Any) -> Usage | None:
     """Retain only counters actually returned by a failed attempt."""
     raw = usage_to_dict(getattr(response, "usage", None))
-    input_tokens, output_tokens, total = _reported_token_counts(raw)
+    input_tokens, output_tokens, total = _reported_token_counts(raw, "input_tokens", "output_tokens")
     if input_tokens is None and output_tokens is None and total is None:
         return None
     input_details = raw.get("input_tokens_details") or {}
@@ -77,7 +57,9 @@ def parse_responses_usage(
     estimator as well as the conversational messages.
     """
     raw = usage_to_dict(getattr(response, "usage", None))
-    input_tokens, output_tokens, total = _reported_token_counts(raw, zero_is_missing=True)
+    input_tokens, output_tokens, total = _reported_token_counts(
+        raw, "input_tokens", "output_tokens", zero_is_missing=True,
+    )
     total_only = total is not None and input_tokens is None and output_tokens is None
     unallocated = max(0, (total or 0) - (input_tokens or 0) - (output_tokens or 0))
     input_details = raw.get("input_tokens_details") or {}
