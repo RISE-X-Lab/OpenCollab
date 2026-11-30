@@ -262,9 +262,10 @@ class SessionStore:
                 if destination_sequence >= source_sequence and _AUTOSAVE_SEQUENCE_KEY in obj:
                     obj.setdefault(_AUTOSAVE_EXPORT_SOURCE_SEQUENCE, source_sequence)
                 obj[_AUTOSAVE_SEQUENCE_KEY] = max(source_sequence, destination_sequence + 1)
-            self._atomic_json_write(path, obj)
             if records:
-                write_regular_bytes_atomic(self._journal_path(path), b"", max_bytes=0)
+                self._publish_checkpoint_unlocked(path, obj, defer_journal_reset=True)
+            else:
+                self._write_snapshot(path, obj)
 
     def save_manifest(self, path: str, manifest: dict[str, Any]) -> None:
         self._ensure_parent(path)
@@ -758,10 +759,7 @@ class SessionStore:
         publication = _checkpoint_publication.get()
         if publication is not None and (publication.path != path or defer_journal_reset):
             publication = None
-        try:
-            self._atomic_json_write(path, snapshot)
-        except SnapshotCapacityError:
-            self._atomic_json_write(path, snapshot, indent=None)
+        self._write_snapshot(path, snapshot)
         if publication is not None:
             publication.synced = True
         journal_path = self._journal_path(path)
@@ -773,6 +771,12 @@ class SessionStore:
             # The synced snapshot already supersedes every journal record.
             logger.warning("could not compact covered session journal %s: %s", journal_path, exc)
         self._remember_autosave_cursor(path, snapshot[_AUTOSAVE_SEQUENCE_KEY])
+
+    def _write_snapshot(self, path: str, snapshot: dict[str, Any]) -> None:
+        try:
+            self._atomic_json_write(path, snapshot)
+        except SnapshotCapacityError:
+            self._atomic_json_write(path, snapshot, indent=None)
 
     @staticmethod
     def _journal_path(path: str) -> str:

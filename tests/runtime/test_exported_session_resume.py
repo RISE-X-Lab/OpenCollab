@@ -16,7 +16,7 @@ from opencollab.adapters import storage
 from opencollab.adapters.env import LocalEnvironment
 from opencollab.adapters.llm.client import LLMClient
 from opencollab.adapters.storage import SessionStore
-from opencollab.application.ports import SnapshotSequenceConflict
+from opencollab.application.ports import SnapshotCapacityError, SnapshotSequenceConflict
 from opencollab.bootstrap import build_session, load_session
 from opencollab.domain import session as session_module
 from opencollab.domain.agent import Agent
@@ -171,6 +171,102 @@ async def test_restore_only_requires_the_new_checkpoint_to_be_durable(
         persisted = store.load_snapshot(str(target), agent.system_prompt)
         assert transcript(persisted) == resumed.messages
         assert persisted["session_state"]["used_tokens"] == 14
+
+
+@pytest.mark.parametrize("fits", [True, False])
+async def test_manual_export_uses_compact_snapshot_at_capacity(tmp_path, local_environment_factory, monkeypatch, fits):
+    agent = Agent(name="reviewer", system_prompt="Keep the review digest.")
+    env = local_environment_factory(str(tmp_path))
+    destination = tmp_path / "backup.json"
+    async with AsyncExitStack() as sessions:
+        original = build_session(agent=agent, env=env, llm=model())
+        sessions.push_async_callback(original.aclose)
+        original.messages = [{"role": "system", "content": agent.system_prompt}] + [
+            {"role": role, "content": f"Verified inventory entry {number}."}
+            for number in range(40) for role in ("user", "assistant")
+        ]
+        await converse(original, 1)
+        measured = tmp_path / "complete.json"
+        original.save(str(measured))
+        snapshot = OpenCollab.read_session_snapshot(measured)
+        compact_size = len(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        assert measured.stat().st_size > compact_size
+        SessionStore().save(str(destination), [{"role": "system", "content": "Previous digest."}])
+        previous = destination.read_bytes()
+        limit = compact_size if fits else compact_size - 1
+        monkeypatch.setattr(storage, "MAX_SESSION_SNAPSHOT_BYTES", limit)
+
+        if not fits:
+            with pytest.raises(SnapshotCapacityError):
+                original.save(str(destination))
+            assert destination.read_bytes() == previous
+            return
+
+        original.save(str(destination))
+        assert destination.stat().st_size <= limit
+        assert OpenCollab.read_session_snapshot(destination) == snapshot
+        resumed = load_session(
+            str(destination), agent=agent, env=env,
+            llm=FakeLLM([llm_response(content="Digest resumed.")]),
+        )
+        sessions.push_async_callback(resumed.aclose)
+        assert resumed.messages == original.messages
+        await resumed.add_user_message("Review this digest.")
+        assert await resumed.run_loop() == "Digest resumed."
+
+
+@pytest.mark.parametrize("failure_stage", ["base", "journal"])
+async def test_manual_export_reports_durable_replacement(
+    tmp_path, local_environment_factory, monkeypatch, failure_stage,
+):
+    target = tmp_path / "target.json"
+    journal = target.with_suffix(".json.journal")
+    store = SessionStore()
+    store.checkpoint_snapshot(str(target), [{"role": "system", "content": "Earlier note."}], meta={}, sequence=1)
+    store.append_snapshot_delta(
+        str(target), sequence=2, replace_from=1,
+        messages=[{"role": "assistant", "content": "Earlier answer."}], meta={},
+    )
+    before = target.read_bytes(), journal.read_bytes()
+    failure = OSError(errno.EIO, "replacement failed")
+    write_base = storage.SessionStore._atomic_json_write
+    write_journal = storage.write_regular_bytes_atomic
+    cleanup_attempted = False
+
+    def publish(path, snapshot, **kwargs):
+        if failure_stage == "base" and path == str(target):
+            raise failure
+        return write_base(path, snapshot, **kwargs)
+
+    def reset_journal(path, payload, **kwargs):
+        nonlocal cleanup_attempted
+        if path == str(journal) and payload == b"":
+            cleanup_attempted = True
+            raise failure
+        return write_journal(path, payload, **kwargs)
+
+    monkeypatch.setattr(storage.SessionStore, "_atomic_json_write", staticmethod(publish))
+    monkeypatch.setattr(storage, "write_regular_bytes_atomic", reset_journal)
+    agent = Agent(name="reviewer", system_prompt="Remember the requests.")
+    async with AsyncExitStack() as sessions:
+        original = build_session(agent=agent, env=local_environment_factory(str(tmp_path)), llm=model())
+        sessions.push_async_callback(original.aclose)
+        await converse(original, 1)
+
+        if failure_stage == "base":
+            with pytest.raises(OSError) as caught:
+                original.save(str(target))
+            assert caught.value is failure
+            assert (target.read_bytes(), journal.read_bytes()) == before
+            assert not cleanup_attempted
+            return
+
+        original.save(str(target))
+        assert cleanup_attempted
+        assert journal.read_bytes() == before[1]
+        snapshot = OpenCollab.read_session_snapshot(target)
+        assert transcript(snapshot) == original.messages
+        assert snapshot["_autosave_sequence"] == 3
 
 
 @pytest.mark.parametrize("turns", [1, 4])
