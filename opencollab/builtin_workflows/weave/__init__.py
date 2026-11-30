@@ -74,15 +74,21 @@ class WeaveCheck:
 
     @property
     def _completed(self) -> bool:
-        return self.executed and not any(
-            self.report.get(field) is True for field in ("timed_out", "evidence_incomplete")
-        )
+        return _verification_completed(self.executed, self.report)
 
     @property
     def _can_finish_repair(self) -> bool:
         return self._completed or (
             self.executed and self.report.get("timed_out") is not True and bool(self.repair_targets)
         )
+
+
+def _verification_completed(executed: bool, report: object) -> bool:
+    return executed and not (
+        isinstance(report, Mapping)
+        and any(report.get(field) is True for field in ("timed_out", "evidence_incomplete"))
+    )
+
 
 @dataclass
 class WeaveConfig:
@@ -600,8 +606,13 @@ class _WeaveRun:
         for number, group in enumerate(self.groups, 1):
             saved = state.data["groups"].get(str(number))
             if saved and saved.get("status") == "checked":
-                completed.append((group, saved["changed_files"]))
-                continue
+                verification = saved.get("verification")
+                if not isinstance(verification, Mapping) or _verification_completed(
+                    verification.get("executed") is not False, verification.get("report"),
+                ):
+                    completed.append((group, saved["changed_files"]))
+                    continue
+                saved["status"] = "generated"
             weights = [item.weight for item in self.groups[number - 1:]]
             tokens, steps = state.phase_totals("group-")
             available = self.tokens_left()
@@ -651,7 +662,7 @@ class _WeaveRun:
             seconds = min(self.seconds_left(), max(0, group_deadline - time.monotonic())
                           + config.group_check_grace_seconds, _minimum(config.group_check_timeout))
             check = await self.check(targets, _optional(seconds))
-            saved.update(status="checked", verification=asdict(check))
+            saved.update(status="checked" if check._completed else "generated", verification=asdict(check))
             self.persist("group_checked", group=group, number=number, targets=targets, check=check,
                          changed_files=saved["changed_files"], result=saved["result"])
             completed.append((group, saved["changed_files"]))
