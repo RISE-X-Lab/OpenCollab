@@ -127,6 +127,7 @@ class _SessionRunControlMixin:
         self._run_terminal_emitted = False
         self._run_cleanup_requested = False
         self._run_cleanup_emitted = False
+        self._run_cleanup_deferred = False
         self._run_cleanup_tasks: Callable[[], tuple[asyncio.Task[Any], ...]] | None = None
         self._run_cleanup_observers: set[asyncio.Task[Any]] = set()
         self._run_final_prompt: str | None = None
@@ -261,8 +262,13 @@ class _SessionRunControlMixin:
         self._run_cleanup_observers.discard(task)
         self._finish_run_control_if_quiesced()
 
+    def _defer_run_control_cleanup(self, deferred: bool) -> None:
+        self._run_cleanup_deferred = deferred
+        if not deferred:
+            self._finish_run_control_if_quiesced()
+
     def _finish_run_control_if_quiesced(self) -> None:
-        if not self._run_cleanup_requested or self._run_cleanup_emitted:
+        if not self._run_cleanup_requested or self._run_cleanup_emitted or self._run_cleanup_deferred:
             return
         pending = self._run_cleanup_tasks() if self._run_cleanup_tasks is not None else ()
         for task in pending:

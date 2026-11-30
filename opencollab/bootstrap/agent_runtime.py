@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -122,10 +123,9 @@ async def _terminate_session_tasks(session: Any, timeout: float) -> bool:
 
 async def _finalize_session(
     session: Any,
-    environment: Any,
     *,
     timeout: float,
-    cleanup_environment: bool,
+    cleanup_environment: Callable[[], Awaitable[bool]] | None,
 ) -> bool:
     quiesced = await _wait_session_tasks(session, timeout)
     if not quiesced and getattr(session, "_autosave_acquisition", None) is not None:
@@ -138,11 +138,7 @@ async def _finalize_session(
     else:
         persistence_ready = session.auto_save_path is None or save_owner is not None
     persistence_quiesced = await _wait_session_tasks(session, timeout)
-    cleanup_quiesced = not cleanup_environment or await run_environment_hook(
-        environment,
-        "cleanup",
-        timeout,
-    )
+    cleanup_quiesced = cleanup_environment is None or await cleanup_environment()
     llm_quiesced = await close_session_resources((session,), timeout=timeout)
     if quiesced and persistence_quiesced and cleanup_quiesced and llm_quiesced:
         finish = getattr(session, "_finish_run_control", None)
@@ -228,6 +224,8 @@ async def run_agent(
             if not cleaned:
                 add_exception_note(exc, "environment cleanup after session construction failure did not complete")
         raise
+    if cleanup_environment and run_control is not None:
+        session.runner._defer_run_control_cleanup(True)
     owner = asyncio.create_task(_run_session(session, prompt))
     finalization_task: asyncio.Task[bool] | None = None
     finalization_succeeded = False
@@ -235,6 +233,20 @@ async def run_agent(
     max_finalization_attempts = 2
     stop_task: asyncio.Task[tuple[bool, bool, bool]] | None = None
     deferred_close: asyncio.Task[None] | None = None
+    environment_cleanup_failure: BaseException | None = None
+    environment_cleaned = False
+
+    async def cleanup_owned_environment() -> bool:
+        nonlocal environment_cleanup_failure, environment_cleaned
+        environment_cleanup_failure = await _environment_hook_failure(
+            environment, "cleanup", cleanup_timeout_seconds,
+        )
+        environment_cleaned = environment_cleanup_failure is None
+        return environment_cleaned
+
+    def finish_environment_observation() -> None:
+        if environment_cleaned and run_control is not None:
+            session.runner._defer_run_control_cleanup(False)
 
     def record_finalization_result(task: asyncio.Task[bool]) -> bool:
         nonlocal finalization_task, finalization_succeeded
@@ -259,9 +271,8 @@ async def run_agent(
             finalization_task = asyncio.create_task(
                 _finalize_session(
                     session,
-                    environment,
                     timeout=cleanup_timeout_seconds,
-                    cleanup_environment=cleanup_environment,
+                    cleanup_environment=cleanup_owned_environment if cleanup_environment else None,
                 )
             )
         task = finalization_task
@@ -308,7 +319,9 @@ async def run_agent(
                     await asyncio.wait(tasks)
                 closed = await close_session_resources((session,), timeout=None)
                 if closed and cleanup_environment:
-                    closed = await run_environment_hook(environment, "cleanup", cleanup_timeout_seconds)
+                    closed = await cleanup_owned_environment()
+                if closed and abort_failure is None:
+                    finish_environment_observation()
                 if not closed:
                     logger.warning("Agent cleanup after deferred autosave admission failed")
 
@@ -322,6 +335,8 @@ async def run_agent(
         ):
             # A failed unlink can be repaired by finalization. Confirm abort on the settled owner.
             abort_failure = await _environment_abort_failure(environment, cleanup_timeout_seconds)
+        if abort_failure is None:
+            finish_environment_observation()
         return abort_failure is None, terminal, finalized
 
     async def stop_once(*, propagate_cancellation: bool) -> tuple[bool, bool, bool]:
@@ -356,7 +371,10 @@ async def run_agent(
             output = owner.result()
         except Exception as exc:
             finalized = await finalize_with_retry()
+            finish_environment_observation()
             if not finalized:
+                if environment_cleanup_failure is not None:
+                    add_exception_note(exc, f"environment cleanup also failed: {environment_cleanup_failure}")
                 raise AgentRuntimeLifecycleError(
                     "failed agent cleanup or persistence did not quiesce"
                 ) from exc
@@ -369,8 +387,11 @@ async def run_agent(
                 cleanup_environment=cleanup_environment,
             )
         finalized = await finalize_with_retry()
+        finish_environment_observation()
         if not finalized:
-            raise AgentRuntimeLifecycleError("agent cleanup or persistence did not quiesce")
+            raise AgentRuntimeLifecycleError(
+                "agent cleanup or persistence did not quiesce"
+            ) from environment_cleanup_failure
         return _result(
             session,
             output=output,
