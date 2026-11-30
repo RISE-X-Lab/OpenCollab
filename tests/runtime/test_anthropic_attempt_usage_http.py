@@ -11,6 +11,7 @@ import pytest
 from opencollab.adapters.llm import retry
 from opencollab.adapters.llm.client import LLMClient
 from opencollab.adapters.tools.fs import FileReadTool
+from opencollab.application.run_control import RunControl
 from opencollab.bootstrap import build_session
 from opencollab.domain.agent import Agent
 from opencollab.domain.token_estimation import estimate_request_tokens, estimate_tokens
@@ -52,9 +53,9 @@ def _client(**kwargs):
     )
 
 
-def _session(client, env, tools=()):
+def _session(client, env, tools=(), *, run_control=None):
     return build_session(
-        env=env, llm=client, max_budget_tokens=4000,
+        env=env, llm=client, max_budget_tokens=4000, run_control=run_control,
         agent=Agent(
             name="worker", system_prompt="Answer directly.", provider="anthropic", model=_MODEL, tools=list(tools),
         ),
@@ -84,6 +85,7 @@ def _reply(request, usage, status=200, *, content=None, stop_reason="end_turn"):
         (_OMITTED, None, None, None, True),
         (None, None, None, None, True),
         ({}, None, None, None, True),
+        ({"input_tokens": 0, "output_tokens": 0}, None, None, None, True),
         ({key: value for key, value in _CACHED_USAGE.items() if key != "input_tokens"}, None, 3, 2, True),
         ({"cache_read_input_tokens": 200, "cache_creation_input_tokens": 12, "output_tokens": 3}, 212, 3, None, True),
         ({**_CACHED_USAGE, "input_tokens": "unavailable"}, None, 3, 2, True),
@@ -92,7 +94,8 @@ def _reply(request, usage, status=200, *, content=None, stop_reason="end_turn"):
         ({**_CACHED_USAGE, "output_tokens_details": {"thinking_tokens": "unavailable"}}, 31, 3, None, False),
     ],
     ids=[
-        "exact", "cache-only-input", "omitted", "null", "empty", "missing-uncached", "cache-floor", "invalid-input",
+        "exact", "cache-only-input", "omitted", "null", "empty", "zero-placeholder",
+        "missing-uncached", "cache-floor", "invalid-input",
         "fractional-output", "invalid-cache", "invalid-optional-thinking",
     ],
 )
@@ -135,12 +138,27 @@ async def test_session_accounts_successful_anthropic_reply(
         assert record["usage"]["cache_creation_tokens"] == 12
 
 
+async def test_anthropic_empty_reply_keeps_measured_zero_output(monkeypatch):
+    usage = {"input_tokens": 30, "output_tokens": 0}
+    install_sdk_transport(monkeypatch, "anthropic", lambda request: _reply(request, usage, content=[]))
+    async with _client(max_retries=0) as client:
+        response = await client.complete([{"role": "user", "content": "Check the available record."}])
+
+    assert response.content is None
+    assert response.usage.total_tokens == 30
+    assert response.usage.output_tokens == 0
+    assert response.usage.estimated is False
+
+
 async def test_anthropic_budget_fallback_counts_generated_tool_call_and_native_result(
     local_environment_factory, monkeypatch, tmp_path, usage_log,
 ):
     requests = []
     arguments = {"path": "sample.txt"}
-    (tmp_path / arguments["path"]).write_text("tool evidence\n")
+    (tmp_path / arguments["path"]).write_text(
+        "Previously reviewed physical item 42, supported by tool evidence.\n" * 30
+    )
+    baseline = "Keep the baseline record in the report."
 
     def handle(request):
         requests.append(json.loads(request.content))
@@ -153,11 +171,20 @@ async def test_anthropic_budget_fallback_counts_generated_tool_call_and_native_r
 
     install_sdk_transport(monkeypatch, "anthropic", handle)
     async with _client(max_retries=0) as client:
-        session = _session(client, local_environment_factory(str(tmp_path)), [FileReadTool()])
-        await session.add_user_message("Read sample.txt before answering.")
+        session = _session(
+            client, local_environment_factory(str(tmp_path)), [FileReadTool()],
+            run_control=RunControl(history_trigger_tokens=1300),
+        )
+        session.messages = [
+            {"role": "system", "content": "Answer directly."},
+            {"role": "user", "content": (baseline + " ") * 14},
+            {"role": "assistant", "content": "The baseline record is noted. " * 10},
+        ]
+        await session.add_user_message("Read sample.txt before answering. " * 11)
         assert await session.run_loop() == _ANSWER
 
     _, second = requests
+    assert baseline in json.dumps(second)
     tool_result, = (
         block
         for message in second["messages"] if isinstance(message["content"], list)

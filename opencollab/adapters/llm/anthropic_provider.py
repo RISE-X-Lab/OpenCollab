@@ -581,18 +581,24 @@ def _parse_usage(
     # Anthropic reports cache reads and writes separately from uncached input.
     input_tokens = (uncached_input or 0) + (cache_read or 0) + (cache_creation or 0)
     input_incomplete = uncached_input is None or cache_read is None or cache_creation is None
-    if input_incomplete and estimate_input is not None:
+    if estimate_input is not None and (input_incomplete or input_tokens == 0):
         input_tokens = max(input_tokens, estimate_input())
+        input_incomplete = True
     output_tokens = output or 0
-    if output is None and estimate_output is not None:
+    if estimate_output is not None and not output:
         output_tokens = max(estimate_output(), thinking_tokens or 0)
+        if output_tokens:
+            output = None
+    estimated = input_incomplete or output is None
     return Usage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cache_read_tokens=cache_read,
         cache_creation_tokens=cache_creation,
         reasoning_tokens=thinking_tokens,
-        estimated=input_incomplete or output is None,
+        estimated=estimated,
+        context_tokens_estimated=input_incomplete if estimated else None,
+        context_output_tokens_estimated=(output is None) if estimated else None,
         raw_usage=raw,
     )
 

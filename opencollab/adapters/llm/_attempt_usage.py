@@ -66,4 +66,5 @@ def _combine_attempt_usage(attempts: list[Usage | None]) -> Usage | None:
                                if known[-1].context_output_tokens is not None else known[-1].output_tokens),
         context_tokens_estimated=(known[-1].context_tokens_estimated
                                   if known[-1].context_tokens_estimated is not None else known[-1].estimated),
+        context_output_tokens_estimated=known[-1].context_output_tokens_estimated,
     )

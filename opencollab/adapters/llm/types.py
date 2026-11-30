@@ -42,6 +42,7 @@ class Usage:
     context_tokens_estimated: bool | None = None
     # Reported usage that cannot be assigned to an input or output counter.
     unallocated_tokens: int = 0
+    context_output_tokens_estimated: bool | None = None
 
     @property
     def total_tokens(self) -> int:
