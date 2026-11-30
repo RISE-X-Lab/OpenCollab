@@ -127,7 +127,8 @@ reported usage. Late provider success or error usage is charged once during
 owned draining, including after caller cancellation. Cancelled calls therefore
 need their final persisted usage and cleanup outcome when interpreting cost.
 Caller cancellation propagates as `asyncio.CancelledError` after owned shutdown.
-A run deadline produces a stopped result with `reason="timeout"`.
+A run deadline produces a stopped result with `reason="timeout"`. Saved workflow
+manifests record that reason as well.
 
 Run token totals include input, output, and reported usage whose split is
 unknown. Records identify the latter as `unallocated_tokens` and leave its cost

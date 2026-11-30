@@ -98,6 +98,7 @@ async def run_workflow(
     env: Any | None = None,
     source_root: str | None = None,
     deadline_monotonic: float | None = None,
+    deadline_expired: asyncio.Event | None = None,
     deadline_margin_seconds: float = 120.0,
     return_details: bool = False,
     format_output: Callable[[Any], Any] | None = None,
@@ -238,10 +239,11 @@ async def run_workflow(
             workflow_failure = exc
             output_format_failed = True
 
-    if cancellation is not None:
+    timed_out = deadline_expired is not None and deadline_expired.is_set()
+    if cancellation is not None or (timed_out and workflow_failure is None):
         terminal_status: Literal["completed", "stopped", "failed"] = "stopped"
-        terminal_reason = "cancelled"
-        failure_type = type(cancellation).__name__
+        terminal_reason = "timeout" if timed_out else "cancelled"
+        failure_type = type(cancellation).__name__ if cancellation is not None else None
     elif workflow_failure is not None:
         terminal_status = "failed"
         terminal_reason = "output_format_failed" if output_format_failed else "workflow_exception"

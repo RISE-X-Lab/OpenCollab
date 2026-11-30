@@ -116,6 +116,7 @@ async def run_workflow(
     if save_dir is not None and manifest_args is None:
         manifest_args = _snapshot_workflow_args(args)
     token = _WORKFLOW_ENV_OVERRIDE.set(env)
+    deadline_expired = asyncio.Event()
     terminal_result: WorkflowRuntimeResult | None = None
     cancelled_notes: tuple[str, ...] = ()
 
@@ -152,6 +153,7 @@ async def run_workflow(
                 env=env,
                 source_root=source_root,
                 deadline_monotonic=deadline_monotonic,
+                deadline_expired=deadline_expired,
                 deadline_margin_seconds=deadline_margin_seconds,
                 return_details=return_details,
                 format_output=format_output,
@@ -209,6 +211,7 @@ async def run_workflow(
         done, pending = await _wait_for_owner(owner, timeout=remaining)
         if not pending:
             return owner.result()
+        deadline_expired.set()
         deadline_cancellation = asyncio.CancelledError(
             "workflow wall-clock deadline expired"
         )

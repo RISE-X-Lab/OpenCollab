@@ -140,7 +140,9 @@ async def test_workflow_retains_ownership_while_an_isolated_agent_is_starting(
             assert not requests
         if stop in {"deadline", "caller"}:
             snapshot = json.loads(manifest.read_text())
-            assert (snapshot["status"], snapshot["reason"]) == ("stopped", "cancelled")
+            assert (snapshot["status"], snapshot["reason"]) == (
+                "stopped", "timeout" if stop == "deadline" else "cancelled",
+            )
             assert snapshot["sessions"] == snapshot["tokens_spent"] == 0
             assert snapshot["evidence_complete"] is False
         continue_setup.set()

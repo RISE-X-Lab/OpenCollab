@@ -684,7 +684,7 @@ async def test_workflow_timeout_is_a_stopped_result(tmp_path: Path) -> None:
     assert isinstance(result.error, TimeoutError)
     manifest = json.loads((artifacts / "workflow.json").read_text())
     assert manifest["status"] == "stopped"
-    assert manifest["reason"] == "cancelled"
+    assert manifest["reason"] == result.reason
     assert manifest["failure_type"] == "CancelledError"
     assert manifest["evidence_complete"] is True
 

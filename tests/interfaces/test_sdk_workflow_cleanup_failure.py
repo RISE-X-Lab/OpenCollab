@@ -208,7 +208,7 @@ async def test_workflow_cleanup_preserves_outcome_and_errors(tmp_path, monkeypat
     )
     expected = {
         "workflow_exception": ("failed", "workflow_exception", "ValueError"),
-        "deadline": ("stopped", "cancelled", "CancelledError"),
+        "deadline": ("stopped", "timeout", "CancelledError"),
         "completed": ("completed", None, None),
     }[outcome]
     operation = app.workflow(

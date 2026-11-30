@@ -74,8 +74,43 @@ async def test_workflow_deadline_keeps_only_output_returned_before_timeout(tmp_p
     assert result.tokens == manifest["tokens_spent"] == 7
     assert result.status == ("completed" if scene == "normal" else "stopped")
     assert result.reason == (None if scene == "normal" else "timeout")
+    assert (manifest["status"], manifest["reason"]) == (result.status, result.reason)
     if scene in {"normal", "during-close"}:
         assert result.output == {"measurement": "Verified subtotal"}
     else:
         assert body_returns == (["Only returned on cancellation"] if scene == "return-on-cancel" else [])
         assert result.output is None
+
+
+async def test_operator_cancellation_keeps_its_cause_in_saved_manifest(tmp_path):
+    started = asyncio.Event()
+    artifacts = tmp_path / "artifacts"
+    cancellation_args = []
+
+    async def pause(_ctx, _inputs):
+        started.set()
+        await asyncio.Event().wait()
+
+    async def run():
+        try:
+            await OpenCollab(tmp_path).workflow(pause, artifacts=artifacts, timeout=10, trace=False)
+        except asyncio.CancelledError as cancelled:
+            cancellation_args.append(cancelled.args)
+            raise
+
+    task = asyncio.create_task(run())
+    message = "workflow wall-clock deadline expired"
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel(message)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    manifest = json.loads((artifacts / "workflow.json").read_text())
+    assert cancellation_args == [(message,)]
+    assert (manifest["status"], manifest["reason"]) == ("stopped", "cancelled")
+    assert manifest["evidence_complete"] is True
