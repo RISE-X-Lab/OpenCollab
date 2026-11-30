@@ -448,13 +448,14 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
 
             if mirrored:
                 if is_symlink:
-                    pointer = sibling.readlink()
+                    pointer_text = os.readlink(sibling)
+                    pointer = Path(pointer_text)
                     if pointer.is_absolute():
                         preserve_pointer = not is_directory or not pointer.resolve().is_relative_to(physical_root)
                     else:
                         preserve_pointer = preserve_relative_pointer(sibling, destination, pointer)
                     if preserve_pointer:
-                        destination.symlink_to(pointer, target_is_directory=is_directory)
+                        destination.symlink_to(pointer_text, target_is_directory=is_directory)
                         return
                 elif not is_directory:
                     # Git and other readers distinguish regular files from symlinks.

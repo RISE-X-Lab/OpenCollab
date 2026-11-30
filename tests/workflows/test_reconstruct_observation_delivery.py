@@ -400,7 +400,7 @@ async def test_reconstruct_fallback_preserves_dependency_git_metadata(tmp_path, 
     rules = repository / "rules.txt"
     rules.write_text("5\n", encoding="utf-8")
     rules.chmod(0o755)
-    (repository / "current_rules.txt").symlink_to("rules.txt")
+    (repository / "current_rules.txt").symlink_to("./rules.txt")
     (workspace / "shared_rules.txt").write_text("2\n", encoding="utf-8")
     (repository / "shared_rules.txt").symlink_to("../shared_rules.txt")
     (repository / "external_rates.txt").symlink_to("../../external_rules/rates.txt")
@@ -465,7 +465,7 @@ if __name__ == "__main__":
         dependency = staged / repository.name
         assert git(dependency, "--no-optional-locks", "status", "--porcelain") == ""
         assert (dependency / "rules.txt").stat().st_mode & 0o777 == 0o755
-        assert (dependency / "current_rules.txt").readlink() == Path("rules.txt")
+        assert os.readlink(dependency / "current_rules.txt") == "./rules.txt"
         assert (dependency / "shared_rules.txt").readlink() == Path("../shared_rules.txt")
         assert (dependency / "external_rates.txt").readlink() == Path("../../external_rules/rates.txt")
         assert (dependency / "catalog").readlink() == external
