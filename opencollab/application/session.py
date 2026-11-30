@@ -1464,15 +1464,21 @@ class Session:
             return self._auto_save_subscriber.enqueue()
 
     async def _checkpoint_provider_retry_usage(self) -> bool:
+        return await self._checkpoint_autosave("provider retry usage")
+
+    async def _checkpoint_autosave(self, description: str, *, finish_on_cancel: bool = False) -> bool:
         subscriber = self._auto_save_subscriber
         if subscriber is None:
             return False
         with self._autosave_access(self._auto_save_path, settle=True, require_current=True):
             owner, result = subscriber.enqueue_with_result()
-        await asyncio.shield(owner)
+        if finish_on_cancel:
+            await await_owned_operation(owner, propagate_cancellation=True)
+        else:
+            await asyncio.shield(owner)
         outcome = result.result()
         if isinstance(outcome, Exception):
-            raise RuntimeError("provider retry usage could not be persisted") from outcome
+            raise RuntimeError(f"{description} could not be persisted") from outcome
         return outcome
 
     def _track_tool_results(self, completed_results: list[dict]) -> None:
@@ -1490,14 +1496,7 @@ class Session:
         if self._auto_save_path is None:
             return
         self._track_tool_results(completed_results)
-        subscriber = self._auto_save_subscriber
-        failures = subscriber.failure_count if subscriber is not None else 0
-        owner = self.enqueue_auto_save()
-        if owner is not None:
-            await await_owned_operation(owner, propagate_cancellation=True)
-            if subscriber.failure_count != failures:
-                raise RuntimeError("loop retry reservation could not be persisted") from subscriber.last_error
-        else:
+        if not await self._checkpoint_autosave("loop retry reservation", finish_on_cancel=True):
             await await_owned_operation(
                 asyncio.to_thread(self.save, self._auto_save_path), propagate_cancellation=True,
             )
