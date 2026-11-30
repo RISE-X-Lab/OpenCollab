@@ -20,7 +20,7 @@ def call(name, arguments):
 
 @pytest.mark.parametrize("scene", [
     "settled", "wait", "result-budget", "parent-cancel", "export-fails", "manifest-missing",
-    "failed-workflow-manifest-missing",
+    "failed-workflow-manifest-missing", "process-write-fails", "result-write-fails",
 ])
 async def test_authored_terminal_acknowledgement_references_persistent_artifacts(tmp_path, monkeypatch, scene):
     workspace = tmp_path / "workspace"
@@ -46,6 +46,8 @@ async def test_authored_terminal_acknowledgement_references_persistent_artifacts
     copying, release, cancelled, parent_admitted = [asyncio.Event() for _ in range(4)]
     seen = {}
     copy_artifact = authored_workflow._copy_artifact_to_host
+    write_text = Path.write_text
+    failed_write = {"process-write-fails": "process.json", "result-write-fails": "result.json"}.get(scene)
 
     async def copy(environment, source, target):
         if source.endswith("/workflow.json"):
@@ -58,6 +60,14 @@ async def test_authored_terminal_acknowledgement_references_persistent_artifacts
         await copy_artifact(environment, source, target)
 
     monkeypatch.setattr(authored_workflow, "_copy_artifact_to_host", copy)
+
+    if failed_write is not None:
+        def fail_artifact_write(path, *args, **kwargs):
+            if path.parent.parent == tmp_path / "artifacts" and path.name == failed_write:
+                raise OSError(errno.ENOSPC, f"cannot write {failed_write}")
+            return write_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", fail_artifact_write)
 
     class Parent:
         def __init__(self, **kwargs):
@@ -91,12 +101,12 @@ async def test_authored_terminal_acknowledgement_references_persistent_artifacts
                         except asyncio.CancelledError:
                             cancelled.set()
                             raise
-                    if scene == "settled":
+                    if scene == "settled" or failed_write is not None:
                         release.set()
                     wait = {"action": "wait", "id": seen["id"]}
                     if scene == "result-budget":
                         wait["action"] = "result"
-                    elif scene != "settled":
+                    elif scene != "settled" and failed_write is None:
                         wait["timeout"] = 0.01
                     action = call("manage_workflow", wait)
                 case 3:
@@ -154,6 +164,15 @@ async def test_authored_terminal_acknowledgement_references_persistent_artifacts
 
     first, settled = seen["first"], seen["settled"]
     assert first["id"] == settled["id"]
+    if failed_write is not None:
+        assert first == settled
+        assert settled["status"] == "failed" and settled["result"]["output"] is None
+        assert f"cannot write {failed_write}" in settled["result"]["reason"]
+        assert result.status == "failed" and result.tokens == 25
+        assert Path(settled["artifacts"]) == transient
+        recovered = json.loads((transient / "result.json").read_text())
+        assert recovered["output"] == {"status": "ready", "bytes": 17}
+        return
     if scene == "export-fails" or missing_manifest:
         assert first["status"] == "running" and first["result"] is None
         assert settled["status"] == "failed" and settled["result"]["output"] is None

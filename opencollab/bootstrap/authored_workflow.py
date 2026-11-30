@@ -436,11 +436,11 @@ class AuthoredWorkflowTool(Tool):
                             # The provisional list can name files the child never created.
                             if final_inventory:
                                 raise
-                    saved_artifacts = str(directory)
-                    terminal = replace(child, status=status, result=result, saved_artifacts=saved_artifacts)
+                    terminal = replace(child, status=status, result=result, saved_artifacts=str(directory))
                     (directory / "process.json").write_text(json.dumps(logs), encoding="utf-8")
                     (directory / "result.json").write_text(json.dumps(self._snapshot(terminal, include_result=True)),
                                                            encoding="utf-8")
+                    saved_artifacts = terminal.saved_artifacts
                 except Exception as exc:
                     status = "failed"
                     child.cleanup_error = exc
