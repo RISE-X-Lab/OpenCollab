@@ -179,7 +179,7 @@ async def test_cancelled_public_team_uses_resolved_grace_on_its_first_internal_c
     observed = []
     cleanup = Scheduler._cleanup_impl
 
-    async def block_turn(scheduler, aid, prompt):
+    async def block_turn(scheduler, aid, prompt, *, on_accepted=None):
         entered.set()
         await asyncio.Event().wait()
 
