@@ -406,6 +406,16 @@ async def test_reconstruct_fallback_preserves_dependency_git_metadata(tmp_path, 
     (repository / "external_rates.txt").symlink_to("../../external_rules/rates.txt")
     (repository / "catalog").symlink_to(external, target_is_directory=True)
     (repository / "published_rates.txt").symlink_to("../../current_catalog/../rates.txt")
+    workspace_release = workspace / "workspace_release"
+    (workspace_release / "edition").mkdir(parents=True)
+    (workspace_release / "rates.txt").write_text("1\n", encoding="utf-8")
+    (projects / "workspace_catalog").symlink_to(workspace_release / "edition", target_is_directory=True)
+    (repository / "workspace_rates.txt").symlink_to("../../workspace_catalog/../rates.txt")
+    package_release = repository / "releases"
+    (package_release / "edition").mkdir(parents=True)
+    (package_release / "rates.txt").write_text("1\n", encoding="utf-8")
+    (repository / "active_edition").symlink_to("releases/edition", target_is_directory=True)
+    (repository / "package_rates.txt").symlink_to("active_edition/../rates.txt")
     git(repository, "add", ".")
     git(repository, "commit", "-qm", "Record inventory rules")
     git(repository, "-c", "tag.gpgsign=false", "tag", "v1.2.3")
@@ -441,6 +451,7 @@ def solve(value):
     ).strip()
     adjustment = sum(int((repository / name).read_text()) for name in (
         "current_rules.txt", "shared_rules.txt", "external_rates.txt", "catalog/rates.txt", "published_rates.txt",
+        "workspace_rates.txt", "package_rates.txt",
     ))
     return [value + adjustment, tag]
 
@@ -459,11 +470,13 @@ if __name__ == "__main__":
         assert (dependency / "external_rates.txt").readlink() == Path("../../external_rules/rates.txt")
         assert (dependency / "catalog").readlink() == external
         assert (dependency / "published_rates.txt").readlink() == Path("../../current_catalog/../rates.txt")
+        assert (dependency / "workspace_rates.txt").readlink() == Path("../../workspace_catalog/../rates.txt")
+        assert (dependency / "package_rates.txt").readlink() == Path("active_edition/../rates.txt")
         return [{"ok": True, "output": output} for output in outputs]
 
     task = ReconstructionTask(
         input_type="integer", input_constraints="Any integer.", function_name="solve", workspace=workspace,
-        oracle=lambda value: [value + 10, "v1.2.3"], evaluate=evaluate, candidate_file=filename,
+        oracle=lambda value: [value + 12, "v1.2.3"], evaluate=evaluate, candidate_file=filename,
         random_inputs=lambda count, exclude: [1, 2], tools=builtin_tools("file_write"),
     )
     result = await OpenCollab(workspace, model="scripted-local-model").workflow(
@@ -474,7 +487,7 @@ if __name__ == "__main__":
     assert result.ok, result.reason
     assert result.output["promotions"] == 1
     assert git(repository, "--no-optional-locks", "status", "--porcelain") == ""
-    assert await execute(workspace / filename, [9], workspace, as_module=True) == [[19, "v1.2.3"]]
+    assert await execute(workspace / filename, [9], workspace, as_module=True) == [[21, "v1.2.3"]]
 
 
 @pytest.mark.parametrize("layout", ["repository", "worktree", "submodule", "nested-submodule"])

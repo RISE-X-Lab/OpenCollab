@@ -384,40 +384,55 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
         source_root, staged_root = source, staged
         filter_dependencies = parent != workspace
         dependency_base = directory / "dependencies"
-        # Keep ancestor positions for relative links that leave the workspace.
-        dependency_root = dependency_base.joinpath(*source_root.parts[1:])
         physical_root = source_root.resolve() if filter_dependencies else source_root
+
+        def dependency_path(path: Path) -> Path:
+            return dependency_base.joinpath(*path.parts[1:])
+
+        # Keep ancestor positions for relative links that leave the workspace.
+        dependency_root = dependency_path(physical_root)
         excluded = {directory, owner, archive_dir}
-        dependency_references: dict[Path, Path] = {}
+        dependency_directories: set[Path] = set()
+        dependency_references: dict[Path, tuple[Path, bool]] = {}
 
         def preserve_relative_pointer(sibling: Path, destination: Path, pointer: Path) -> bool:
-            referent = Path(os.path.abspath(sibling.parent / pointer))
-            alias = Path(os.path.abspath(destination.parent / pointer))
-            if alias != dependency_base.joinpath(*referent.parts[1:]):
+            cursor = physical_root / sibling.parent.relative_to(source_root)
+            if dependency_path(cursor) != destination.parent:
                 return False
 
-            # An external directory link can change how a later ".." is resolved.
-            for length in range(1, len(pointer.parts) + 1):
-                prefix = Path(*pointer.parts[:length])
-                intermediate = sibling.parent / prefix
-                logical = Path(os.path.abspath(intermediate))
-                if logical.is_relative_to(source_root) or not intermediate.is_symlink():
+            parents: set[Path] = set()
+            references: dict[Path, tuple[Path, bool]] = {}
+            for index, component in enumerate(pointer.parts):
+                if component == "..":
+                    if cursor.parent == cursor:
+                        return False
+                    cursor = cursor.parent
                     continue
-                try:
-                    target = intermediate.resolve(strict=True)
-                except (OSError, RuntimeError):
-                    continue
-                if not target.is_relative_to(physical_root):
-                    dependency_references[Path(os.path.abspath(destination.parent / prefix))] = target
-                    return True
+                cursor /= component
+                if cursor.is_symlink():
+                    alias = dependency_path(cursor)
+                    try:
+                        external_absolute = cursor.readlink().is_absolute()
+                        cursor = cursor.resolve(strict=True)
+                    except (OSError, RuntimeError):
+                        return True
+                    # An absolute external link already continues on the source filesystem.
+                    if external_absolute and not cursor.is_relative_to(physical_root):
+                        references[alias] = (cursor, cursor.is_dir())
+                        break
+                    references[alias] = (dependency_path(cursor), cursor.is_dir())
+                if index < len(pointer.parts) - 1 and cursor.is_dir():
+                    parents.add(dependency_path(cursor))
+            else:
+                if cursor.exists():
+                    target = (
+                        staged_root / cursor.relative_to(physical_root)
+                        if cursor.is_relative_to(physical_root) else cursor
+                    )
+                    references[dependency_path(cursor)] = (target, cursor.is_dir())
 
-            try:
-                target = (sibling.parent / pointer).resolve()
-            except (OSError, RuntimeError):
-                return True
-            dependency_references[alias] = (
-                staged_root / target.relative_to(physical_root) if target.is_relative_to(physical_root) else target
-            )
+            dependency_directories.update(parents)
+            dependency_references.update(references)
             return True
 
         def link_dependency(sibling: Path, destination: Path) -> None:
@@ -487,19 +502,24 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             if source != original:
                 staged.mkdir()
         shutil.copy(archive, staged)
-        if dependency_references:
+        if dependency_references or dependency_directories:
             temporary_root = directory.resolve()
-            for alias in sorted(dependency_references, key=lambda path: (len(path.parts), path)):
-                target = dependency_references[alias]
-                if alias.exists() or alias.is_symlink() or not (target.exists() or target.is_symlink()):
+            paths = dependency_directories | dependency_references.keys()
+            for alias in sorted(paths, key=lambda path: (len(path.parts), path)):
+                if alias.exists() or alias.is_symlink():
                     continue
                 try:
                     alias_parent = alias.parent.resolve()
                 except (OSError, RuntimeError):
                     continue
                 if alias_parent.is_relative_to(temporary_root):
-                    alias.parent.mkdir(parents=True, exist_ok=True)
-                    alias.symlink_to(os.path.relpath(target, start=alias_parent), target_is_directory=target.is_dir())
+                    reference = dependency_references.get(alias)
+                    if reference is None:
+                        alias.mkdir(parents=True, exist_ok=True)
+                    else:
+                        target, is_directory = reference
+                        alias.parent.mkdir(parents=True, exist_ok=True)
+                        alias.symlink_to(os.path.relpath(target, start=alias_parent), target_is_directory=is_directory)
         directory.chmod((parent.stat().st_mode & 0o777) | 0o700)
         yield parent / staged.relative_to(directory.parent)
     except BaseException as exc:
