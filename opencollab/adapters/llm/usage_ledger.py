@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -40,9 +41,10 @@ def _float_env(name: str, default: float) -> float:
     if value in (None, ""):
         return default
     try:
-        return float(value)
+        rate = float(value)
     except ValueError:
         return default
+    return rate if math.isfinite(rate) and rate >= 0 else default
 
 def pricing_for_model(model: str | None) -> dict[str, float | str]:
     glm_pricing = model_matches_family(model, "glm-5.2")
@@ -66,6 +68,8 @@ def pricing_for_model(model: str | None) -> dict[str, float | str]:
     }
 
 def usage_cost_usd(usage: Usage, model: str | None) -> float | None:
+    if getattr(usage, "unallocated_tokens", 0):
+        return None
     pricing = pricing_for_model(model)
     raw_cached = getattr(usage, "cache_read_tokens", 0)
     raw_cache_creation = getattr(usage, "cache_creation_tokens", 0)
@@ -163,6 +167,9 @@ def _usage_payload(usage: Usage, model: str | None) -> dict[str, Any]:
         "cost_usd": usage_cost_usd(usage, model),
         "pricing": pricing_for_model(model),
     }
+    unallocated = getattr(usage, "unallocated_tokens", 0)
+    if unallocated:
+        payload["unallocated_tokens"] = unallocated
     raw_usage = getattr(usage, "raw_usage", None)
     if raw_usage:
         payload["raw_usage"] = raw_usage

@@ -40,10 +40,12 @@ class Usage:
     context_tokens: int | None = None
     context_output_tokens: int | None = None
     context_tokens_estimated: bool | None = None
+    # Reported usage that cannot be assigned to an input or output counter.
+    unallocated_tokens: int = 0
 
     @property
     def total_tokens(self) -> int:
-        return self.input_tokens + self.output_tokens
+        return self.input_tokens + self.output_tokens + self.unallocated_tokens
 
 
 class _UsageOriginForReplace:

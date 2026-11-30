@@ -33,6 +33,7 @@ def _combine_attempt_usage(attempts: list[Usage | None]) -> Usage | None:
     return Usage(
         input_tokens=sum(usage.input_tokens for usage in known),
         output_tokens=sum(usage.output_tokens for usage in known),
+        unallocated_tokens=sum(getattr(usage, "unallocated_tokens", 0) for usage in known),
         cache_read_tokens=optional_total("cache_read_tokens"),
         cache_creation_tokens=optional_total("cache_creation_tokens"),
         reasoning_tokens=optional_total("reasoning_tokens"),

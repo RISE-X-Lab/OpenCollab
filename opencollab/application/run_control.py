@@ -170,9 +170,11 @@ class _SessionRunControlMixin:
 
     def _record_usage_event(self, usage: Any, total_tokens: int, *, purpose: str, late: bool = False,
                             error: BaseException | None = None) -> None:
+        unallocated = getattr(usage, "unallocated_tokens", 0)
         self._emit_run_event(
             "usage", total_tokens=total_tokens, input_tokens=usage.input_tokens,
-            output_tokens=total_tokens - usage.input_tokens, purpose=purpose, late=late,
+            output_tokens=total_tokens - usage.input_tokens - unallocated, purpose=purpose, late=late,
+            **({"unallocated_tokens": unallocated} if unallocated else {}),
             cache_read_tokens=getattr(usage, "cache_read_tokens", 0),
             cache_creation_tokens=getattr(usage, "cache_creation_tokens", 0),
             reasoning_tokens=getattr(usage, "reasoning_tokens", None),

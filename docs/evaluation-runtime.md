@@ -129,9 +129,10 @@ need their final persisted usage and cleanup outcome when interpreting cost.
 Caller cancellation propagates as `asyncio.CancelledError` after owned shutdown.
 A run deadline produces a stopped result with `reason="timeout"`.
 
-Run token totals add input and output. Cache read and cache creation counts are
-already included in input tokens, and reasoning counts follow the provider's
-output accounting. Provider usage records preserve raw counters and identify
+Run token totals include input, output, and reported usage whose split is
+unknown. Records identify the latter as `unallocated_tokens` and leave its cost
+unpriced. Cache read and cache creation counts are already included in input
+tokens, and reasoning counts follow the provider's output accounting. Provider usage records preserve raw counters and identify
 estimated usage. `OPENCOLLAB_API_USAGE_LOG` selects an optional append-only
 provider ledger, while enabled trajectories retain per-call usage. Existing
 lightweight tracers continue to work when they omit an optional flush method.

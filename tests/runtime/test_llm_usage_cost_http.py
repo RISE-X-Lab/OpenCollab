@@ -7,7 +7,7 @@ import json
 import pytest
 
 from opencollab.adapters.llm.client import LLMClient
-from tests.support.provider_sdk_http import http_response, install_sdk_transport
+from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 from tests.support.responses_provider_test_support import message_item
 
 
@@ -81,3 +81,35 @@ async def test_equal_input_and_creation_rates_price_sdk_usage(monkeypatch, tmp_p
     if protocol == "responses":
         assert response.usage.raw_usage == usage
         assert recorded["raw_usage"] == usage
+
+
+@pytest.mark.parametrize("rate", ["NaN", "1e400", "-Infinity", "-2.5", "0"])
+async def test_invalid_rate_keeps_usage_ledger_readable(monkeypatch, tmp_path, rate):
+    log_path = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(log_path))
+    monkeypatch.setenv("OPENCOLLAB_INPUT_USD_PER_MTOK", "2.5")
+    monkeypatch.setenv("OPENCOLLAB_CACHED_INPUT_USD_PER_MTOK", "1.25")
+    monkeypatch.setenv("OPENCOLLAB_OUTPUT_USD_PER_MTOK", rate)
+    monkeypatch.delenv("OPENCOLLAB_CACHE_CREATION_USD_PER_MTOK", raising=False)
+
+    def handle(request):
+        payload = completion_http_response(request, text="Report ready.", output_tokens=50).json()
+        payload["usage"].update(prompt_tokens=2000, total_tokens=2050)
+        payload["usage"]["prompt_tokens_details"] = {"cached_tokens": 1024}
+        return http_response(request, 200, json=payload)
+
+    def reject_constant(constant):
+        pytest.fail(f"invalid JSON constant in usage ledger: {constant}")
+
+    install_sdk_transport(monkeypatch, "openai", handle)
+    async with LLMClient(
+        model="gpt-4o", api_key="controlled-test",  # pragma: allowlist secret
+        base_url="https://example.invalid/v1", wire_protocol="chat_completions", max_retries=0,
+    ) as client:
+        result = await client.complete([{"role": "user", "content": "Reply briefly"}])
+
+    assert result.content == "Report ready."
+    record = json.loads(log_path.read_text(encoding="utf-8"), parse_constant=reject_constant)["usage"]
+    assert record["total_tokens"] == 2050
+    assert record["cost_usd"] == pytest.approx(0.00372)
+    assert record["pricing"]["output_usd_per_mtok"] == 0

@@ -24,6 +24,7 @@ from opencollab.adapters.llm.responses_errors import (
 from opencollab.adapters.llm.responses_provider import _wait_for_transport
 from opencollab.adapters.storage import SessionStore
 from opencollab.adapters.trace import Tracer
+from opencollab.application.run_control import RunControl
 from opencollab.application.session_run import GenerationTimeoutError
 from opencollab.application.structured_output import StructuredOutputTool
 from opencollab.bootstrap import build_session
@@ -411,6 +412,61 @@ async def test_partial_and_zero_failure_counts_use_only_reported_tokens(
     assert record["usage"]["raw_usage"] == reported
     assert record["usage"]["output_tokens"] == 0
     assert record["usage"]["estimated"] is ("output_tokens" not in reported)
+
+
+@pytest.mark.parametrize(("mode", "reported", "counts"), [
+    ("answer", {"input_tokens": 30, "total_tokens": 37}, (30, 7, 0)),
+    ("answer", {"total_tokens": 37}, (0, 0, 37)),
+    ("failure", {"input_tokens": 30, "total_tokens": 37}, (30, 7, 0)),
+    ("failure", {"output_tokens": 7, "total_tokens": 37}, (30, 7, 0)),
+    ("failure", {"total_tokens": 37}, (0, 0, 37)),
+    ("retry", {"total_tokens": 37}, (30, 7, 37)),
+])
+async def test_reported_total_survives_partial_usage(
+    local_environment_factory, local_responses_server, usage_log, tmp_path, mode, reported, counts,
+):
+    inputs, outputs, unallocated = counts
+    expected_total = sum(counts)
+    specs = [{"kind": "answer" if mode == "answer" else "failed", "usage": reported}]
+    if mode == "retry":
+        specs.append({})
+    base_url, requests = local_responses_server(specs)
+    events = []
+    snapshot_path = tmp_path / "session.json"
+    async with _client("gpt-4o", base_url, retries=int(mode == "retry")) as client:
+        session = build_session(
+            env=local_environment_factory(), agent=_agent(), llm=client,
+            auto_save_path=str(snapshot_path), run_control=RunControl(on_event=events.append),
+        )
+        try:
+            await session.add_user_message("Give a short answer")
+            if mode == "failure":
+                with pytest.raises(ResponsesProtocolError):
+                    await session.run_loop()
+            else:
+                assert await session.run_loop() == "ok"
+            assert session.used_tokens == expected_total
+            if mode == "answer":
+                assert session.state.context_tokens > 0
+        finally:
+            await session.aclose()
+
+    assert len(requests) == len(specs)
+    saved = OpenCollab.read_session_snapshot(snapshot_path)
+    assert saved["session_state"]["used_tokens"] == expected_total
+    usage = _records(usage_log)[0]["usage"]
+    event, = [entry.data for entry in events if entry.type == "usage"]
+    for data in (usage, event):
+        assert data["total_tokens"] == expected_total
+        assert data["input_tokens"] == inputs
+        assert data["output_tokens"] == outputs
+        assert data.get("unallocated_tokens", 0) == unallocated
+        assert data["estimated"] is bool(unallocated)
+    if unallocated:
+        assert usage["cost_usd"] is None
+    raw_usage = {"attempts": [reported, KNOWN_USAGE]} if mode == "retry" else reported
+    assert usage["raw_usage"] == raw_usage
+
 
 @pytest.mark.parametrize("failed_summary", [False, True])
 async def test_summary_attempts_and_answer_are_each_charged_once(
