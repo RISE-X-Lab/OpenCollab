@@ -20,7 +20,7 @@ def _prompt(messages):
     return content if isinstance(content, str) else "".join(part["text"] for part in content)
 
 
-def _completion(request, body, protocol, content, reasoning, finish_reason, inputs, outputs):
+def _completion(request, body, protocol, content, reasoning, finish_reason, inputs, outputs, *, phase=None):
     total = inputs + outputs
     if protocol == "anthropic":
         blocks = [{"type": "text", "text": content}] if content else []
@@ -35,6 +35,8 @@ def _completion(request, body, protocol, content, reasoning, finish_reason, inpu
     if protocol == "responses":
         assert body["stream"]
         items = [message_item(content)] if content else []
+        if items and phase is not None:
+            items[0]["phase"] = phase
         if reasoning:
             items.append({"type": "reasoning", "id": "rs_replay", "summary": [
                 {"type": "summary_text", "text": reasoning},
@@ -99,6 +101,8 @@ async def _wait(event):
         ("chat", "filtered", 100, [10, 128], "stopped", "", [6000, 5994]),
         ("chat_sse", "reasoning", 100, [32, 128], "stopped", "Useful partial", [6000, 6096]),
         ("responses", "reasoning", 100, [32, 128], "stopped", "Useful partial", [6000, 6096]),
+        ("responses", "commentary_to_final", 100, [32, 128], "completed", "Review complete", [6000, 6014]),
+        ("responses", "answer_to_commentary", 100, [32, 128], "stopped", "Useful partial", [6000, 6096]),
         ("anthropic", "reasoning", 100, [32, 128], "stopped", "Useful partial", [6000, 6096]),
         ("anthropic", "decoded_context", 100, [32, 128], "stopped", "Useful partial", [6000, 5980]),
         ("anthropic", "decoded_context_extension", 100, [32, 128], "stopped", "Useful partial with counts",
@@ -174,6 +178,7 @@ async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
         limit = body[output_field]
         finish_reason = "stop"
         reasoning = None
+        phase = None
         if label == "prepare":
             preparing.set()
             await _wait(finish_prepare)
@@ -194,6 +199,8 @@ async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
                     content = None
                 if outcome == "decoded_context_after_reasoning":
                     reasoning = REASONING
+                if outcome == "commentary_to_final":
+                    phase = "commentary"
             elif outcome in {"busy", "invalid"}:
                 code = 503 if outcome == "busy" else 400
                 return http_response(request, code, json={"error": {"message": f"Offline replay {outcome}"}})
@@ -243,6 +250,10 @@ async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
                 finish_reason = "length"
                 content, inputs, outputs = "More useful partial", review_inputs, limit
                 reasoning = content
+            elif outcome == "answer_to_commentary":
+                finish_reason = "length"
+                content, inputs, outputs = "Continuing my review of the inventory.", review_inputs, limit
+                phase = "commentary"
             elif outcome in {"shorter_divergent", "longer_divergent"}:
                 finish_reason = "length"
                 content = "The" if outcome == "shorter_divergent" else "Report issues in the contribution guide."
@@ -250,7 +261,7 @@ async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
                 reasoning = "I will review the materials before reporting the remaining issues."
             else:
                 content, inputs, outputs = "Review complete", 5990, 24
-        return _completion(request, body, protocol, content, reasoning, finish_reason, inputs, outputs)
+        return _completion(request, body, protocol, content, reasoning, finish_reason, inputs, outputs, phase=phase)
 
     async def workflow(ctx, _inputs):
         async def review():
@@ -324,7 +335,9 @@ async def test_budget_replay_preserves_first_partial_when_it_cannot_improve(
         outcome in output_parameter_errors
         or outcome.startswith(("reasoning", "decoded_context"))
         or outcome.endswith("prefix")
-        or outcome in {"complete", "shorter_divergent", "longer_divergent"}
+        or outcome in {
+            "complete", "shorter_divergent", "longer_divergent", "commentary_to_final", "answer_to_commentary",
+        }
     ):
         assert assistant_history == ([output] if output is not None else [])
         ledger_rows = [json.loads(line) for line in ledger.read_text().splitlines()]

@@ -646,14 +646,21 @@ def _parse_stream(
         ]
         state.output_items.append(synthetic_item)
         content = None
+    commentary = "".join(commentary_parts)
     usage = parse_responses_usage(
         state.completed_response,
         messages,
-        "".join(commentary_parts) + (content or ""),
+        commentary + (content or ""),
         tool_calls,
         tools,
         reasoning=reasoning,
     )
+    content_from_commentary = (
+        finish_reason == "max_tokens" and forced_text_tool is None and not tool_calls
+        and not (content or "").strip() and bool(commentary.strip())
+    )
+    if content_from_commentary:
+        content = commentary
     content, content_from_reasoning = rescue_empty_turn(content, tool_calls, reasoning)
     if not content and not tool_calls and finish_reason != "max_tokens":
         raise ResponsesEmptyOutputError("response.completed contained no message or function call")
@@ -664,6 +671,7 @@ def _parse_stream(
         finish_reason=("tool_calls" if tool_calls and finish_reason == "stop" else finish_reason),
         reasoning=reasoning,
         content_from_reasoning=content_from_reasoning,
+        content_from_commentary=content_from_commentary,
         provider_items=state.output_items,
         provider_model=actual_model,
     )

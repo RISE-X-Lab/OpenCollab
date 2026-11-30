@@ -903,9 +903,10 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         if remaining is None or max_output_tokens >= configured:
             return response
         original_text = response.content.strip() if isinstance(response.content, str) else ""
-        visible_partial = bool(original_text) and not getattr(response, "content_from_reasoning", False)
-        # Keep shared capacity available for later roles once this one has text to deliver.
-        replay_room = remaining if visible_partial else remaining + recovery.available()
+        user_text = bool(original_text) and not getattr(response, "content_from_reasoning", False)
+        partial_answer = user_text and not getattr(response, "content_from_commentary", False)
+        # Keep shared capacity available for later roles once this one has an answer to deliver.
+        replay_room = remaining if partial_answer else remaining + recovery.available()
         retry_limit = min(configured, replay_room - reserved)
         if retry_limit <= max_output_tokens or retry_limit < minimum:
             return response
@@ -913,13 +914,13 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         if missing > 0 and not self._claim_request_budget(missing, missing):
             return response
         retry_started = time.monotonic()
-        if visible_partial:
+        if user_text:
             self._budget_replay_partial = (first_reply_at, response.content)
         try:
             self._raise_if_run_cancelled()
             replacement = await self._invoke_llm(
                 messages=messages, tools=tools, max_output_tokens=retry_limit,
-                required_output_tokens=retry_limit, allow_budget_recovery=not visible_partial, **kwargs,
+                required_output_tokens=retry_limit, allow_budget_recovery=not partial_answer, **kwargs,
             )
         except BaseException as exc:
             if not isinstance(exc, asyncio.CancelledError):
@@ -945,8 +946,10 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         self._budget_replay_partial = None
         replacement_text = replacement.content.strip() if isinstance(replacement.content, str) else ""
         replacement_has_text = bool(replacement_text)
-        if visible_partial:
+        if user_text:
             replacement_has_text = replacement_has_text and not getattr(replacement, "content_from_reasoning", False)
+        if partial_answer:
+            replacement_has_text = replacement_has_text and not getattr(replacement, "content_from_commentary", False)
             if replacement.finish_reason == _CONTEXT_WINDOW_LIMIT_REASON:
                 replacement_has_text = replacement_has_text and (
                     len(replacement_text) > len(original_text) and replacement_text.startswith(original_text)

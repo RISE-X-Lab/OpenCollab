@@ -98,6 +98,7 @@ class LLMResponse:
     # ``None`` identifies responses built outside the client.
     transport_timing: dict[str, Any] | None = None
     content_from_reasoning: bool = False
+    content_from_commentary: bool = False
 
 def to_plain_data(value: Any) -> Any:
     """Convert SDK model objects into JSON-compatible Python values."""

@@ -1,18 +1,29 @@
 """Provider output limits preserve terminal status and reported consumption."""
 
+import json
+
 import pytest
 
+from opencollab import OpenCollab
 from opencollab.adapters.llm.responses_provider import _consume_stream, _parse_stream
+from opencollab.bootstrap import build_session, load_session
+from opencollab.domain.agent import Agent
+from opencollab.domain.session import SessionPhase
 from tests.support.environment_test_support import local_environment_factory as local_environment_factory
-from tests.support.responses_provider_test_support import FakeStream, completed_response, function_item, ns
+from tests.support.provider_sdk_http import http_response, install_sdk_transport
+from tests.support.responses_provider_test_support import (
+    FakeStream,
+    completed_response,
+    function_item,
+    message_item,
+    ns,
+)
 
 
 @pytest.mark.parametrize("streamed, emit_done", [(False, False), (True, False), (True, True)])
 @pytest.mark.asyncio
 async def test_output_limit_keeps_usage_without_executing_partial_tool(local_environment_factory, streamed, emit_done):
     from opencollab.adapters.llm.responses_provider import parse_responses_response
-    from opencollab.bootstrap import build_session
-    from opencollab.domain.session import SessionPhase
     from tests.support.session_characterization_test_support import FakeAgent, FakeLLMClient
 
     item = {**function_item("partial", "file_write", '{"path":'), "status": "incomplete"}
@@ -44,8 +55,6 @@ async def test_output_limit_keeps_usage_without_executing_partial_tool(local_env
 @pytest.mark.asyncio
 async def test_hidden_reasoning_output_limit_returns_once_with_reported_usage(local_environment_factory, encrypted):
     from opencollab.adapters.llm.responses_provider import complete_responses
-    from opencollab.bootstrap import build_session
-    from opencollab.domain.session import SessionPhase
     from tests.support.session_characterization_test_support import FakeAgent, FakeLLMClient
 
     item = {"type": "reasoning", "id": "rs_hidden", "summary": []}
@@ -95,3 +104,87 @@ def test_completed_hidden_reasoning_remains_empty_output():
             completed_response(output=[{"type": "reasoning", "id": "rs_1", "summary": []}]),
             [{"role": "user", "content": "think"}], expected_model="gpt-fake",
         )
+
+@pytest.mark.parametrize(("model", "streamed"), [("gpt-5.3-codex", True), ("o1-pro", False)])
+@pytest.mark.parametrize("final_text", [None, "The verified count was 42. The next yard"])
+async def test_resuming_a_truncated_response_preserves_emitted_text(
+    tmp_path, monkeypatch, local_environment_factory, model, streamed, final_text,
+):
+    usage_log = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage_log))
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    commentary = "I counted 42 crates in the west yard."
+    answer = "I verified the west-yard count."
+    first_request = "Measure shipments."
+    followup = "What did you verify?"
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        initial = len(requests) == 1
+        if initial:
+            items = [{**message_item(commentary), "id": "msg_progress", "phase": "commentary"}]
+            if final_text is not None:
+                items.append({**message_item(final_text), "phase": "final_answer", "status": "incomplete"})
+        else:
+            items = [{**message_item(answer), "phase": "final_answer"}]
+        status = "incomplete" if initial else "completed"
+        output_tokens = 30 if initial else 6
+        response = {
+            "id": f"resp_{len(requests)}", "object": "response", "status": status, "model": model,
+            "output": items, "error": None,
+            "incomplete_details": {"reason": "max_output_tokens"} if initial else None,
+            "usage": {"input_tokens": 120, "output_tokens": output_tokens, "total_tokens": 120 + output_tokens},
+        }
+        if not body["stream"]:
+            return http_response(request, 200, json=response)
+        events = [
+            {"type": "response.output_item.done", "output_index": index, "item": item}
+            for index, item in enumerate(items)
+        ]
+        events.append({"type": f"response.{status}", "response": response})
+        payload = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        return http_response(request, 200, headers={"content-type": "text/event-stream"}, text=payload)
+
+    install_sdk_transport(monkeypatch, "openai", handler)
+    env = local_environment_factory(str(tmp_path))
+    agent = Agent(
+        name="inventory", system_prompt="Check shipments.", provider="openai", model=model,
+        wire_protocol="responses", api_key=tmp_path.name, base_url="https://fixture.invalid/v1",
+        max_tokens_per_step=30,
+    )
+    checkpoint = tmp_path / "truncated.json"
+    partial = final_text or commentary
+    session = build_session(agent=agent, env=env)
+    try:
+        await session.add_user_message(first_request)
+        assert await session.run_loop() == partial
+        assert session.phase is SessionPhase.STOPPED
+        assert session.used_tokens == 150
+        session.save(str(checkpoint))
+    finally:
+        await session.aclose()
+
+    state = OpenCollab.read_session_snapshot(checkpoint)["session_state"]
+    assert state["terminal_reason"] == "output truncated: provider reached its generation limit"
+    assert state["used_tokens"] == 150
+    resumed = load_session(str(checkpoint), agent, env=env)
+    try:
+        await resumed.add_user_message(followup)
+        assert await resumed.run_loop() == answer
+        assert resumed.phase is SessionPhase.DONE
+        assert resumed.used_tokens == 276
+    finally:
+        await resumed.aclose()
+
+    first, later = requests
+    assert first["stream"] is later["stream"] is streamed
+    assert first["max_output_tokens"] == later["max_output_tokens"] == 30
+    assert later["input"] == [
+        {"role": "user", "content": first_request},
+        {"role": "assistant", "content": partial},
+        {"role": "user", "content": followup},
+    ]
+    assert [json.loads(line)["usage"]["total_tokens"] for line in usage_log.read_text().splitlines()] == [150, 126]
