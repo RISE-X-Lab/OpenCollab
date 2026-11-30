@@ -14,7 +14,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from opencollab.application._session_run_shared import _FILTERED_OUTPUT_REASON, _TRUNCATED_OUTPUT_REASON
-from opencollab.application.async_timeout import await_owned_operation
+from opencollab.application.async_timeout import await_owned_operation, consume_task_result
 from opencollab.application.autosave import AutoSaveSubscriber
 from opencollab.application.event_bus import EventBus
 from opencollab.application.exception_notes import add_exception_note
@@ -175,6 +175,7 @@ class Session:
         self._autosave_writer: Callable[[], None] | None = None
         self._autosave_writer_references = 0
         self._autosave_acquisition: asyncio.Task[None] | None = None
+        self._background_autosave_acquisition: asyncio.Task[None] | None = None
         self._run_cleanup_loop: asyncio.AbstractEventLoop | None = None
         self._auto_save_checkpoint_lock = threading.RLock()
         self._auto_save_pending_checkpoints: set[int] = set()
@@ -1466,6 +1467,28 @@ class Session:
             return self._auto_save_subscriber.enqueue(after=self._autosave_acquisition)
         with self._autosave_access(self._auto_save_path, settle=True, require_current=True):
             return self._auto_save_subscriber.enqueue()
+
+    def enqueue_background_auto_save(self) -> asyncio.Task[None] | None:
+        """Queue a save with writer admission handled in the background."""
+        subscriber = self._auto_save_subscriber
+        if subscriber is None:
+            return None
+        if self._autosave_acquisition is not None:
+            return subscriber.enqueue(after=self._autosave_acquisition)
+        path = self._auto_save_path
+        if not path or not isinstance(self.store, AutosaveOwnershipStorePort):
+            return subscriber.enqueue()
+        admission = self._background_autosave_acquisition
+        if admission is None or admission.done():
+            access = self._autosave_access(path, settle=True, require_current=True)
+
+            async def admit() -> None:
+                await await_owned_operation(asyncio.to_thread(access.__enter__))
+                access.__exit__(None, None, None)
+
+            admission = self._background_autosave_acquisition = asyncio.create_task(admit())
+            admission.add_done_callback(consume_task_result)
+        return subscriber.enqueue(after=admission)
 
     async def _checkpoint_provider_retry_usage(self) -> bool:
         return await self._checkpoint_autosave("provider retry usage")

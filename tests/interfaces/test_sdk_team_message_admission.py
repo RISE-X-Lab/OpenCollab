@@ -1,5 +1,6 @@
 import asyncio
 import json
+import subprocess
 import threading
 
 import pytest
@@ -11,11 +12,24 @@ from opencollab.bootstrap import build_runtime_context, build_scheduler
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 
 
-@pytest.mark.parametrize("interrupt", [False, True], ids=["complete", "interrupt-and-continue"])
-async def test_team_message_ack_does_not_wait_for_recipient_journal(tmp_path, monkeypatch, interrupt):
+@pytest.mark.parametrize(
+    ("interrupt", "recipient_idle"),
+    [(False, False), (True, False), (False, True)],
+    ids=["complete", "interrupt-and-continue", "idle-recipient"],
+)
+async def test_recipient_autosave_keeps_team_message_delivery_responsive(
+    tmp_path, monkeypatch, interrupt, recipient_idle,
+):
     monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
     monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
     monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    if recipient_idle:
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Tests", "-c", "user.email=tests@example.invalid",
+             "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Create a table workspace"],
+            cwd=tmp_path, check=True, capture_output=True,
+        )
     team = tmp_path / "team.yaml"
     team.write_text(
         "entry: lead\nroles:\n"
@@ -31,6 +45,7 @@ async def test_team_message_ack_does_not_wait_for_recipient_journal(tmp_path, mo
     release_journal = threading.Event()
     journal_released = threading.Event()
     received_before_journal_release = []
+    responsive = []
     leads = []
     notices = []
     update = "The verified table has 17 rows."
@@ -81,6 +96,20 @@ async def test_team_message_ack_does_not_wait_for_recipient_journal(tmp_path, mo
     )
     await scheduler.ensure_team_prebuilt()
 
+    if recipient_idle:
+        recipient = scheduler.lead_session
+        queue_pending = recipient.state.queue_pending_user_message
+
+        def observe_event_loop():
+            responsive.append(not journal_released.is_set())
+            release_journal.set()
+
+        def queue_and_probe(message):
+            queue_pending(message)
+            asyncio.get_running_loop().call_soon(observe_event_loop)
+
+        monkeypatch.setattr(recipient.state, "queue_pending_user_message", queue_and_probe)
+
     def hold_journal():
         with _journal_operation_lock(scheduler.lead_session.auto_save_path):
             journal_locked.set()
@@ -98,8 +127,11 @@ async def test_team_message_ack_does_not_wait_for_recipient_journal(tmp_path, mo
             while 0 not in scheduler._message_delivery_tasks and not leads:
                 await asyncio.sleep(0)
 
-        lead = asyncio.create_task(scheduler.run("Summarize the current table.", cancel_event=cancel_turn))
-        await asyncio.wait_for(wait_for_lead_admission(), 3)
+        if recipient_idle:
+            assert scheduler.lead_session.phase.value == "idle"
+        else:
+            lead = asyncio.create_task(scheduler.run("Summarize the current table.", cancel_event=cancel_turn))
+            await asyncio.wait_for(wait_for_lead_admission(), 3)
         send_update.set()
         if interrupt:
             with pytest.raises(SchedulerTurnError, match="interrupted by user"):
@@ -115,8 +147,10 @@ async def test_team_message_ack_does_not_wait_for_recipient_journal(tmp_path, mo
 
             leads.clear()
             await asyncio.wait_for(scheduler.run("Summarize the next table."), 5)
-        else:
+        elif lead is not None:
             await asyncio.wait_for(asyncio.gather(lead, analyst), 5)
+        else:
+            assert await asyncio.wait_for(analyst, 5) == "Update sent."
     finally:
         release_journal.set()
         if holder is not None:
@@ -124,8 +158,10 @@ async def test_team_message_ack_does_not_wait_for_recipient_journal(tmp_path, mo
         await scheduler.cleanup()
         await asyncio.gather(*(task for task in (lead, analyst) if task is not None), return_exceptions=True)
 
-    assert len(leads) == 2
-    if interrupt:
+    assert len(leads) == (1 if recipient_idle else 2)
+    if recipient_idle:
+        assert update in leads[0]
+    elif interrupt:
         assert update in leads[0]
         assert "Summarize the next table." in leads[1]
     else:
@@ -134,7 +170,8 @@ async def test_team_message_ack_does_not_wait_for_recipient_journal(tmp_path, mo
     saved = OpenCollab.read_session_snapshot(scheduler.lead_session.auto_save_path)
     assert sum(update in row.get("content", "") for row in saved["messages"]) == 1
     assert not saved.get("pending_messages")
-    assert received_before_journal_release == [True]
+    assert responsive == ([True] if recipient_idle else [])
+    assert received_before_journal_release == [not recipient_idle]
     assert len(notices) == int(interrupt)
     if notices:
         assert "interrupted by user" in notices[0]

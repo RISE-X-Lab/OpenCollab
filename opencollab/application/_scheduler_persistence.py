@@ -63,7 +63,9 @@ class SchedulerPersistenceMixin:
         save_path = getattr(session, "auto_save_path", None)
         if not save_path:
             return None
-        enqueue = getattr(session, "enqueue_auto_save", None)
+        enqueue = getattr(session, "enqueue_background_auto_save", None)
+        if not callable(enqueue):
+            enqueue = getattr(session, "enqueue_auto_save", None)
         try:
             if callable(enqueue):
                 return enqueue()
