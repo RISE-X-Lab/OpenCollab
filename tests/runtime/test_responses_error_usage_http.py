@@ -558,24 +558,36 @@ async def _drain(session):
         await asyncio.gather(*session.pending_cleanup_tasks, return_exceptions=True)
         await asyncio.sleep(0)
 
-@pytest.mark.parametrize(("summary", "retry_budget", "known_usage"), [
-    (False, 0.0, True),
-    (False, 30.0, True),
-    (True, 0.0, True),
-    (True, 30.0, True),
-    (False, 0.0, False),
-], ids=["answer", "answer-shared-time", "summary", "summary-shared-time", "unreported"])
+@pytest.mark.parametrize(("summary", "retry_budget", "known_usage", "checkpoint_seconds"), [
+    pytest.param(False, 0.0, True, 0.0, id="answer"),
+    pytest.param(False, 30.0, True, 0.0, id="answer-shared-time"),
+    pytest.param(True, 0.0, True, 0.0, id="summary"),
+    pytest.param(True, 30.0, True, 0.0, id="summary-shared-time"),
+    pytest.param(False, 0.0, False, 0.0, id="unreported"),
+    pytest.param(False, 0.0, True, 0.75, id="checkpoint-within-cooldown"),
+    pytest.param(False, 30.0, True, 1.25, id="checkpoint-outlasts-cooldown"),
+])
 async def test_settled_attempt_usage_is_saved_before_retry(
-    monkeypatch, tmp_path, usage_log, local_environment_factory, summary, retry_budget, known_usage,
+    monkeypatch, tmp_path, usage_log, local_environment_factory, summary, retry_budget, known_usage, checkpoint_seconds,
 ):
     sleeping, release = asyncio.Event(), asyncio.Event()
-    requests = []
+    clock = SimpleNamespace(now=0.0)
+    requests, waits = [], []
+    append = SessionStore.append_snapshot_delta
+
+    def checkpoint(store, path, **kwargs):
+        append(store, path, **kwargs)
+        if kwargs["meta"]["session_state"]["used_tokens"] == 287 and not waits:
+            clock.now += checkpoint_seconds
 
     async def sleep(delay):
-        assert delay == 1.0
+        waits.append(delay)
+        clock.now += delay
         sleeping.set()
         await release.wait()
 
+    monkeypatch.setattr(SessionStore, "append_snapshot_delta", checkpoint)
+    monkeypatch.setattr(retry, "time", SimpleNamespace(monotonic=lambda: clock.now))
     monkeypatch.setattr(retry, "asyncio", SimpleNamespace(sleep=sleep))
     monkeypatch.setattr(retry, "extract_retry_after_seconds", lambda _error: 1.0)
 
@@ -614,6 +626,8 @@ async def test_settled_attempt_usage_is_saved_before_retry(
             assert requests == (["summary"] if summary else ["answer"])
             assert session.used_tokens == snapshot["session_state"]["used_tokens"] == (287 if known_usage else 250)
             assert snapshot["_autosave_sequence"] == initial_sequence + (1 if known_usage else 0)
+            assert waits == [max(0.0, 1.0 - checkpoint_seconds)]
+            assert clock.now == max(1.0, checkpoint_seconds)
         finally:
             release.set()
             answer = await turn

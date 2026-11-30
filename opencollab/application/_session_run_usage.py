@@ -27,15 +27,17 @@ def _own_native_usage() -> Iterator[_UsageOrigin | None]:
         _native_usage_owner.reset(token)
 
 
-async def _save_native_retry_usage() -> None:
+async def _save_native_retry_usage() -> bool:
     owner = _native_usage_owner.get()
     if owner is None or owner.retry_usage_save is None:
-        return
+        return False
     save = owner.retry_usage_save
     owner.retry_usage_save = None
     checkpoint = save()
-    if checkpoint is not None:
-        await asyncio.shield(checkpoint)
+    if checkpoint is None:
+        return False
+    await asyncio.shield(checkpoint)
+    return True
 
 
 def _observe_native_usage(usage: Any, error: BaseException | None, response: Any) -> None:

@@ -80,6 +80,12 @@ RETRY_JITTER_MAX_SECONDS = 0.25
 MAX_RETRY_AFTER_SECONDS = 300.0
 MAX_EXPONENTIAL_RETRY_DELAY_SECONDS = 60.0
 
+async def _wait_for_backoff(delay: float, started: float) -> None:
+    # A usage checkpoint can settle during the provider's cooldown.
+    if await _save_native_retry_usage():
+        delay = max(0.0, delay - (time.monotonic() - started))
+    await asyncio.sleep(delay)
+
 @dataclass
 class RetryTimeBudget:
     """Shared retry-only time allowance for one agent or workflow run."""
@@ -111,13 +117,11 @@ class RetryTimeBudget:
     async def _wait_for_retry(self, delay: float) -> bool:
         if delay > self.remaining_seconds or not self.consume(delay):
             return False
-        started = None
+        started = time.monotonic()
         try:
-            await _save_native_retry_usage()
-            started = time.monotonic()
-            await asyncio.sleep(delay)
+            await _wait_for_backoff(delay, started)
         except BaseException:
-            elapsed = 0.0 if started is None else max(0.0, time.monotonic() - started)
+            elapsed = max(0.0, time.monotonic() - started)
             self._balance_seconds += max(0.0, delay - elapsed)
             raise
         return True
@@ -193,8 +197,7 @@ async def with_retry(
             )
             delay = max(0.0, base + random.uniform(0.0, RETRY_JITTER_MAX_SECONDS))
             if retry_time_budget is None:
-                await _save_native_retry_usage()
-                await asyncio.sleep(delay)
+                await _wait_for_backoff(delay, time.monotonic())
             elif not await retry_time_budget._wait_for_retry(delay):
                 raise
             attempt += 1
