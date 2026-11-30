@@ -573,7 +573,10 @@ class SchedulerTeamMixin:
             result += f"\n\n[Completed coder aid={aid}; adopt_agent can apply these changes]"
         recovery = ""
         if diff and aid == 0 and self.preserve_entry_changes:
-            self.entry_patch_path = await self._preserve_adoption_candidate(aid, diff)
+            async def publish_entry_patch() -> None:
+                self.entry_patch_path = await self._preserve_adoption_candidate(aid, diff)
+
+            await await_owned_operation(publish_entry_patch(), propagate_cancellation=True)
             recovery = f"\n\n[Entry changes saved at {self.entry_patch_path}]"
         if aid is not None:
             await self._trace_worktree_changes(aid, role, env, diff=diff)

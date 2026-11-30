@@ -14,8 +14,10 @@ from tests.support.provider_sdk_http import completion_http_response, http_respo
 from tests.support.worktree_delivery_support import make_repo
 
 
-@pytest.mark.parametrize('outcome', ['completed', 'deadline', 'caller'])
-async def test_isolated_team_publishes_entry_patch_before_observational_trace(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize(('outcome', 'pause'), [
+    ('completed', 'trace'), ('deadline', 'trace'), ('caller', 'trace'), ('caller', 'publication'),
+])
+async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, monkeypatch, outcome, pause):
     source = make_repo(tmp_path / 'source')
     artifacts = tmp_path / 'artifacts'
     ledger = tmp_path / 'usage.jsonl'
@@ -31,16 +33,29 @@ async def test_isolated_team_publishes_entry_patch_before_observational_trace(tm
     requests = []
     captured = {}
     observation_entered = asyncio.Event()
+    publication_allowed = asyncio.Event()
     observation = Scheduler._trace_worktree_changes
+    publish = Scheduler._preserve_adoption_candidate
 
     async def observe(scheduler, aid, role, env, *, diff):
         await observation(scheduler, aid, role, env, diff=diff)
+        if pause != 'trace':
+            return
         captured.update(checkout=Path(env.workspace), diff=diff)
         observation_entered.set()
         if outcome != 'completed':
             await asyncio.Event().wait()
 
     monkeypatch.setattr(Scheduler, '_trace_worktree_changes', observe)
+
+    async def wait_to_publish(scheduler, aid, diff):
+        captured.update(checkout=Path(scheduler._sessions[aid].env.workspace), diff=diff)
+        observation_entered.set()
+        await publication_allowed.wait()
+        return await publish(scheduler, aid, diff)
+
+    if pause == 'publication':
+        monkeypatch.setattr(Scheduler, '_preserve_adoption_candidate', wait_to_publish)
 
     def respond(request):
         messages = json.loads(request.content)['messages']
@@ -83,12 +98,17 @@ async def test_isolated_team_publishes_entry_patch_before_observational_trace(tm
         await asyncio.wait_for(observation_entered.wait(), 20)
         if outcome == 'caller':
             task.cancel('caller stopped after the diff was captured')
+            if pause == 'publication':
+                done, _ = await asyncio.wait({task}, timeout=0.25)
+                assert task not in done and captured['checkout'].is_dir()
+                publication_allowed.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
             result = None
         else:
             result = await task
     finally:
+        publication_allowed.set()
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
