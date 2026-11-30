@@ -33,11 +33,7 @@ async def _save_native_retry_usage() -> bool:
         return False
     save = owner.retry_usage_save
     owner.retry_usage_save = None
-    checkpoint = save()
-    if checkpoint is None:
-        return False
-    await asyncio.shield(checkpoint)
-    return True
+    return await save()
 
 
 def _observe_native_usage(usage: Any, error: BaseException | None, response: Any) -> None:
@@ -84,7 +80,7 @@ class _UsageOrigin:
     __slots__ = ("retry_usage_save",)
 
     def __init__(self) -> None:
-        self.retry_usage_save: Callable[[], asyncio.Task[None] | None] | None = None
+        self.retry_usage_save: Callable[[], Awaitable[bool]] | None = None
 
     def __deepcopy__(self, _memo: dict[int, Any]) -> _UsageOrigin:
         return self
@@ -181,7 +177,7 @@ class _CompletionUsageAccounting:
         self._charge(tokens)
         self._attempt_tokens[owner] = self._attempt_tokens.get(owner, 0) + tokens
         if owner is not None and tokens:
-            owner.retry_usage_save = self.runner.provider_usage_checkpoint
+            owner.retry_usage_save = self.runner.provider_retry_usage_checkpoint
 
     def mark_request_revalidated(self) -> None:
         owner = _native_usage_owner.get()

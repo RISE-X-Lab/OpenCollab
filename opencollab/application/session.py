@@ -155,6 +155,7 @@ class Session:
         self.tracer = self._tracer
         self._auto_save_subscriber = runtime.auto_save_subscriber
         self.runner.provider_usage_checkpoint = self.enqueue_auto_save
+        self.runner.provider_retry_usage_checkpoint = self._checkpoint_provider_retry_usage
         self._owns_llm = runtime.owns_llm
         self._shared_llm_ownership: _SharedLLMOwnership | None = None
         self._llm_closed = False
@@ -1461,6 +1462,25 @@ class Session:
             return None
         with self._autosave_access(self._auto_save_path, settle=True, require_current=True):
             return self._auto_save_subscriber.enqueue()
+
+    async def _checkpoint_provider_retry_usage(self) -> bool:
+        subscriber = self._auto_save_subscriber
+        if subscriber is None:
+            return False
+        failures = subscriber.failure_count
+        with self._auto_save_lock:
+            reserved_sequence = self._auto_save_reserved_sequence
+        owner = self.enqueue_auto_save()
+        if owner is None:
+            return False
+        await asyncio.shield(owner)
+        if subscriber.failure_count != failures:
+            # An older queued write can fail before the retry snapshot succeeds.
+            with self._auto_save_lock:
+                saved_retry_usage = self._auto_save_sequence > reserved_sequence
+            if not saved_retry_usage:
+                raise RuntimeError("provider retry usage could not be persisted") from subscriber.last_error
+        return True
 
     def _track_tool_results(self, completed_results: list[dict]) -> None:
         pending = [

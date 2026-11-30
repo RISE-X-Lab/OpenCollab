@@ -6,7 +6,7 @@ import logging
 import math
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from opencollab.application._session_run_completion import _SessionRunCompletionMixin
 from opencollab.application._session_run_shared import (
@@ -197,6 +197,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         self._late_provider_usage: tuple[int, ...] = ()
         # The session supplies its owned persistence queue after adopting this runner.
         self.provider_usage_checkpoint: Callable[[], asyncio.Task[None] | None] | None = None
+        self.provider_retry_usage_checkpoint: Callable[[], Awaitable[bool]] | None = None
         self._on_completion_tokens: Callable[[int], None] | None = None
 
     def reset_runtime_for_user_turn(self) -> None:

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import threading
+from errno import ENOSPC
 from types import SimpleNamespace
 
 import anthropic
 import pytest
 
+from opencollab import OpenCollab
 from opencollab.adapters.llm import retry
 from opencollab.adapters.llm.client import LLMClient
+from opencollab.adapters.storage import SessionStore
 from opencollab.adapters.tools.fs import FileReadTool
 from opencollab.application.run_control import RunControl
 from opencollab.bootstrap import build_session
@@ -270,3 +274,77 @@ async def test_anthropic_retry_accounts_gateway_usage_before_the_next_attempt(
         assert last == _FINAL_USAGE
     else:
         assert raw == _CACHED_USAGE
+
+
+@pytest.mark.parametrize("failed_checkpoint", ["retry", "preceding"])
+async def test_anthropic_retry_waits_for_a_successful_usage_checkpoint(
+    local_environment_factory, monkeypatch, tmp_path, usage_log, failed_checkpoint,
+):
+    snapshot_path = tmp_path / "snapshot.json"
+    storage_error = OSError(ENOSPC, "Disk is full")
+    requests, checkpoint_tokens = [], []
+    release_preceding = threading.Event()
+    failed_at = 34 if failed_checkpoint == "retry" else 0
+    append = SessionStore.append_snapshot_delta
+
+    def fail_first_usage_checkpoint(store, path, **kwargs):
+        used = kwargs["meta"]["session_state"]["used_tokens"]
+        if used == failed_at and not checkpoint_tokens:
+            checkpoint_tokens.append(used)
+            if failed_checkpoint == "preceding":
+                assert release_preceding.wait(3)
+            raise storage_error
+        return append(store, path, **kwargs)
+
+    def handle(request):
+        requests.append(request.url.path)
+        if len(requests) == 1:
+            return _reply(request, _CACHED_USAGE, 529)
+        assert OpenCollab.read_session_snapshot(snapshot_path)["session_state"]["used_tokens"] == 34
+        return _reply(request, _FINAL_USAGE)
+
+    monkeypatch.setattr(SessionStore, "append_snapshot_delta", fail_first_usage_checkpoint)
+    monkeypatch.setattr(retry, "RETRY_JITTER_MAX_SECONDS", 0)
+    install_sdk_transport(monkeypatch, "anthropic", handle)
+
+    async with _client(max_retries=1, provider_error_time_budget=1) as client:
+        session = build_session(
+            env=local_environment_factory(), llm=client, auto_save_path=str(snapshot_path),
+            agent=Agent(name="worker", system_prompt="Answer directly.", provider="anthropic", model=_MODEL),
+        )
+        session.save(str(snapshot_path))
+        enqueue = session.enqueue_auto_save
+
+        def enqueue_and_release_preceding():
+            owner = enqueue()
+            if session.used_tokens == 34:
+                release_preceding.set()
+            return owner
+
+        monkeypatch.setattr(session, "enqueue_auto_save", enqueue_and_release_preceding)
+        await session.add_user_message("Return the available answer.")
+        try:
+            if failed_checkpoint == "retry":
+                with pytest.raises(RuntimeError, match="provider retry usage could not be persisted") as captured:
+                    await session.run_loop()
+                assert captured.value.__cause__ is storage_error
+                assert captured.value.usage.total_tokens == 34
+            else:
+                assert await session.run_loop() == _ANSWER
+        finally:
+            release_preceding.set()
+            await session.aclose()
+
+    retry_failed = failed_checkpoint == "retry"
+    attempts = 1 if retry_failed else 2
+    expected_total = 34 if retry_failed else 72
+    assert len(requests) == attempts
+    assert checkpoint_tokens == [failed_at]
+    assert storage_error in session.persistence_errors
+    assert session.used_tokens == expected_total
+    snapshot = OpenCollab.read_session_snapshot(snapshot_path)
+    assert snapshot["session_state"]["used_tokens"] == expected_total
+    record, = map(json.loads, usage_log.read_text().splitlines())
+    assert record["status"] == ("error" if retry_failed else "success")
+    assert record["transport_timing"]["attempts"] == attempts
+    assert record["usage"]["total_tokens"] == expected_total
