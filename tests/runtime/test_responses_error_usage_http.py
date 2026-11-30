@@ -416,6 +416,7 @@ async def test_partial_and_zero_failure_counts_use_only_reported_tokens(
 
 @pytest.mark.parametrize(("mode", "reported", "counts"), [
     ("answer", {"input_tokens": 30, "total_tokens": 37}, (30, 7, 0)),
+    ("answer", {"input_tokens": 30, "output_tokens": 7, "total_tokens": 41}, (30, 7, 4)),
     ("answer", {"total_tokens": 37}, (0, 0, 37)),
     ("failure", {"input_tokens": 30, "total_tokens": 37}, (30, 7, 0)),
     ("failure", {"output_tokens": 7, "total_tokens": 37}, (30, 7, 0)),
@@ -448,6 +449,7 @@ async def test_reported_total_survives_partial_usage(
             assert session.used_tokens == expected_total
             if mode == "answer":
                 assert session.state.context_tokens > 0
+                assert bool(session.runner._context_pressure._weights) is bool(inputs)
         finally:
             await session.aclose()
 
