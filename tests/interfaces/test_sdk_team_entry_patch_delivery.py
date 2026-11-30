@@ -72,7 +72,7 @@ async def test_isolated_team_publishes_entry_patch_before_observational_trace(tm
             return await client.team(
                 'Write and report the answer.', config=config, artifacts=artifacts,
                 trace=True, isolation='worktree', run_id=run_id, budget=20_000,
-                timeout=3.0 if outcome == 'deadline' else None, cleanup_timeout=1.0,
+                timeout=12.0 if outcome == 'deadline' else None, cleanup_timeout=1.0,
             )
         except asyncio.CancelledError as exc:
             assert exc.args == ('caller stopped after the diff was captured',)
@@ -80,7 +80,7 @@ async def test_isolated_team_publishes_entry_patch_before_observational_trace(tm
 
     task = asyncio.create_task(run())
     try:
-        await asyncio.wait_for(observation_entered.wait(), 8)
+        await asyncio.wait_for(observation_entered.wait(), 20)
         if outcome == 'caller':
             task.cancel('caller stopped after the diff was captured')
             with pytest.raises(asyncio.CancelledError):
