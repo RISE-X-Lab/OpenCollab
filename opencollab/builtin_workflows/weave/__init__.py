@@ -515,6 +515,16 @@ class _WeaveRun:
                              _minimum(self.config.final_check_timeout)))
         return await self.check(None, _optional(seconds))
 
+    def repair_timeout(self) -> float:
+        config = self.config
+        remaining = self.seconds_left() - config.repair_time_reserve
+        if remaining < config.minimum_repair_seconds:
+            return 0
+        return max(0, min(
+            _minimum(config.repair_timeout), remaining,
+            max(config.minimum_session_seconds, remaining - config.repair_agent_time_reserve),
+        ))
+
     def record_full_check(self, check: WeaveCheck) -> None:
         self.state.data["verification"] = asdict(check)
         self.persist("check_finished", number=len(self.state.data["repair_rounds"]), check=check)
@@ -555,9 +565,9 @@ class _WeaveRun:
         if not report.passed and stagnant >= config.stagnant_round_limit:
             return report, "rounds_without_observable_progress"
         while not report.passed and len(rounds) < config.max_repair_rounds:
-            available, seconds = self.tokens_left(), self.seconds_left() - config.repair_time_reserve
+            available = self.tokens_left()
             if (available is not None and available < config.minimum_group_tokens) \
-                    or seconds < config.minimum_repair_seconds or seconds <= 0:
+                    or self.repair_timeout() <= 0:
                 stop = "budget_or_time_reserve"
                 break
             if not report.repair_targets:
@@ -574,14 +584,11 @@ class _WeaveRun:
             self.persist("repair_started", number=number, check=report, allocation={"hard_tokens": budget})
             await self.ctx.phase(f"Repair round {number}")
             prompt = self.adapter.repair_prompt(report, self.state)
-            seconds = self.seconds_left() - config.repair_time_reserve
-            if seconds < config.minimum_repair_seconds or seconds <= 0:
+            timeout = self.repair_timeout()
+            if timeout <= 0:
                 rounds.pop()
                 stop = "budget_or_time_reserve"
                 break
-            timeout = min(_minimum(config.repair_timeout), seconds, max(
-                config.minimum_session_seconds, seconds - config.repair_agent_time_reserve,
-            ))
             result = await self.solve(
                 prompt, soft=budget, hard=budget,
                 steps=config.repair_steps, seconds=_optional(timeout), label=f"repair-{number}",

@@ -488,6 +488,38 @@ async def test_failed_executable_check_is_repaired_in_a_new_session(tmp_path, mo
     assert len(model.calls) == 4 and result.tokens == 24
     assert "write-stage" not in str(model.calls[2])
 
+async def test_unavailable_repair_time_leaves_the_repair_available_on_resume(tmp_path):
+    adapter = FileChecks(tmp_path)
+    model = FileModel()
+    config = _config(wall_seconds=10, repair_agent_time_reserve=10, max_repair_rounds=1)
+    state = None
+
+    async def flow(ctx, _args):
+        return await run_weave(ctx, [WeaveGroup("result", "write-stage")],
+                               adapter=adapter, config=config, state=state)
+
+    options = dict(llm=model, budget=20_000, limit_mode="explicit", trace=False, run_id="resume-with-repair-time")
+    first = await _client(tmp_path).workflow(flow, **options)
+    assert first.ok and first.output["status"] == "failed"
+    assert first.output["repair_stop_reason"] == "budget_or_time_reserve"
+    assert first.output["repair_rounds"] == []
+    assert all(check.executed and not check.ok for check in adapter.checks)
+    assert len(adapter.checks) == 2
+    assert not any(kind == "repair_started" for kind, _ in adapter.updates)
+    assert (tmp_path / "result.txt").read_text() == "wrong\n"
+    assert len(model.calls) == 2 and first.tokens == 12
+
+    state = WeaveState(json.loads(json.dumps(adapter.saved[-1])))
+    config = _config(wall_seconds=10, max_repair_rounds=1)
+    adapter = FileChecks(tmp_path)
+    resumed = await _client(tmp_path).workflow(flow, **options)
+    assert resumed.ok and resumed.output["delivery_ok"]
+    assert resumed.output["repair_stop_reason"] == "passed"
+    assert len(resumed.output["repair_rounds"]) == 1
+    assert len(model.calls) == 4 and resumed.tokens == 12 and resumed.output["total_tokens"] == 24
+    assert len(adapter.checks) == 2 and adapter.checks[-1].passed
+    assert (tmp_path / "result.txt").read_text() == "correct\n"
+
 @pytest.mark.parametrize("changed", [False, True])
 async def test_completed_native_edit_extends_soft_allowance_within_the_same_session(tmp_path, changed):
     if not changed:
