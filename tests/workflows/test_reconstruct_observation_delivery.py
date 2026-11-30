@@ -256,9 +256,13 @@ solve = adjust
     assert not list(tmp_path.glob("_oc_evaluate_*"))
 
 
-@pytest.mark.parametrize("archive_fallback", [False, True], ids=["workspace", "archive"])
+@pytest.mark.parametrize(
+    ("archive_fallback", "tracked_project"),
+    [(False, False), (True, False), (False, True)],
+    ids=["workspace", "archive", "tracked-project"],
+)
 async def test_reconstruct_evaluation_preserves_recursive_resource_discovery(
-    tmp_path: Path, monkeypatch, archive_fallback: bool,
+    tmp_path: Path, monkeypatch, archive_fallback: bool, tracked_project: bool,
 ) -> None:
     (tmp_path / "pyproject.toml").write_text("[project]\nname = 'inventory'\n", encoding="utf-8")
     batches = {"east": "E-123", "west": "W-456", "north": "N-789"}
@@ -266,6 +270,11 @@ async def test_reconstruct_evaluation_preserves_recursive_resource_discovery(
         folder = tmp_path / "inventory" / name
         folder.mkdir(parents=True)
         (folder / f"{name}.batch.json").write_text(json.dumps(batch), encoding="utf-8")
+    if tracked_project:
+        git(tmp_path, "init", "-q")
+        git(tmp_path, "add", "pyproject.toml", "inventory")
+        git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "Add inventory fixtures")
     if archive_fallback:
         module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
         allocate = module._allocate_evaluation_directory
@@ -289,10 +298,26 @@ def solve(region):
 if __name__ == "__main__":
     print(json.dumps([solve(region) for region in json.loads(sys.argv[1])]))
 '''
-    fallback = source.replace(
-        'return batches.get(region + ".batch", "unknown")',
-        'return {"east": "E-123", "west": "W-456"}.get(region, "unknown")',
-    )
+    if tracked_project:
+        source = source.replace("import sys\n", "import sys\nimport subprocess\n").replace(
+            "    batches = ",
+            '    status = subprocess.check_output(\n'
+            '        ["git", "--no-optional-locks", "-C", str(root), "status", "--porcelain", "--",\n'
+            '         "pyproject.toml", "inventory"], text=True,\n'
+            '    ).strip()\n'
+            '    if status:\n'
+            '        return "project metadata changed: " + status\n'
+            '    batches = ',
+        )
+    fallback = '''import json
+import sys
+
+def solve(region):
+    return {"east": "E-123", "west": "W-456"}.get(region, "unknown")
+
+if __name__ == "__main__":
+    print(json.dumps([solve(region) for region in json.loads(sys.argv[1])]))
+'''
     observed = []
 
     async def evaluate(candidate, inputs):

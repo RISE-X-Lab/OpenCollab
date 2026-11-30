@@ -21,6 +21,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import tokenize
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -329,6 +330,19 @@ def _materialize_evaluation_file(source: Path, destination: Path) -> None:
         shutil.copy2(source, destination)
 
 
+def _tracked_workspace_files(workspace: Path) -> set[Path] | None:
+    if not (workspace / ".git").exists():
+        return set()
+    try:
+        names = subprocess.check_output(
+            ["git", "--no-optional-locks", "ls-files", "--cached", "-z"],
+            cwd=workspace, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {workspace / os.fsdecode(name) for name in names.split(b"\x00") if name}
+
+
 def _allocate_evaluation_directory(parent: Path) -> tuple[Path, Path]:
     while True:
         fd, filename = mkstemp(dir=parent, prefix=f".{_EVALUATION_PREFIX}", suffix=_EVALUATION_OWNER_SUFFIX)
@@ -395,6 +409,8 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             visible.symlink_to(staged.relative_to(directory), target_is_directory=True)
         staged_root = staged
         excluded = {directory, owner, Path(os.path.abspath(archive.parent))}
+        tracked = None if parent != workspace or staged == module_path.parent else _tracked_workspace_files(source_root)
+        tracked_files = tracked or set()
         dependency_directories: set[Path] = set()
         dependency_references: dict[Path, tuple[Path, bool]] = {}
 
@@ -448,7 +464,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             if stat.S_ISREG(mode):
                 if sibling.name == ".git" and _stage_relative_gitfile(sibling, destination.parent):
                     return
-                if materialize_files:
+                if materialize_files or sibling in tracked_files:
                     _materialize_evaluation_file(sibling, destination)
                 else:
                     destination.symlink_to(os.path.relpath(sibling, destination.parent))
@@ -483,7 +499,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                         return
                 destination.symlink_to(os.path.relpath(sibling, destination.parent), target_is_directory=True)
 
-        materialize_files = parent != workspace or staged == module_path.parent
+        materialize_files = tracked is None
         for part in relative.parts:
             target = source / part
             try:
