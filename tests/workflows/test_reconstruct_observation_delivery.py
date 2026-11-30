@@ -726,6 +726,13 @@ async def test_reconstruct_evaluation_resolves_linked_git_metadata(tmp_path: Pat
     filename = (checkout / "version_report.py").relative_to(workspace).as_posix()
     labels = {"apple": "Apple", "pear": "Pear", "plum": "Plum"}
     label_data = json.dumps(labels)
+    label_file = "labels.json"
+    if layout in {"submodule", "nested-submodule"}:
+        label_file = "regional-labels.json"
+        config = checkout.parent / "labels.cfg"
+        config.write_text(f"[reports]\n\tlabelFile = {label_file}\n", encoding="utf-8")
+        gitdir = Path(git(checkout, "rev-parse", "--absolute-git-dir").strip())
+        git(checkout, "config", "include.path", os.path.relpath(config, gitdir))
     git_source = """
 import json
 import subprocess
@@ -737,7 +744,11 @@ def report(value):
     checkout = subprocess.check_output(
         ["git", "rev-parse", "--show-toplevel"], cwd=working_directory, text=True
     ).strip()
-    labels = json.loads((Path(checkout) / "labels.json").read_text())
+    configured_file = subprocess.run(
+        ["git", "config", "--get", "reports.labelFile"],
+        cwd=working_directory, capture_output=True, text=True,
+    ).stdout.strip()
+    labels = json.loads((Path(checkout) / (configured_file or "labels.json")).read_text())
     version = subprocess.check_output(
         ["git", "describe", "--tags", "--exact-match"], cwd=working_directory, text=True
     ).strip()
@@ -749,7 +760,7 @@ if __name__ == "__main__":
     observed = []
 
     async def evaluate(candidate, inputs):
-        candidate.with_name("labels.json").write_text(label_data, encoding="utf-8")
+        candidate.with_name(label_file).write_text(label_data, encoding="utf-8")
         output = await execute(candidate, inputs, workspace)
         observed.append(output)
         return [{"ok": True, "output": value} for value in output]
@@ -767,8 +778,8 @@ if __name__ == "__main__":
     assert result.tokens == 12 and result.output["promotions"] == 1
     assert result.output["final_program"] == "iter_001.py"
     assert observed == [["Apple [v1.2.3]", "Pear [v1.2.3]"]] * 2
-    assert not (checkout / "labels.json").exists()
-    (checkout / "labels.json").write_text(label_data, encoding="utf-8")
+    assert not (checkout / label_file).exists()
+    (checkout / label_file).write_text(label_data, encoding="utf-8")
     assert await execute(workspace / filename, ["plum"], workspace) == ["Plum [v1.2.3]"]
     assert (marker.read_bytes() if marker.is_file() else None) == original
     assert not list(workspace.rglob("_oc_evaluate_*"))

@@ -272,6 +272,27 @@ def _read_candidate_source(path: Path) -> str:
         return ""
 
 
+def _rebase_worktree_config_includes(source: Path, staged: Path) -> None:
+    includes = subprocess.run(
+        ["git", "config", "--file", source, "--null", "--get-regexp", r"^include(if\..*)?\.path$"],
+        capture_output=True,
+    )
+    if includes.returncode == 1:
+        return
+    includes.check_returncode()
+    source_parent = os.path.relpath(source.parent, staged.parent)
+    for entry in includes.stdout.rstrip(b"\x00").split(b"\x00"):
+        key, _, value = os.fsdecode(entry).partition("\n")
+        if value and not os.path.isabs(value) and not value.startswith(("~", "%(")):
+            subprocess.run(
+                [
+                    "git", "config", "--file", staged, "--fixed-value", "--replace-all",
+                    key, os.path.join(source_parent, value), value,
+                ],
+                check=True,
+            )
+
+
 def _project_worktree_gitdir(gitdir: Path, staged: Path, metadata: Path) -> Path:
     config = gitdir / "config"
     if not config.is_file():
@@ -293,6 +314,7 @@ def _project_worktree_gitdir(gitdir: Path, staged: Path, metadata: Path) -> Path
             (projected / entry.name).symlink_to(
                 os.path.relpath(entry, projected), target_is_directory=entry.is_dir(),
             )
+    _rebase_worktree_config_includes(config, projected / config.name)
     subprocess.run(
         [
             "git", "config", "--file", projected / config.name, "--replace-all",
