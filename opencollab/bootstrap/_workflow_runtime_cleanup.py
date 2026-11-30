@@ -152,12 +152,15 @@ def _workflow_owned_sessions(ctx: WorkflowContext) -> Iterator[Any]:
     # Candidate sessions remain in the run's evidence after their owner closes them.
     return (session for session in ctx.sessions if id(session) not in ctx._candidate_owned_session_ids)
 
-async def _close_workflow_sessions(ctx: WorkflowContext) -> bool:
-    closed = await close_session_resources(_workflow_owned_sessions(ctx), timeout=None)
+async def _close_workflow_sessions(ctx: WorkflowContext) -> tuple[bool, list[BaseException]]:
+    errors: list[BaseException] = []
+    closed = await close_session_resources(_workflow_owned_sessions(ctx), timeout=None, errors=errors)
     deferred = await asyncio.gather(*ctx._deferred_candidate_cleanups, return_exceptions=True)
+    errors.extend(result for result in deferred if isinstance(result, BaseException))
     return (
         closed and not ctx._candidate_session_close_failed
-        and all(result is None for result in deferred) and _session_persistence_succeeded(ctx)
+        and all(result is None for result in deferred) and _session_persistence_succeeded(ctx),
+        errors,
     )
 
 async def _quiesce_and_finalize_workflow_context(
@@ -193,19 +196,31 @@ async def _quiesce_and_finalize_workflow_context(
     if close_owner not in done or ctx.pending_cleanup_tasks:
         return False, False, (_defer_workspace_release(ctx, close_owner=close_owner),)
 
-    workspaces_released, pending_workspaces = await _release_isolated_workspaces(ctx, timeout=timeout)
+    closed, close_errors = close_owner.result()
+    try:
+        workspaces_released, pending_workspaces = await _release_isolated_workspaces(ctx, timeout=timeout)
+    except Exception as failure:
+        for error in close_errors:
+            _add_failure_note(failure, f"workflow session cleanup also failed: {type(error).__name__}: {error}")
+        raise
+    if close_errors and not pending_workspaces:
+        first = close_errors[0]
+        failure = RuntimeError(f"workflow session cleanup failed: {type(first).__name__}: {first}")
+        for error in close_errors[1:]:
+            _add_failure_note(failure, f"another session cleanup failed: {type(error).__name__}: {error}")
+        raise failure from first
     return (
         not pending_workspaces,
         succeeded
         and enqueued
         and final_succeeded
-        and close_owner.result()
+        and closed
         and workspaces_released,
         pending_workspaces,
     )
 
 def _defer_workspace_release(
-    ctx: WorkflowContext, *, close_owner: asyncio.Task[bool] | None = None,
+    ctx: WorkflowContext, *, close_owner: asyncio.Task[tuple[bool, list[BaseException]]] | None = None,
 ) -> asyncio.Task[None]:
     async def release_after_close() -> None:
         if close_owner is None:
@@ -232,10 +247,7 @@ async def _release_isolated_workspaces(
     if owner not in done:
         owner.add_done_callback(consume_task_result)
         return False, (owner,)
-    try:
-        owner.result()
-    except Exception:
-        return False, ()
+    owner.result()
     return True, ()
 
 def _defer_owned_environment_cleanup(

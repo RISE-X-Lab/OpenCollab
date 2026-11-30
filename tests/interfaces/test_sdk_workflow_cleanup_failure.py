@@ -11,8 +11,11 @@ import pytest
 
 from opencollab import OpenCollab, RunError
 from opencollab.adapters import _env_local
+from opencollab.adapters.llm.client import LLMClient
+from opencollab.bootstrap._workflow_runtime_session import WorkflowSessionFactory
 from opencollab.bootstrap.workflow_runtime import WorkflowDeadlineExceeded
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
+from tests.support.worktree_delivery_support import make_repo
 
 
 def _causes(error):
@@ -25,6 +28,92 @@ def _causes(error):
         found.append(candidate)
         pending.extend((candidate.__cause__, candidate.__context__))
     return found
+
+
+@pytest.mark.parametrize("phase", ["session_close", "workspace_release"])
+@pytest.mark.parametrize("cancel_runner", [False, True], ids=["finish", "cancel"])
+async def test_workflow_teardown_keeps_the_native_error(tmp_path, monkeypatch, phase, cancel_runner):
+    workspace = make_repo(tmp_path / "workspace")
+    artifacts = tmp_path / "artifacts"
+    failure = OSError(errno.EIO, f"inventory {phase} failed")
+    release = WorkflowSessionFactory.release_isolated_envs
+    close = LLMClient.close
+    completed = []
+    requests = []
+    checkouts = []
+    ready = asyncio.Event()
+
+    def respond(request):
+        requests.append(request)
+        return completion_http_response(request, text="Inventory verified.", output_tokens=5)
+
+    async def close_client(client):
+        await close(client)
+        if phase == "session_close" and completed:
+            raise failure
+
+    async def release_workspaces(factory, *, environment=None):
+        await release(factory, environment=environment)
+        if phase == "workspace_release" and completed and environment is None:
+            raise failure
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    monkeypatch.setattr(LLMClient, "close", close_client)
+    monkeypatch.setattr(WorkflowSessionFactory, "release_isolated_envs", release_workspaces)
+
+    async def flow(ctx, _inputs):
+        answer = await ctx.agent("Verify inventory.", label="verifier", isolation="worktree", tools=[])
+        assert answer == "Inventory verified."
+        checkouts.append(Path(ctx.sessions[0].env.workspace))
+        (workspace / "inventory-report.txt").write_text(answer, encoding="utf-8")
+        completed.append(answer)
+        if cancel_runner:
+            ready.set()
+            await asyncio.Future()
+        return {"report": answer}
+
+    client = OpenCollab(
+        workspace, model="offline-verifier", provider="openai", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False},
+    )
+    async def run():
+        return await client.workflow(flow, artifacts=artifacts, trace=False, budget=80_000, cleanup_timeout=5)
+
+    if cancel_runner:
+        observed = []
+
+        async def capture_cancellation():
+            try:
+                await run()
+            except asyncio.CancelledError as error:
+                observed.append(error)
+                raise
+
+        task = asyncio.create_task(capture_cancellation())
+        try:
+            await asyncio.wait_for(ready.wait(), 8)
+            task.cancel("stop inventory workflow")
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), 8)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        error, = observed
+        assert error.args == ("stop inventory workflow",)
+        assert any(str(failure) in note for note in getattr(error, "__notes__", ()))
+    else:
+        with pytest.raises(RunError) as caught:
+            await run()
+        assert failure in _causes(caught.value)
+    assert len(requests) == 1
+    assert completed == ["Inventory verified."]
+    assert (workspace / "inventory-report.txt").read_text() == completed[0]
+    checkout, = checkouts
+    assert checkout != workspace and not checkout.exists()
+    assert any(completed[0] in path.read_text(encoding="utf-8") for path in artifacts.glob("*.json"))
+    assert not (artifacts / "workflow.json").exists()
 
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
