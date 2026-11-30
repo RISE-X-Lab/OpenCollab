@@ -29,6 +29,11 @@ def _budget_replay_output_before(session: Any, deadline: float | None) -> str | 
     return output if finished_at < deadline else None
 
 
+def _settled_session_output_before(session: Any, deadline: float | None) -> str | None:
+    output = _completed_session_output_before(session, deadline)
+    return _budget_replay_output_before(session, deadline) if output is None else output
+
+
 async def close_session_resources(
     sessions: Iterable[Any],
     *,

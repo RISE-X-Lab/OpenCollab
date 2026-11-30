@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+
+import pytest
+
+from opencollab import OpenCollab
+from opencollab.application.session import Session
+from opencollab.tools import builtin_tools
+from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
+from tests.support.worktree_delivery_support import make_repo
+
+
+@pytest.mark.parametrize(("entry", "scene"), [
+    ("text", "fast"), ("text", "checkpoint"), ("text", "late"),
+    ("candidate", "fast"), ("candidate", "checkpoint"), ("candidate", "late"),
+    ("scout", "fast"), ("scout", "checkpoint"),
+])
+async def test_workflow_delivers_reports_accepted_before_the_deadline(tmp_path, monkeypatch, entry, scene):
+    workspace = make_repo(tmp_path / "workspace")
+    artifacts = tmp_path / "artifacts"
+    answer = "I recorded all 42 inventory items."
+    contents = "COUNT = 42\n"
+    checkpoint, release = threading.Event(), threading.Event()
+    late = scene == "late"
+    requests = []
+    save = Session.save
+
+    def wait_to_save(session, path):
+        if scene == "checkpoint" and session.phase.value == "done" and not checkpoint.is_set():
+            assert session.messages[-1]["content"] == answer
+            checkpoint.set()
+            assert release.wait(8)
+        return save(session, path)
+
+    async def respond(request):
+        messages = json.loads(request.content)["messages"]
+        if any(message["role"] == "tool" for message in messages):
+            requests.append("report")
+            if late:
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    requests.append("late completion")
+            return completion_http_response(request, text=answer, output_tokens=5)
+        requests.append("write")
+        response = completion_http_response(request).json()
+        response["choices"][0]["finish_reason"] = "tool_calls"
+        response["choices"][0]["message"].update(content=None, tool_calls=[{
+            "id": "record-count", "type": "function", "function": {
+                "name": "file_write", "arguments": json.dumps({
+                    "path": "inventory.py", "mode": "create", "content": contents,
+                }),
+            },
+        }])
+        return http_response(request, 200, json=response)
+
+    monkeypatch.setattr(Session, "save", wait_to_save)
+    install_sdk_transport(monkeypatch, "openai", respond)
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    app = OpenCollab(
+        workspace, provider="openai", model="gpt-4o", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+
+    async def flow(ctx, _args):
+        tools = builtin_tools("file_write", headless=True)
+        if entry == "candidate":
+            candidate = await ctx.candidate_agent("Record the inventory.", label="inventory", tools=tools, timeout=2)
+            assert "+COUNT = 42" in candidate.diff and not candidate.lifecycle_errors
+            await ctx.adopt_candidate(candidate)
+            return candidate.output
+        options = {"enforcement_strength": "needs-enforcement", "commit_reserve": 100} if entry == "scout" else {}
+        return await ctx.agent("Record the inventory.", label="inventory", tools=tools, timeout=2, **options)
+
+    async def release_after_deadline():
+        assert await asyncio.to_thread(checkpoint.wait, 7)
+        await asyncio.sleep(2.1)
+        release.set()
+
+    timer = asyncio.create_task(release_after_deadline()) if scene == "checkpoint" else None
+    try:
+        result = await app.workflow(
+            flow, budget=20_000, artifacts=artifacts, trace=True, timeout=18, cleanup_timeout=4,
+        )
+        if timer is not None:
+            await timer
+    finally:
+        release.set()
+        if timer is not None and not timer.done():
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
+    (snapshot_path,) = artifacts.glob("*_inventory.json")
+    snapshot = app.read_session_snapshot(snapshot_path)
+    assert (workspace / "inventory.py").read_text() == contents
+    assert requests == (["write", "report", "late completion"] if late else ["write", "report"])
+    assert result.ok and result.tokens == snapshot["session_state"]["used_tokens"] == 11
+    if late:
+        assert snapshot["messages"][-1]["role"] == "tool"
+    else:
+        assert snapshot["messages"][-1]["content"] == answer
+    trace = (artifacts / "orchestration.jsonl").read_text()
+    assert ("timed out (inventory)" in trace) == (scene != "fast")
+    assert result.output == (None if late else answer)

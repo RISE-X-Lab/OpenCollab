@@ -13,7 +13,7 @@ from typing import Any
 from opencollab.application._session_run_shared import _BUDGET_EXCEEDED_PREFIX, _REQUEST_BUDGET_REFUSAL_PREFIX
 from opencollab.application.async_timeout import CallerTimeoutError, await_owned_operation, consume_task_result
 from opencollab.application.exception_notes import add_exception_note
-from opencollab.application.session_lifecycle import _budget_replay_output_before, close_session_resources
+from opencollab.application.session_lifecycle import _settled_session_output_before, close_session_resources
 from opencollab.application.workflow_budget import _BudgetLease
 from opencollab.domain.session import SessionPhase
 
@@ -358,7 +358,7 @@ class WorkflowCandidatesMixin:
                         label=label,
                     )
                 except CallerTimeoutError:
-                    output = _budget_replay_output_before(session, deadline)
+                    output = _settled_session_output_before(session, deadline)
                     await self.log(
                         f"candidate agent timed out ({label}) after {timeout}s"
                     )
