@@ -23,6 +23,7 @@ import shutil
 import stat
 import subprocess
 import tokenize
+import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -330,7 +331,7 @@ def _materialize_evaluation_file(source: Path, destination: Path) -> None:
         shutil.copy2(source, destination)
 
 
-def _tracked_workspace_files(workspace: Path) -> set[Path] | None:
+def _tracked_workspace_files(workspace: Path) -> set[str] | None:
     if not (workspace / ".git").exists():
         return set()
     try:
@@ -340,7 +341,11 @@ def _tracked_workspace_files(workspace: Path) -> set[Path] | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    return {workspace / os.fsdecode(name) for name in names.split(b"\x00") if name}
+    return {os.fspath(workspace / os.fsdecode(name)) for name in names.split(b"\x00") if name}
+
+
+def _path_alias_key(path: str) -> str:
+    return unicodedata.normalize("NFC", path).casefold()
 
 
 def _allocate_evaluation_directory(parent: Path) -> tuple[Path, Path]:
@@ -411,8 +416,37 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
         excluded = {directory, owner, Path(os.path.abspath(archive.parent))}
         tracked = None if parent != workspace or staged == module_path.parent else _tracked_workspace_files(source_root)
         tracked_files = tracked or set()
+        tracked_aliases: dict[str, list[Path]] = {}
+        for name in tracked_files:
+            tracked_aliases.setdefault(_path_alias_key(name), []).append(Path(name))
+        directory_names: dict[Path, set[str]] = {}
         dependency_directories: set[Path] = set()
         dependency_references: dict[Path, tuple[Path, bool]] = {}
+
+        def is_tracked(path: Path) -> bool:
+            name = os.fspath(path)
+            if name in tracked_files:
+                return True
+            if not tracked_aliases:
+                return False
+            for indexed in tracked_aliases.get(_path_alias_key(name), ()):
+                try:
+                    if not path.samefile(indexed):
+                        continue
+                    # Separate directory entries can share an inode through hard links.
+                    for actual, alias in zip((path, *path.parents), (indexed, *indexed.parents)):
+                        if actual.name == alias.name:
+                            continue
+                        names = directory_names.get(actual.parent)
+                        if names is None:
+                            names = directory_names[actual.parent] = set(os.listdir(actual.parent))
+                        if alias.name in names:
+                            break
+                    else:
+                        return True
+                except OSError:
+                    continue
+            return False
 
         def preserve_relative_pointer(sibling: Path, destination: Path, pointer: Path) -> bool:
             cursor = physical_root / sibling.parent.relative_to(source_root)
@@ -464,7 +498,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             if stat.S_ISREG(mode):
                 if sibling.name == ".git" and _stage_relative_gitfile(sibling, destination.parent):
                     return
-                if materialize_files or sibling in tracked_files:
+                if materialize_files or is_tracked(sibling):
                     _materialize_evaluation_file(sibling, destination)
                 else:
                     destination.symlink_to(os.path.relpath(sibling, destination.parent))

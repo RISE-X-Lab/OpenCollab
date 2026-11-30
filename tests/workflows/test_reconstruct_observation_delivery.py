@@ -7,6 +7,7 @@ import json
 import os
 import py_compile
 import sqlite3
+import stat
 import subprocess
 import sys
 from contextlib import closing
@@ -254,6 +255,87 @@ solve = adjust
     assert result.output["iterations"] == 1 and result.output["promotions"] == 1
     assert (tmp_path / filename).read_text(encoding="utf-8") == correct
     assert not list(tmp_path.glob("_oc_evaluate_*"))
+
+
+async def test_reconstruct_preserves_git_precomposed_resource(tmp_path: Path) -> None:
+    decomposed = "e\u0301tat.txt"
+    composed = "\u00e9tat.txt"
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "config", "core.precomposeunicode", "true")
+    (tmp_path / decomposed).write_text("inventory\n", encoding="utf-8")
+    git(tmp_path, "add", "--", decomposed)
+    git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "Add inventory resource")
+    indexed = git(tmp_path, "ls-files", "--cached", "-z").removesuffix("\0")
+    actual = next(entry.name for entry in tmp_path.iterdir() if entry.suffix == ".txt")
+    if sys.platform == "darwin" and (tmp_path / composed).exists():
+        assert indexed == composed and actual != indexed
+    assert (tmp_path / actual).samefile(tmp_path / indexed)
+    (tmp_path / "untracked.txt").write_text("untracked\n", encoding="utf-8")
+    source = f'''import json
+import subprocess
+import sys
+from pathlib import Path
+
+def solve(value):
+    root = Path(__file__).resolve().parent
+    status = subprocess.check_output(
+        ["git", "--no-optional-locks", "status", "--porcelain", "--", {indexed!r}], cwd=root, text=True,
+    )
+    assert not status, status
+    return f"{{(root / {indexed!r}).read_text().strip()}} {{value}}"
+
+if __name__ == "__main__":
+    print(json.dumps([solve(value) for value in json.loads(sys.argv[1])]))
+'''
+    calls = []
+
+    async def evaluate(candidate, inputs):
+        assert stat.S_ISREG(candidate.with_name(actual).lstat().st_mode)
+        assert candidate.with_name("untracked.txt").is_symlink()
+        values = await execute(candidate, inputs, tmp_path)
+        calls.append(values)
+        return [{"ok": True, "output": value} for value in values]
+
+    task = ReconstructionTask(
+        input_type="text", input_constraints="A label.", function_name="solve", workspace=tmp_path,
+        oracle=lambda label: f"inventory {label}", evaluate=evaluate,
+        random_inputs=lambda *_: ["east", "west"], tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(tmp_path, model="scripted-local-model").workflow(
+        "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
+        llm=Model(sources=[source]), budget=60_000, limit_mode="explicit", trace=False,
+    )
+    assert result.ok, result.reason
+    assert calls == [["inventory east", "inventory west"]] * 2
+    assert result.tokens == 12 and result.output["final_program"] == "iter_001.py"
+    assert await execute(tmp_path / "candidate.py", ["north"], tmp_path) == ["inventory north"]
+
+
+def test_reconstruct_keeps_distinct_git_case_entries(tmp_path: Path) -> None:
+    tracked = tmp_path / "resource.txt"
+    untracked = tmp_path / "RESOURCE.txt"
+    tracked.write_text("inventory\n", encoding="utf-8")
+    if untracked.exists():
+        pytest.skip("requires case-sensitive directory entries")
+    os.link(tracked, untracked)
+    assert untracked.samefile(tracked)
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "config", "core.ignorecase", "false")
+    git(tmp_path, "add", "--", tracked.name)
+    assert git(tmp_path, "ls-files", "--cached", "-z") == tracked.name + "\0"
+    module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
+    program = tmp_path / "candidate.py"
+    program.write_text(SOURCE, encoding="utf-8")
+    archives = tmp_path / ".oc_candidates"
+    archives.mkdir()
+    archive = module._archive_candidate(program, archives, 1)
+    with module._evaluation_directory(archive, program, tmp_path) as candidate:
+        staged_tracked = candidate.with_name(tracked.name)
+        staged_untracked = candidate.with_name(untracked.name)
+        assert stat.S_ISREG(staged_tracked.lstat().st_mode)
+        assert staged_untracked.is_symlink()
+        assert staged_untracked.read_bytes() == staged_tracked.read_bytes() == b"inventory\n"
 
 
 @pytest.mark.parametrize(
