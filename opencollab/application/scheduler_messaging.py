@@ -716,7 +716,7 @@ class MessagingMixin:
                 "restored message has no durable target role identity",
             )
         if message.kind == "stop_notice":
-            if sender.state.phase not in {SessionPhase.STOPPED, SessionPhase.ERROR}:
+            if message.restored and sender.state.phase not in {SessionPhase.STOPPED, SessionPhase.ERROR}:
                 return ("restored_notice_sender_active", "notice refers to an active teammate")
             try:
                 envelope = ET.fromstring(message.xml)

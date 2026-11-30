@@ -296,6 +296,7 @@ def test_notice_route_preserves_roster_identity_checks_and_regular_topology():
     assert scheduler._message_route_error(0, replace(notice, xml="<teammate-message/>"))[0] == "restored_notice_invalid"
     coder.state.resume_to_idle()
     assert scheduler._message_route_error(0, notice)[0] == "restored_notice_sender_active"
+    assert scheduler._message_route_error(0, replace(notice, restored=False)) is None
 
 @pytest.mark.parametrize(
     ("role", "reason"),
