@@ -69,12 +69,13 @@ task = ReconstructionTask(
 ```
 
 `evaluate` receives a temporary copy of the archived candidate with the same
-filename and permissions. The staged workspace preserves the package layout
-and linked resource destinations. It projects ordinary directories for
-recursive discovery and preserves regular file metadata for Git-tracked files
-and nested Git dependencies. Staging excludes other evaluations' temporary checkouts and
-uses the workspace root when writable, then the candidate's parent, then the
-archive directory.
+filename and permissions. Each evaluation also receives its own copies of
+regular files beside the candidate that share its stem, such as `candidate.state.json`.
+The staged workspace preserves the package layout and linked resource destinations.
+It projects ordinary directories for recursive discovery and preserves regular
+file metadata for Git-tracked files and nested Git dependencies. Staging excludes
+other evaluations' temporary checkouts and uses the workspace root when writable,
+then the candidate's parent, then the archive directory.
 Run the copy in the agent's execution environment, never in the harness process.
 The staging directory is removed when the evaluation ends.
 

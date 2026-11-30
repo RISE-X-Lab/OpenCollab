@@ -495,6 +495,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             visible.symlink_to(staged.relative_to(directory), target_is_directory=True)
         staged_root = staged
         excluded = {directory, owner, Path(os.path.abspath(archive.parent))}
+        sidecar_prefix = f"{original.stem}."
         tracked = None if parent != workspace or staged == module_path.parent else _tracked_workspace_files(source_root)
         tracked_files = tracked or set()
         tracked_aliases: dict[str, list[Path]] = {}
@@ -579,7 +580,9 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             if sibling.name == ".git" and _stage_evaluation_git(sibling, destination, git_metadata):
                 return
             if stat.S_ISREG(mode):
-                if materialize_files or is_tracked(sibling):
+                if sibling.parent == original.parent and sibling.name.startswith(sidecar_prefix):
+                    shutil.copy2(sibling, destination)
+                elif materialize_files or is_tracked(sibling):
                     _materialize_evaluation_file(sibling, destination)
                 else:
                     destination.symlink_to(os.path.relpath(sibling, destination.parent))

@@ -133,6 +133,63 @@ async def test_reconstruct_callbacks_cannot_rewrite_observed_examples(tmp_path: 
     assert result.output["final_score"] == 0.997
 
 
+@pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
+async def test_reconstruct_evaluation_has_private_candidate_sidecar(tmp_path: Path, tracked: bool) -> None:
+    git(tmp_path, "init", "-q")
+    state_file = tmp_path / "candidate.state.json"
+    state_file.write_text('{"runs": 0}', encoding="utf-8")
+    state_file.chmod(0o640)
+    reference = tmp_path / "reference.json"
+    reference.write_text("{}", encoding="utf-8")
+    if tracked:
+        git(tmp_path, "add", state_file.name)
+        git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "Add initial batch state")
+    program = '''import json
+import sys
+from pathlib import Path
+
+state_file = Path(__file__).with_suffix(".state.json")
+state = json.loads(state_file.read_text()) if state_file.exists() else {"runs": 0}
+
+def solve(value):
+    return value + state["runs"]
+
+if __name__ == "__main__":
+    print(json.dumps([solve(value) for value in json.loads(sys.argv[1])]))
+    state["runs"] += 1
+    state_file.write_text(json.dumps(state))
+'''
+    outputs = []
+    sidecars = []
+
+    async def evaluate(candidate, inputs):
+        staged_state = candidate.with_suffix(".state.json")
+        assert stat.S_IMODE(staged_state.stat().st_mode) == 0o640
+        assert candidate.with_name(reference.name).samefile(reference)
+        values = await execute(candidate, inputs, tmp_path)
+        outputs.append(values)
+        sidecars.append(staged_state)
+        assert json.loads(staged_state.read_text()) == {"runs": 1}
+        return [{"ok": True, "output": value} for value in values]
+
+    task = ReconstructionTask(
+        input_type="integer", input_constraints="Any integer.", function_name="solve",
+        workspace=tmp_path, oracle=lambda value: value, evaluate=evaluate,
+        random_inputs=lambda *_: [4, 8], tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(tmp_path, model="scripted-local-model").workflow(
+        "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
+        llm=Model(sources=[program]), budget=60_000, limit_mode="explicit", trace=False,
+    )
+    assert result.ok, result.reason
+    assert outputs == [[4, 8], [4, 8]]
+    assert result.output["promotions"] == 1
+    assert result.output["final_score"] == result.output["events"][-1]["score"]
+    assert json.loads(state_file.read_text()) == {"runs": 0}
+    assert len(set(sidecars)) == 2 and all(not sidecar.exists() for sidecar in sidecars)
+
+
 @pytest.mark.parametrize(
     "case", ["large_int", "rounded_int", "declared_encoding", "invalid_encoding", "non_text_codec"],
 )
