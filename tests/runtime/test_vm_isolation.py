@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import os
 import shutil
 import sqlite3
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from opencollab import OpenCollab
 from opencollab.adapters import candidate_workspace, vm_isolation, worktree_pool
 from opencollab.adapters._env_vm import VMEnvironment, VMOperationError, VMTransportError
 from opencollab.adapters._vm_leases import VMCapacityError, _VMLeases
@@ -20,7 +22,10 @@ from opencollab.adapters.env import LocalEnvironment
 from opencollab.adapters.session_environments import SessionEnvironmentPool
 from opencollab.adapters.vm_config import VMConnection, VMResource
 from opencollab.adapters.vm_isolation import VMIsolationPool
+from opencollab.application.scheduler import Scheduler
+from opencollab.bootstrap import scheduler_factory
 from opencollab.bootstrap.vm import vm_isolation_provider
+from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 
 
 def _repository(path: Path) -> None:
@@ -211,13 +216,107 @@ async def test_export_failure_retains_workspace_and_lease_until_retry(tmp_path, 
     with pytest.raises(OSError, match="retained"):
         await pool.release()
     assert Path(environment.workspace).is_dir()
+    assert environment.exported_workspace is None
     assert pool.retained_resources == (resource.resource_id,)
     with pytest.raises(VMCapacityError):
         await _VMLeases(database, [resource], 0).acquire("other")
     monkeypatch.setattr(_LocalVM, "copy_failure", False)
     await pool.release()
+    assert environment.exported_workspace == environment.export_directory
     assert (Path(environment.export_directory) / "answer.txt").read_text() == "candidate\n"
     assert not Path(environment.workspace).exists()
+
+
+@pytest.mark.parametrize("ending", ["healthy", "patch_io_failure", "deadline_with_patch_io_failure"])
+async def test_sdk_reports_readable_vm_entry_recovery(tmp_path, monkeypatch, local_vm, ending):
+    workspace = tmp_path / "workspace"
+    _repository(workspace)
+    reset_receipt = tmp_path / "reset"
+    resource = _resource(tmp_path / "guest", reset_command=f"printf restored > '{reset_receipt}'")
+    database = tmp_path / "leases.sqlite"
+    provider = vm_isolation_provider([resource], lease_database=str(database), scope="session")
+    artifacts = tmp_path / "artifacts"
+    config = tmp_path / "team.yaml"
+    config.write_text("entry: lead\nroles:\n  lead:\n    prompt: Write the inventory report.\n    tools: [bash]\n")
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    answer = "Inventory report written."
+    solution = "print(42)\n"
+    requests = []
+    attempts = []
+    environments = []
+    timed_out = ending == "deadline_with_patch_io_failure"
+    start_agent = Scheduler._start_agent_task
+
+    def observe(scheduler, aid, session, **kwargs):
+        if aid == 0:
+            environments.append(session.env)
+        return start_agent(scheduler, aid, session, **kwargs)
+
+    monkeypatch.setattr(Scheduler, "_start_agent_task", observe)
+    if ending != "healthy":
+        def failed_patch(path, data):
+            attempts.append(Path(path))
+            raise OSError(errno.EIO, "unable to write inventory patch")
+
+        monkeypatch.setattr(scheduler_factory, "write_regular_bytes_atomic", failed_patch)
+
+    async def respond(request):
+        messages = json.loads(request.content)["messages"]
+        reply = completion_http_response(request, text=answer)
+        if any(message["role"] == "tool" for message in messages):
+            requests.append("answer")
+            assert (Path(environments[0].workspace) / "report.py").read_text() == solution
+            if timed_out:
+                await asyncio.Future()
+            return reply
+        requests.append("write")
+        payload = reply.json()
+        choice = payload["choices"][0]
+        choice["finish_reason"] = "tool_calls"
+        choice["message"].update(content=None, tool_calls=[{
+            "id": "write-inventory", "type": "function", "function": {
+                "name": "bash", "arguments": json.dumps({"command": "printf 'print(42)\\n' > report.py"}),
+            },
+        }])
+        return http_response(request, 200, json=payload)
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    client = OpenCollab(
+        workspace, provider="openai", model="inventory-fixture", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1", environment_providers={"vm-session": provider},
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+    result = await client.team(
+        "Write the inventory report.", config=config, artifacts=artifacts, trace=False,
+        isolation="vm-session", timeout=8 if timed_out else None, cleanup_timeout=8,
+    )
+
+    (environment,) = environments
+    assert requests == ["write", "answer"]
+    expected = ("stopped", "timeout", None, 4) if timed_out else ("completed", None, answer, 8)
+    assert (result.status, result.reason, result.output, result.tokens) == expected
+    assert result.metrics["execution_quiesced"] is True
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT resource_id FROM vm_leases").fetchall() == []
+    assert not Path(environment.workspace).exists()
+    assert reset_receipt.read_text() == "restored"
+    assert not (workspace / "report.py").exists()
+    location = Path(result.metrics["entry_patch"])
+    if ending == "healthy":
+        assert location.is_file() and location.suffix == ".patch"
+        subprocess.run(["git", "-C", str(workspace), "apply", str(location)], check=True, capture_output=True)
+        location = workspace
+    else:
+        (attempt,) = attempts
+        assert attempt.suffix == ".patch" and not attempt.exists()
+        assert location == Path(environment.export_directory)
+        assert location.is_dir()
+    result_file = location / "report.py"
+    assert result_file.read_text() == solution
+    executed = subprocess.run([sys.executable, str(result_file)], check=True, capture_output=True, text=True)
+    assert executed.stdout == "42\n"
 
 
 @pytest.mark.parametrize("stage", ["capture", "cleanup"])

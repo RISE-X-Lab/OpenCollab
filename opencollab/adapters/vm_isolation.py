@@ -69,7 +69,6 @@ class VMIsolationPool:
         self._owners: list[_VMOwner] = []
         self._leases: dict[Environment, _VMOwner] = {}
         self._exports: dict[Environment, Path] = {}
-        self._exported: set[Environment] = set()
         self._group: _VMOwner | None = None
         self._group_lock = asyncio.Lock()
         self._lifecycle = asyncio.Condition()
@@ -187,7 +186,7 @@ class VMIsolationPool:
                 except BaseException:
                     if operation_id in view.pending_operations:
                         raise
-        if env in self._exported:
+        if env.exported_workspace is not None:
             return
         env.retain_changes()
         await env._delegate.cleanup()
@@ -203,7 +202,7 @@ class VMIsolationPool:
                     shutil.copytree, contents, staging, symlinks=True, dirs_exist_ok=True,
                 ), propagate_cancellation=True)
                 os.replace(staging, destination)
-                self._exported.add(env)
+                env.exported_workspace = str(destination)
         except BaseException:
             env.retain_changes()
             raise
@@ -257,7 +256,6 @@ class VMIsolationPool:
             if value is owner:
                 self._leases.pop(env)
                 self._exports.pop(env)
-                self._exported.discard(env)
         if self._group is owner:
             self._group = None
 
@@ -282,7 +280,6 @@ class VMIsolationPool:
                 return
             self._leases.pop(env)
             self._exports.pop(env)
-            self._exported.discard(env)
 
     def stop_acquiring(self) -> None:
         self._closed = True

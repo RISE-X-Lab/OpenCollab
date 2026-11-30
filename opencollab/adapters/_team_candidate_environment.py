@@ -22,6 +22,7 @@ class _TeamCandidateEnvironment:
         self._delivery_pending = False
         self.delivery_diff: str | None = None
         self.delivery_paths: tuple[str, ...] = ()
+        self.exported_workspace: str | None = None
 
     @property
     def _delegate(self) -> Any:

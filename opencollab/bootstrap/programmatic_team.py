@@ -382,6 +382,10 @@ async def run_team(
     if artifacts is not None:
         _programmatic._require_json_object(artifacts / "team.json", "team manifest")
     lead = scheduler.lead_session
+    entry_patch = getattr(scheduler, "entry_patch_path", None)
+    entry_environment = getattr(lead, "env", None)
+    if entry_patch and entry_patch == getattr(entry_environment, "workspace", None):
+        entry_patch = getattr(entry_environment, "exported_workspace", None) or entry_patch
     return ProgrammaticResult(
         output=output,
         status=status,
@@ -393,7 +397,7 @@ async def run_team(
             "run_id": run_id,
             "steps": int(getattr(lead, "step_count", 0)),
             "sessions": len(scheduler.table.entries),
-            **({"entry_patch": scheduler.entry_patch_path} if getattr(scheduler, "entry_patch_path", None) else {}),
+            **({"entry_patch": entry_patch} if entry_patch else {}),
             **({"tree_snapshots": [dict(row) for row in scheduler.delivery_tree_snapshots]}
                if record_delivery_tree else {}),
             # Cleanup also persists the terminal snapshot and releases owned
