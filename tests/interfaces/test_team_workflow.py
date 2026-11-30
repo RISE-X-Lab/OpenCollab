@@ -12,6 +12,7 @@ from opencollab.bootstrap.team_config import default_team_config
 from opencollab.bootstrap.tool_registry import build_tools_for_role
 from opencollab.sdk import OpenCollab
 from tests.support.environment_test_support import local_environment_factory as local_environment_factory
+from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 
 
 def _call(name, args):
@@ -124,6 +125,93 @@ topology:
             assert output["output"]["budget"] == 99_985
         assert output["tokens"] == 30
         manifest = json.loads((Path(output["artifacts"]) / "workflow.json").read_text())
+        assert manifest["status"] == "completed"
+
+
+@pytest.mark.parametrize("kind", ["finite", "none", "path", "nan", "cycle", "invalid_text", "raises"])
+async def test_registered_workflow_records_output_format_failures(tmp_path, monkeypatch, kind):
+    workflows = tmp_path / "workflows"
+    workflows.mkdir()
+    (workflows / "measurement.py").write_text("""
+from pathlib import Path
+
+from opencollab import workflow
+
+@workflow
+async def measurement(ctx, args):
+    summary = await ctx.agent("Summarize calibration measurements.", tools=[])
+    Path(ctx.workspace_root, "measurement.txt").write_text(summary, encoding="utf-8")
+    case = args["kind"]
+    if case == "nan":
+        return {"mean": float("nan")}
+    if case == "cycle":
+        values = []
+        values.append(values)
+        return values
+    if case == "invalid_text":
+        return bytes([255]).decode("utf-8", "surrogateescape")
+    if case == "none":
+        return None
+    if case == "path":
+        return Path("measurement.txt")
+    if case == "raises":
+        raise ValueError("No sample was available.")
+    return {"mean": 21.0, "unit": "µg"}
+""", encoding="utf-8")
+    config = tmp_path / "team.yaml"
+    config.write_text(
+        "entry: analyst\nroles:\n  analyst:\n    prompt: Run the registered measurement.\n"
+        "    tools: [run_workflow]\n",
+        encoding="utf-8",
+    )
+    received = []
+
+    async def respond(request):
+        messages = json.loads(request.content)["messages"]
+        if any(message.get("content") == "Summarize calibration measurements."
+               for message in messages if message["role"] == "user"):
+            return completion_http_response(request, text="Calibration summary ready.")
+        replies = [message for message in messages if message["role"] == "tool"]
+        if replies:
+            received.append(replies[-1]["content"])
+            return completion_http_response(request, text="Observed the workflow outcome.")
+        response = completion_http_response(request).json()
+        choice = response["choices"][0]
+        choice["finish_reason"] = "tool_calls"
+        choice["message"].update(content=None, tool_calls=[
+            _call("run_workflow", {"name": "measurement", "args": {"kind": kind}, "budget": 4000}),
+        ])
+        return http_response(request, 200, json=response)
+
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", "")
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    install_sdk_transport(monkeypatch, "openai", respond)
+    artifacts = tmp_path / "run"
+    result = await OpenCollab(
+        tmp_path, model="measurement-fixture", provider="openai",
+        api_key=__name__, base_url="https://controlled.invalid/v1",
+        config={"llm_max_retries": 0, "max_output_tokens": 128},
+    ).team(
+        "Run the local measurement.", config=config, budget=15000,
+        artifacts=artifacts, trace=False, use_worktrees=False, timeout=12,
+    )
+    assert result.ok and result.output == "Observed the workflow outcome."
+    assert result.tokens == 12
+    assert (tmp_path / "measurement.txt").read_text(encoding="utf-8") == "Calibration summary ready."
+    manifest_path, = artifacts.rglob("workflow.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["tokens_spent"] == 4
+    reply, = received
+    if kind in {"nan", "cycle", "invalid_text"}:
+        assert "Workflow output is not JSON serializable:" in reply
+        assert (manifest["status"], manifest["reason"]) == ("failed", "output_format_failed")
+    elif kind == "raises":
+        assert "No sample was available." in reply
+        assert (manifest["status"], manifest["reason"]) == ("failed", "workflow_exception")
+    else:
+        outputs = {"finite": {"mean": 21.0, "unit": "µg"}, "none": None, "path": "measurement.txt"}
+        assert json.loads(reply)["output"] == outputs[kind]
         assert manifest["status"] == "completed"
 
 

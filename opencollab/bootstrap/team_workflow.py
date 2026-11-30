@@ -23,6 +23,14 @@ if TYPE_CHECKING:
     from opencollab.bootstrap.context_builder import SpawnConfig
 
 
+def _format_workflow_output(output: Any) -> Any:
+    try:
+        payload = json.dumps(output, ensure_ascii=False, allow_nan=False, default=str)
+        return json.loads(payload.encode("utf-8"))
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise ValueError(f"Workflow output is not JSON serializable: {exc}") from exc
+
+
 class TeamWorkflowTool(Tool):
     name = "run_workflow"
     description = (
@@ -116,6 +124,7 @@ class TeamWorkflowTool(Tool):
             llm=parent._llm, session_builder=build_child,
             save_dir=save_dir, trace=self._config.tracer is not None,
             return_details=True,
+            format_output=_format_workflow_output,
         ))
 
         async def cancel_workflow() -> None:
@@ -142,4 +151,4 @@ class TeamWorkflowTool(Tool):
             "stop_reason": result.stop_reason,
             "agent_failures": result.agent_failures,
             "artifacts": save_dir,
-        }, ensure_ascii=False, default=str)
+        }, ensure_ascii=False, allow_nan=False, default=str)
