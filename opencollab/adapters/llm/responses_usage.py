@@ -16,18 +16,19 @@ from opencollab.adapters.llm.types import (
 )
 
 
-def _positive_usage_int(source: Any, key: str) -> int | None:
-    value = _optional_usage_int(source, key)
-    return value if value is not None and value > 0 else None
-
 def _reported_token_counts(
     raw: dict[str, Any], *, zero_is_missing: bool = False,
 ) -> tuple[int | None, int | None, int | None]:
-    read = _positive_usage_int if zero_is_missing else _optional_usage_int
-    input_tokens = read(raw, "input_tokens")
-    output_tokens = read(raw, "output_tokens")
-    total = read(raw, "total_tokens")
-    if total is None or total < (input_tokens or 0) + (output_tokens or 0):
+    input_tokens = _optional_usage_int(raw, "input_tokens")
+    output_tokens = _optional_usage_int(raw, "output_tokens")
+    total = _optional_usage_int(raw, "total_tokens")
+    invalid_split = (
+        (input_tokens is None and raw.get("input_tokens") is not None)
+        or (output_tokens is None and raw.get("output_tokens") is not None)
+    )
+    if zero_is_missing:
+        input_tokens, output_tokens, total = input_tokens or None, output_tokens or None, total or None
+    if invalid_split or total is None or total < (input_tokens or 0) + (output_tokens or 0):
         return input_tokens, output_tokens, None
     if input_tokens is None and output_tokens is not None:
         input_tokens = total - output_tokens
