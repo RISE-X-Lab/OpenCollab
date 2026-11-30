@@ -102,7 +102,7 @@ async def _wait_for_context_cleanup(ctx: WorkflowContext, *, timeout: float) -> 
             remaining = deadline - loop.time()
             if remaining <= 0:
                 return False
-            _done, unfinished = await asyncio.wait(pending, timeout=remaining)
+            _done, unfinished = await asyncio.wait(ctx._workflow_cleanup_waiters(pending), timeout=remaining)
             if unfinished:
                 return False
         elif saw_empty:

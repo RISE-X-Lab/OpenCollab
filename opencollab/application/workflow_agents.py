@@ -211,10 +211,7 @@ class WorkflowAgentsMixin:
         # SDK-exported WorkflowBudgetExceeded raised by _acquire_budget_lease.
         from opencollab.application.workflow import WorkflowBudgetExceeded
 
-        call_task = asyncio.current_task()
-        already_owned = call_task in self._active_call_tasks
-        if call_task is not None:
-            self._active_call_tasks.add(call_task)
+        owner = self._begin_workflow_call(asyncio.current_task())
         lease = None
 
         async def run_with_lease() -> dict[str, Any] | None:
@@ -251,8 +248,7 @@ class WorkflowAgentsMixin:
         finally:
             if lease is not None:
                 self.budget.release(lease)
-            if call_task is not None and not already_owned:
-                self._active_call_tasks.discard(call_task)
+            self._finish_workflow_call(owner)
 
     async def _draft_findings_with_lease(
         self, prompt: str, *, label: str | None, budget: int | None

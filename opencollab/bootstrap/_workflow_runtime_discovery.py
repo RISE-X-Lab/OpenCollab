@@ -174,10 +174,10 @@ class _WorkflowModuleOwner:
             return
         caller = asyncio.current_task()
 
-        def pending_tasks():
-            return {task for task in getattr(ctx, "pending_cleanup_tasks", ()) if task is not caller}
+        def pending_waiters():
+            return set(ctx._workflow_cleanup_waiters(task for task in ctx.pending_cleanup_tasks if task is not caller))
 
-        if finalized and not pending_tasks():
+        if finalized and not pending_waiters():
             self.release()
             return
 
@@ -198,7 +198,7 @@ class _WorkflowModuleOwner:
             if released:
                 return
             scheduled = False
-            pending = pending_tasks()
+            pending = pending_waiters()
             watched.intersection_update(pending)
             if pending:
                 saw_empty = False

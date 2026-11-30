@@ -224,7 +224,7 @@ class WorkflowContext(
         self._workspace_release_lock = asyncio.Lock()
         self._workflow_imports: ExitStack | None = None
         self._workflow_body_task: asyncio.Task[Any] | None = None
-        self._active_call_tasks: set[asyncio.Task[Any]] = set()
+        self._active_call_tasks: dict[asyncio.Task[Any], asyncio.Future[None]] = {}
         self._active_session_tasks: set[asyncio.Task[Any]] = set()
         self._environment_acquisitions: set[asyncio.Future[Any]] = set()
         self._agent_failures: list[dict[str, Any]] = []
@@ -485,7 +485,7 @@ class WorkflowContext(
                 await asyncio.sleep(0)
                 continue
             saw_empty = False
-            await asyncio.wait(pending)
+            await asyncio.wait(self._workflow_cleanup_waiters(pending))
             await asyncio.sleep(0)
 
     @property
@@ -504,7 +504,7 @@ class WorkflowContext(
                     subscriber_tasks.add(task)
         owned = (
             self._pending_cleanup_tasks
-            | self._active_call_tasks
+            | self._active_call_tasks.keys()
             | self._active_session_tasks
             | self._deferred_candidate_cleanups
             | subscriber_tasks
@@ -589,9 +589,7 @@ class WorkflowContext(
         )
         timeout = self._normalize_timeout(timeout)
         call_task = asyncio.current_task()
-        already_owned = call_task in self._active_call_tasks
-        if call_task is not None:
-            self._active_call_tasks.add(call_task)
+        owner = self._begin_workflow_call(call_task)
         slot_acquired = False
         slot_handed_to_cleanup = False
         lease: _BudgetLease | None = None
@@ -670,8 +668,7 @@ class WorkflowContext(
                 self._semaphore.release()
             if permit_token is not None:
                 self._active_concurrency_permit.reset(permit_token)
-            if call_task is not None and not already_owned:
-                self._active_call_tasks.discard(call_task)
+            self._finish_workflow_call(owner)
 
     async def _run_agent(
         self,

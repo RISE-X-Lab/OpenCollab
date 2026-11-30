@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -40,15 +40,27 @@ class WorkflowRuntimeMixin:
 
     @contextmanager
     def _own_workflow_call(self) -> Iterator[None]:
-        current = asyncio.current_task()
-        already_owned = current in self._active_call_tasks
-        if current is not None:
-            self._active_call_tasks.add(current)
+        owner = self._begin_workflow_call(asyncio.current_task())
         try:
             yield
         finally:
-            if current is not None and not already_owned:
-                self._active_call_tasks.discard(current)
+            self._finish_workflow_call(owner)
+
+    def _begin_workflow_call(self, task: asyncio.Task[Any] | None) -> asyncio.Task[Any] | None:
+        if task is None or task in self._active_call_tasks:
+            return None
+        self._active_call_tasks[task] = asyncio.get_running_loop().create_future()
+        return task
+
+    def _finish_workflow_call(self, owner: asyncio.Task[Any] | None) -> None:
+        if owner is not None:
+            self._active_call_tasks.pop(owner).set_result(None)
+
+    def _workflow_cleanup_waiters(
+        self, tasks: Iterable[asyncio.Task[Any]],
+    ) -> tuple[asyncio.Future[Any], ...]:
+        # A caller task may keep running after its last workflow call returns.
+        return tuple(self._active_call_tasks.get(task, task) for task in tasks)
 
     @staticmethod
     def _lease_cleanup_tasks(

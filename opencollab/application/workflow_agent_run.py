@@ -93,10 +93,7 @@ class WorkflowAgentRunMixin:
                 reserved={"structured_output", "submit_findings"},
             )
         self._raise_if_environment_revoked()
-        call = asyncio.current_task()
-        already_owned = call in self._active_call_tasks
-        if call is not None:
-            self._active_call_tasks.add(call)
+        owner = self._begin_workflow_call(asyncio.current_task())
         lease = None
         budget_token = None
         released = False
@@ -221,5 +218,4 @@ class WorkflowAgentRunMixin:
                 self._active_budget_lease.reset(budget_token)
             if lease is not None and not released:
                 self._release_lease_when_quiescent(lease, release_slot=False)
-            if call is not None and not already_owned:
-                self._active_call_tasks.discard(call)
+            self._finish_workflow_call(owner)
