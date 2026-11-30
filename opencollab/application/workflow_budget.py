@@ -298,7 +298,7 @@ class WorkflowBudgetMixin:
             # Register sibling calls before the first uncapped allowance is chosen.
             await asyncio.sleep(0)
             while True:
-                await self._wait_for_admission(self._budget_lock.acquire, deadline)
+                await self._wait_for_admission(self._budget_lock.acquire, deadline, release=self._budget_lock.release)
                 try:
                     remaining = self.budget.remaining()
                     if remaining == float("inf"):

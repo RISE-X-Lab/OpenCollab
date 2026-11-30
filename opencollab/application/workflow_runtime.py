@@ -19,6 +19,7 @@ from typing import Any
 
 from opencollab.application.async_timeout import (
     CallerTimeoutError,
+    await_owned_operation,
     consume_task_result,
 )
 from opencollab.application.workflow_budget import _ConcurrencyPermit
@@ -142,7 +143,7 @@ class WorkflowRuntimeMixin:
             )
             return await operation()
 
-        await self._wait_for_admission(self._semaphore.acquire, deadline)
+        await self._wait_for_admission(self._semaphore.acquire, deadline, release=self._semaphore.release)
         permit = _ConcurrencyPermit(owner=current, pending_cleanup_tasks=[])
         token = self._active_concurrency_permit.set(permit)
         handed_to_cleanup = False
@@ -162,15 +163,39 @@ class WorkflowRuntimeMixin:
             if not handed_to_cleanup:
                 self._semaphore.release()
 
-    async def _wait_for_admission(self, wait: Callable[[], Awaitable[Any]], deadline: float | None) -> None:
+    async def _wait_for_admission(
+        self,
+        wait: Callable[[], Awaitable[Any]],
+        deadline: float | None,
+        *,
+        release: Callable[[], None] | None = None,
+    ) -> None:
         remaining = self._remaining_timeout(deadline)
         if remaining is None:
             await wait()
             return
+        owner = asyncio.ensure_future(wait())
+
+        async def undo_admission() -> None:
+            owner.cancel()
+            await asyncio.wait({owner})
+            try:
+                owner.result()
+            except BaseException:
+                return
+            if release is not None:
+                release()
+
+        # A grant can arrive in the same event-loop turn as cancellation.
         try:
-            await asyncio.wait_for(wait(), remaining)
-        except asyncio.TimeoutError as exc:
-            raise CallerTimeoutError from exc
+            done, _ = await asyncio.wait({owner}, timeout=remaining)
+        except asyncio.CancelledError:
+            await await_owned_operation(undo_admission())
+            raise
+        if not done or (deadline is not None and time.monotonic() >= deadline):
+            await await_owned_operation(undo_admission(), propagate_cancellation=True)
+            raise CallerTimeoutError
+        owner.result()
 
     def _track_pending_cleanup(self, task: asyncio.Task[Any]) -> None:
         """Own a background cleanup task and always consume its final result."""

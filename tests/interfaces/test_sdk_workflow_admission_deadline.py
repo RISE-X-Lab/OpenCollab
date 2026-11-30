@@ -10,7 +10,8 @@ from tests.support.provider_sdk_http import completion_http_response, install_sd
 
 
 @pytest.mark.parametrize("held_resource", ["budget", "slot"])
-async def test_expired_agent_run_releases_its_reservations_without_starting(tmp_path, monkeypatch, held_resource):
+@pytest.mark.parametrize("interruption", ["deadline", "cancel_with_grant"])
+async def test_abandoned_agent_run_releases_its_reservations(tmp_path, monkeypatch, held_resource, interruption):
     started, release = asyncio.Event(), asyncio.Event()
     requests = []
     monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
@@ -39,13 +40,54 @@ async def test_expired_agent_run_releases_its_reservations_without_starting(tmp_
         ))
         try:
             await asyncio.wait_for(started.wait(), 5)
-            expired = await asyncio.wait_for(asyncio.create_task(ctx.agent_run(
-                "Start only with a timely grant.", label="expired", tools=[], budget=10_000, timeout=0.3,
-            )), 3)
-            actual = expired.status, expired.reason, expired.tokens, expired.session_id
-            assert actual == ("stopped", "timeout", 0, None)
-            assert expired.cleanup_complete and expired.workspace_ready
-            assert requests == ["Prepare the inventory."] and not holder.done()
+            cancellations = []
+            cancellation_requests = []
+
+            async def next_role():
+                try:
+                    return await ctx.agent_run(
+                        "Start only with a timely grant.", label="waiting", tools=[], budget=10_000,
+                        timeout=0.3 if interruption == "deadline" else 4,
+                    )
+                except asyncio.CancelledError as exc:
+                    cancellations.append(exc.args)
+                    return None
+
+            waiting = asyncio.create_task(next_role())
+            if interruption == "cancel_with_grant":
+                resource = ctx.budget if held_resource == "budget" else ctx._semaphore
+                release_resource = resource.release
+                loop = asyncio.get_running_loop()
+
+                def cancel_waiter():
+                    if not cancellation_requests:
+                        cancellation_requests.append(waiting.cancel("operator stopped at admission"))
+
+                def release_then_cancel(*args, **kwargs):
+                    release_resource(*args, **kwargs)
+                    loop.call_soon(cancel_waiter)
+
+                monkeypatch.setattr(resource, "release", release_then_cancel)
+
+                async def wait_until_queued():
+                    while True:
+                        queue = resource._release_event if held_resource == "budget" else resource
+                        if queue is not None and queue._waiters:
+                            return
+                        await asyncio.sleep(0)
+
+                await asyncio.wait_for(wait_until_queued(), 2)
+                release.set()
+            result = await asyncio.wait_for(waiting, 5)
+            if interruption == "deadline":
+                actual = result.status, result.reason, result.tokens, result.session_id
+                assert actual == ("stopped", "timeout", 0, None)
+                assert result.cleanup_complete and result.workspace_ready
+                assert not holder.done()
+            else:
+                assert result is None and cancellation_requests == [True]
+                assert cancellations == [("operator stopped at admission",)]
+            assert requests == ["Prepare the inventory."]
         finally:
             release.set()
             await holder
