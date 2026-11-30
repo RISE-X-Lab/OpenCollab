@@ -55,6 +55,7 @@ class AutoSaveSubscriber(EventPublisherPort):
         self._last_error: Exception | None = None
         self._failure_count = 0
         self._pending = False
+        self._pending_admission: asyncio.Future[None] | None = None
         self._pending_results: list[asyncio.Future[bool | Exception]] = []
 
     @property
@@ -79,16 +80,21 @@ class AutoSaveSubscriber(EventPublisherPort):
         # caller continues mutating session state, without waiting for I/O.
         await asyncio.sleep(0)
 
-    def enqueue(self) -> asyncio.Task[None] | None:
-        """Flush the latest generation through the owned persistence worker."""
-        return self._enqueue()
+    def enqueue(self, *, after: asyncio.Future[None] | None = None) -> asyncio.Task[None]:
+        """Queue a save, optionally waiting for writer admission before capture."""
+        return self._enqueue(after=after)
 
     def enqueue_with_result(self) -> tuple[asyncio.Task[None], asyncio.Future[bool | Exception]]:
         """Report whether this or a newer coalesced snapshot was saved."""
         result: asyncio.Future[bool | Exception] = asyncio.get_running_loop().create_future()
         return self._enqueue(result), result
 
-    def _enqueue(self, result: asyncio.Future[bool | Exception] | None = None) -> asyncio.Task[None]:
+    def _enqueue(
+        self,
+        result: asyncio.Future[bool | Exception] | None = None,
+        *,
+        after: asyncio.Future[None] | None = None,
+    ) -> asyncio.Task[None]:
         """Queue one generation, coalescing it behind an active write."""
         loop = asyncio.get_running_loop()
         self._pending = True
@@ -101,6 +107,8 @@ class AutoSaveSubscriber(EventPublisherPort):
             owner = None
         if result is not None:
             self._pending_results.append(result)
+        if after is not None:
+            self._pending_admission = after
         if owner is not None and not owner.done():
             return owner
         owner = loop.create_task(self._drain_latest())
@@ -117,7 +125,13 @@ class AutoSaveSubscriber(EventPublisherPort):
             self._pending = False
             waiting.extend(self._pending_results)
             self._pending_results.clear()
+            admission, self._pending_admission = self._pending_admission, None
             try:
+                if admission is not None:
+                    cancelled = await self._wait_owned(admission) or cancelled
+                    if admission.cancelled():
+                        raise RuntimeError("auto-save writer admission was cancelled")
+                    admission.result()
                 operation = self._save if self._prepare is None else self._prepare()
             except Exception as exc:
                 error = exc

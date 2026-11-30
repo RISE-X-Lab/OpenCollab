@@ -1460,6 +1460,10 @@ class Session:
     def enqueue_auto_save(self) -> asyncio.Task[None] | None:
         if self._auto_save_subscriber is None:
             return None
+        if self._autosave_acquisition is not None:
+            # Turn admission validates the writer on a worker and keeps it
+            # through pending subscriber saves.
+            return self._auto_save_subscriber.enqueue(after=self._autosave_acquisition)
         with self._autosave_access(self._auto_save_path, settle=True, require_current=True):
             return self._auto_save_subscriber.enqueue()
 
