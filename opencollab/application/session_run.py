@@ -840,30 +840,36 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             await self.finish_step(pending.latency)
             return
 
+        truncated = response.finish_reason in _INCOMPLETE_RESPONSE_REASONS
+        use_submit_reserve = (
+            response.finish_reason in _OUTPUT_LIMIT_REASONS and self._can_use_preserved_submit_budget()
+        )
+        if truncated and not use_submit_reserve:
+            # Observers can export a snapshot as soon as they see the partial text.
+            self.state.append_message({
+                "role": "system",
+                "content": "[Output truncated by the provider. Partial response preserved; session stopped.]",
+            })
+            self.clear_pending_step()
+            self.state.transition_to(SessionPhase.STOPPED, reason=_TRUNCATED_OUTPUT_REASON)
+            if has_content and not getattr(response, "content_from_reasoning", False):
+                # Team failure delivery reads this reply while the public turn keeps its answer lookup.
+                self.state.start_active_turn(reply_start)
+                self.state.clear_active_turn(retain_answer=True)
+
         if has_content:
             await self.event_publisher.emit(self.event_factory.text_delta(response.content))
 
-        if response.finish_reason in _INCOMPLETE_RESPONSE_REASONS:
-            if response.finish_reason in _OUTPUT_LIMIT_REASONS and self._can_use_preserved_submit_budget():
+        if truncated:
+            if use_submit_reserve:
                 await self._begin_wind_down(
                     budget_spent=True, watchdog_tripped=False, low_yield_tripped=False,
                     defer_first_attempt=True,
                 )
                 self.state.transition_to(SessionPhase.AUTOSAVING)
-                return
-            reason = _TRUNCATED_OUTPUT_REASON
-            self.state.append_message({
-                "role": "system",
-                "content": "[Output truncated by the provider. Partial response preserved; session stopped.]",
-            })
-            await self.event_publisher.emit(self.event_factory.error(reason))
-            self.clear_pending_step()
-            self.state.transition_to(SessionPhase.STOPPED, reason=reason)
-            if has_content and not getattr(response, "content_from_reasoning", False):
-                # Team failure delivery reads this reply while the public turn keeps its answer lookup.
-                self.state.start_active_turn(reply_start)
-                self.state.clear_active_turn(retain_answer=True)
-            await self.finish_step(pending.latency)
+            else:
+                await self.event_publisher.emit(self.event_factory.error(_TRUNCATED_OUTPUT_REASON))
+                await self.finish_step(pending.latency)
             return
 
         if response.tool_calls:
