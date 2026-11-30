@@ -105,7 +105,8 @@ def test_cli_one_shot_terminal_exit_preserves_output_and_cleanup(
         def team_roster(self):
             return []
 
-        async def run_turn(self, aid, line, *, cancel_event=None):
+        async def run_turn(self, aid, line, *, cancel_event=None, on_accepted=None):
+            on_accepted()
             raise SchedulerTurnError(aid, phase, reason, "partial answer")
 
         def agent_step_count(self, aid):
@@ -149,7 +150,8 @@ async def test_cli_interactive_failed_turn_accepts_a_followup(monkeypatch, tmp_p
         def team_roster(self):
             return []
 
-        async def run_turn(self, aid, line, *, cancel_event=None):
+        async def run_turn(self, aid, line, *, cancel_event=None, on_accepted=None):
+            on_accepted()
             calls.append(line)
             if len(calls) == 1:
                 raise SchedulerTurnError(aid, phase, reason, None)
@@ -190,7 +192,8 @@ async def test_cli_hold_preserves_inspection_before_failed_exit(monkeypatch, tmp
         def team_roster(self):
             return []
 
-        async def run_turn(self, aid, line, *, cancel_event=None):
+        async def run_turn(self, aid, line, *, cancel_event=None, on_accepted=None):
+            on_accepted()
             raise SchedulerTurnError(aid, phase, reason, None)
 
         def agent_step_count(self, aid):

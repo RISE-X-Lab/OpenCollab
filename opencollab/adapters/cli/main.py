@@ -426,12 +426,16 @@ async def _run(
             nonlocal one_shot_error
             # The queued target belongs to this turn; focus belongs to the prompt.
             tui.reset()
-            tui.record_user_message(target_aid, line)
             tui.start_turn(target_aid)
             failure: SchedulerTurnError | None = None
             cancel_token = turn_cancel.set(cancel)
+
+            def render_input() -> None:
+                tui.record_user_message(target_aid, line)
+                tui.start_turn(target_aid)
+
             try:
-                await scheduler.run_turn(target_aid, line, cancel_event=cancel)
+                await scheduler.run_turn(target_aid, line, cancel_event=cancel, on_accepted=render_input)
             except SchedulerTurnError as exc:
                 failure = exc
             except KeyboardInterrupt:

@@ -114,7 +114,13 @@ def test_cli_finishes_interrupted_tool_turn_before_accepting_follow_up(tmp_path,
     assert second == [
         *first, {"role": "assistant", "content": recovered_answer}, {"role": "user", "content": follow_up},
     ]
-    assert recovered_answer in result.output and follow_up_answer in result.output
+    transcript_lines = [
+        line.strip() for line in result.output.splitlines()
+        if any(text in line for text in (recovered_answer, follow_up, follow_up_answer))
+    ]
+    assert transcript_lines == [
+        f"◆ {recovered_answer}", f"❯ {follow_up}", f"◆ {follow_up_answer}",
+    ]
     assert reads == ["note.txt"]
     assert (interrupted.read_bytes(), journal.read_bytes()) == saved_bytes
 

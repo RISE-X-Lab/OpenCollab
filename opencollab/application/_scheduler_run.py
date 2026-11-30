@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 
 from opencollab.application._session_run_shared import (
     _FILTERED_OUTPUT_REASON,
@@ -64,6 +65,7 @@ class SchedulerRunMixin:
         user_message: str,
         *,
         cancel_event: asyncio.Event | None = None,
+        on_accepted: Callable[[], None] | None = None,
     ) -> str:
         """Send an external user turn to ``aid`` and wait for team quiescence.
 
@@ -72,6 +74,8 @@ class SchedulerRunMixin:
         with a fresh task. So "all tasks done" is no longer the end — the team
         is finished only when no task is running, no pending table is
         outstanding, and every session is terminal or idle (``_quiescent``).
+
+        ``on_accepted`` runs synchronously after the new input is recorded.
         """
         if isinstance(aid, bool) or not isinstance(aid, int) or aid < 0:
             raise ValueError("Agent aid must be a non-negative integer.")
@@ -88,7 +92,7 @@ class SchedulerRunMixin:
                 if cancel_event is not None:
                     self._turn_cancel_events[aid] = cancel_event
                 try:
-                    return await self._run_turn_exclusive(aid, user_message)
+                    return await self._run_turn_exclusive(aid, user_message, on_accepted=on_accepted)
                 finally:
                     self._completed_public_turn_answers.pop(aid, None)
                     if self._turn_cancel_events.get(aid) is cancel_event:
@@ -110,7 +114,9 @@ class SchedulerRunMixin:
                 if self._active_run_tasks.get(current_task) == aid:
                     self._active_run_tasks.pop(current_task, None)
 
-    async def _run_turn_exclusive(self, aid: int, user_message: str) -> str:
+    async def _run_turn_exclusive(
+        self, aid: int, user_message: str, *, on_accepted: Callable[[], None] | None = None,
+    ) -> str:
         """Drive one externally visible agent turn under its per-aid lock."""
         # A prebuilt team must be seated before the first model call, so the
         # roster an assigned topology names is the roster that ran. No-op unless
@@ -189,6 +195,11 @@ class SchedulerRunMixin:
                 f"Cannot run user turn for aid {aid}: no token budget is available."
             )
         await self._append_user_turn_txn(aid, session, user_message, prior_lease)
+        if on_accepted is not None and not self._shutting_down:
+            try:
+                on_accepted()
+            except Exception:
+                logger.exception("external turn admission callback failed for aid %s", aid)
         if self._shutting_down:
             self._release_turn_lease(aid)
             raise RuntimeError("Cannot run scheduler: scheduler is shutting down.")
