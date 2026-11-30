@@ -657,7 +657,11 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             )
             try:
                 return await self._complete_with_choice(messages, tools, "auto", snipped_exchanges)
+            except (_TokenBudgetStop, _TeamBudgetStop):
+                raise
             except Exception as fallback_exc:
+                if self._is_context_overflow(fallback_exc) or self._is_retryable_provider_error(fallback_exc):
+                    raise fallback_exc from exc
                 if hasattr(exc, "add_note"):
                     exc.add_note(
                         "Retrying with tool_choice='auto' also failed: "
