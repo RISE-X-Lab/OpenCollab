@@ -247,10 +247,10 @@ def _parse_usage(
     reasoning_tokens = _usage_int(raw_usage.get("completion_tokens_details"), "reasoning_tokens")
     if input_tokens == 0:
         input_tokens = total = None
-    if output_tokens == 0:
+    if output_tokens == 0 or _optional_usage_int(raw_usage, "completion_tokens") == 0:
         plain_message = to_plain_data(message)
-        # A total implying zero output conflicts with generated content.
-        if reasoning_tokens or not isinstance(plain_message, dict) or any(
+        # Keep an explicit zero only when the total and the reply agree.
+        if output_tokens != 0 or reasoning_tokens or not isinstance(plain_message, dict) or any(
             plain_message.get(key) for key in (
                 "content", "refusal", "reasoning_content", "reasoning", "tool_calls", "function_call", "audio",
             )
