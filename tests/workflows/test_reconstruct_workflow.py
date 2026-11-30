@@ -617,15 +617,15 @@ async def test_reconstruct_evaluator_can_run_the_candidate_as_a_module(
         "assert resolve_name(f\"{__package__.rsplit('.', 1)[0]}._oc_evaluate_helpers:measure\") is measure\n"
     )
     module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
-    make_temporary = module.mkdtemp
+    make_temporary = module._allocate_evaluation_directory
 
-    def deny_workspace_creation(*, dir, **kwargs):
-        if dir == workspace:
+    def deny_workspace_creation(parent):
+        if parent == workspace:
             raise PermissionError(errno.EACCES, "workspace forbids new directories")
-        return make_temporary(dir=dir, **kwargs)
+        return make_temporary(parent)
 
     if not writable:
-        monkeypatch.setattr(module, "mkdtemp", deny_workspace_creation)
+        monkeypatch.setattr(module, "_allocate_evaluation_directory", deny_workspace_creation)
     if sidecar:
         resource_path = package / f"candidate{sidecar}"
         lookup = f"Path(__file__).with_suffix({sidecar!r})"
@@ -724,13 +724,13 @@ async def test_reconstruct_evaluates_a_writable_file_in_a_read_only_workspace(
         "print(json.dumps([solve(value) for value in json.loads(sys.argv[1])]))\n"
     )
     module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
-    make_temporary = module.mkdtemp
+    make_temporary = module._allocate_evaluation_directory
     evaluated = []
 
-    def deny_workspace_creation(*, dir, **kwargs):
-        if dir in (workspace, program.parent):
+    def deny_workspace_creation(parent):
+        if parent in (workspace, program.parent):
             raise PermissionError(errno.EACCES, "directory forbids creating staging directories")
-        return make_temporary(dir=dir, **kwargs)
+        return make_temporary(parent)
 
     async def evaluate(path, inputs):
         relative_path = path.relative_to(workspace / ".oc_candidates")
@@ -757,7 +757,7 @@ async def test_reconstruct_evaluates_a_writable_file_in_a_read_only_workspace(
             raise ValueError("evaluator returned invalid measurements")
         return [{"ok": True, "output": value} for value in json.loads(stdout)]
 
-    monkeypatch.setattr(module, "mkdtemp", deny_workspace_creation)
+    monkeypatch.setattr(module, "_allocate_evaluation_directory", deny_workspace_creation)
     task = make_task(workspace, candidate_file=candidate_file, evaluate=evaluate, oracle=lambda xs: 3 * _oracle(xs))
     run = reconstruct(
         ScriptedContext(workspace, programs=[source], candidate_file=candidate_file),

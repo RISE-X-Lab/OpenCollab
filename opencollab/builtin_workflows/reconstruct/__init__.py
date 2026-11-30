@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import mkstemp
 from typing import Any, Awaitable, Callable, Sequence
 
 from opencollab.application.exception_notes import add_exception_note
@@ -285,9 +285,46 @@ def _stage_relative_gitfile(source: Path, staged: Path) -> bool:
     return True
 
 
+_EVALUATION_PREFIX = "_oc_evaluate_"
+_EVALUATION_OWNER_SUFFIX = ".reconstruct-stage"
+_EVALUATION_OWNER = b"OpenCollab Reconstruct evaluation\n"
+
+
+def _evaluation_owner_path(directory: Path) -> Path:
+    return directory.with_name(f".{directory.name}{_EVALUATION_OWNER_SUFFIX}")
+
+
+def _is_evaluation_owner(path: Path) -> bool:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        with path.open("rb") as owner:
+            return owner.read(len(_EVALUATION_OWNER) + 1) == _EVALUATION_OWNER
+    except OSError:
+        return False
+
+
+def _allocate_evaluation_directory(parent: Path) -> tuple[Path, Path]:
+    while True:
+        fd, filename = mkstemp(dir=parent, prefix=f".{_EVALUATION_PREFIX}", suffix=_EVALUATION_OWNER_SUFFIX)
+        owner = Path(os.path.abspath(filename))
+        directory = owner.with_name(owner.name[1:].removesuffix(_EVALUATION_OWNER_SUFFIX))
+        try:
+            # Publish ownership before the directory can appear in another evaluation.
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(_EVALUATION_OWNER)
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            owner.unlink()
+            continue
+        except BaseException as error:
+            _remove_candidate_file(owner, "evaluation registration", error)
+            raise
+        return directory, owner
+
+
 @contextmanager
 def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iterator[Path]:
-    prefix = "_oc_evaluate_stage_"
     original = Path(os.path.abspath(program))
     source = Path(os.path.abspath(workspace))
     if original.is_relative_to(source):
@@ -300,7 +337,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
         locations.insert(1, workspace / relative.parent)
     for parent in locations:
         try:
-            directory = Path(os.path.abspath(mkdtemp(dir=parent, prefix=prefix)))
+            directory, owner = _allocate_evaluation_directory(parent)
         except OSError as exc:
             if parent == archive.parent or exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS}:
                 raise
@@ -329,11 +366,14 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             except PermissionError:
                 siblings = []
             for sibling in siblings:
-                if sibling in (target, directory, archive_dir) or sibling.name == "__pycache__":
+                if sibling in (target, directory, owner, archive_dir) or sibling.name == "__pycache__":
                     continue
                 is_directory = sibling.is_dir()
-                if is_directory and sibling.name.startswith(prefix):
-                    # Other staging trees would expand test discovery into another evaluation.
+                if (is_directory and sibling.name.startswith(_EVALUATION_PREFIX)
+                        and _is_evaluation_owner(_evaluation_owner_path(sibling))):
+                    continue
+                if (sibling.name.startswith(f".{_EVALUATION_PREFIX}") and sibling.suffix == _EVALUATION_OWNER_SUFFIX
+                        and _is_evaluation_owner(sibling)):
                     continue
                 if is_directory or sibling.is_file():
                     if sibling.name == ".git" and not is_directory and _stage_relative_gitfile(sibling, staged):
@@ -358,6 +398,8 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             if error is None:
                 raise
             add_exception_note(error, f"candidate evaluation directory cleanup failed for {directory.name} ({exc})")
+        else:
+            _remove_candidate_file(owner, "evaluation registration", error)
 
 
 @workflow(

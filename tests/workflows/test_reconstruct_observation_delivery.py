@@ -278,7 +278,10 @@ def test_invoice_migration():
     first_staged = asyncio.Event()
     second_finished = asyncio.Event()
     receipts: dict[str, list[tuple[int, str]]] = {"first": [], "second": []}
-    program = "def solve(value):\n    return value + 5\n"
+    helpers = workspace / "_oc_evaluate_stage_helpers"
+    helpers.mkdir()
+    (helpers / "__init__.py").write_text("def invoice(value):\n    return value + 5\n", encoding="utf-8")
+    program = "from _oc_evaluate_stage_helpers import invoice\n\ndef solve(value):\n    return invoice(value)\n"
 
     async def evaluate(label, candidate, inputs):
         if label == "first" and not receipts[label]:
@@ -339,7 +342,8 @@ def test_invoice_migration():
             assert "1 passed" in report, report
         assert result.output["final_score"] == 1.0
         assert (workspace / f"{label}.py").read_text(encoding="utf-8") == program
-    assert not list(workspace.glob("_oc_evaluate_*"))
+    assert set(workspace.glob("_oc_evaluate_*")) == {helpers}
+    assert not list(workspace.glob("._oc_evaluate_*.reconstruct-stage"))
 
 
 @pytest.mark.parametrize("layout", ["repository", "worktree", "submodule", "nested-submodule"])
@@ -447,14 +451,14 @@ def solve(value):
     module_path = delivered.relative_to(source_directory)
     if archive_fallback:
         reconstruct_module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
-        mkdtemp = reconstruct_module.mkdtemp
+        allocate = reconstruct_module._allocate_evaluation_directory
 
-        def make_evaluation_directory(*, dir, prefix):
-            if dir in {tmp_path, package}:
+        def make_evaluation_directory(parent):
+            if parent in {tmp_path, package}:
                 raise PermissionError(errno.EACCES, "staging directory creation denied")
-            return mkdtemp(dir=dir, prefix=prefix)
+            return allocate(parent)
 
-        monkeypatch.setattr(reconstruct_module, "mkdtemp", make_evaluation_directory)
+        monkeypatch.setattr(reconstruct_module, "_allocate_evaluation_directory", make_evaluation_directory)
     reevaluated = []
 
     async def evaluate(candidate, inputs):
