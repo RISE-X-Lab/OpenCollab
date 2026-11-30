@@ -390,6 +390,36 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
         excluded = {directory, owner, archive_dir}
         dependency_references: dict[Path, Path] = {}
 
+        def preserve_relative_pointer(sibling: Path, destination: Path, pointer: Path) -> bool:
+            referent = Path(os.path.abspath(sibling.parent / pointer))
+            alias = Path(os.path.abspath(destination.parent / pointer))
+            if alias != dependency_base.joinpath(*referent.parts[1:]):
+                return False
+
+            # An external directory link can change how a later ".." is resolved.
+            for length in range(1, len(pointer.parts) + 1):
+                prefix = Path(*pointer.parts[:length])
+                intermediate = sibling.parent / prefix
+                logical = Path(os.path.abspath(intermediate))
+                if logical.is_relative_to(source_root) or not intermediate.is_symlink():
+                    continue
+                try:
+                    target = intermediate.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    continue
+                if not target.is_relative_to(physical_root):
+                    dependency_references[Path(os.path.abspath(destination.parent / prefix))] = target
+                    return True
+
+            try:
+                target = (sibling.parent / pointer).resolve()
+            except (OSError, RuntimeError):
+                return True
+            dependency_references[alias] = (
+                staged_root / target.relative_to(physical_root) if target.is_relative_to(physical_root) else target
+            )
+            return True
+
         def link_dependency(sibling: Path, destination: Path) -> None:
             if sibling in excluded or _is_evaluation_artifact(sibling):
                 return
@@ -407,14 +437,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                     if pointer.is_absolute():
                         preserve_pointer = not is_directory or not pointer.resolve().is_relative_to(physical_root)
                     else:
-                        referent = Path(os.path.abspath(sibling.parent / pointer))
-                        alias = Path(os.path.abspath(destination.parent / pointer))
-                        preserve_pointer = alias == dependency_base.joinpath(*referent.parts[1:])
-                        if preserve_pointer:
-                            dependency_references[alias] = (
-                                staged_root / referent.relative_to(source_root)
-                                if referent.is_relative_to(source_root) else referent
-                            )
+                        preserve_pointer = preserve_relative_pointer(sibling, destination, pointer)
                     if preserve_pointer:
                         destination.symlink_to(pointer, target_is_directory=is_directory)
                         return
@@ -476,7 +499,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                     continue
                 if alias_parent.is_relative_to(temporary_root):
                     alias.parent.mkdir(parents=True, exist_ok=True)
-                    alias.symlink_to(os.path.relpath(target, start=alias.parent), target_is_directory=target.is_dir())
+                    alias.symlink_to(os.path.relpath(target, start=alias_parent), target_is_directory=target.is_dir())
         directory.chmod((parent.stat().st_mode & 0o777) | 0o700)
         yield parent / staged.relative_to(directory.parent)
     except BaseException as exc:

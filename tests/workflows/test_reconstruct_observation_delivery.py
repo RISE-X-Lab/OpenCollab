@@ -379,10 +379,19 @@ def test_invoice_migration():
 
 @pytest.mark.parametrize("copy_files", [False, True], ids=["same-filesystem", "copy-fallback"])
 async def test_reconstruct_fallback_preserves_dependency_git_metadata(tmp_path, monkeypatch, copy_files):
-    external = tmp_path / "external_rules"
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    external = projects / "external_rules"
     external.mkdir()
     (external / "rates.txt").write_text("1\n", encoding="utf-8")
-    workspace = tmp_path / "workspace"
+    (external / "edition").mkdir()
+    (projects / "current_catalog").symlink_to("external_rules/edition", target_is_directory=True)
+    workspace = projects / "workspace"
+    workspace.mkdir()
+    if copy_files:
+        alias = tmp_path / "workspace_link"
+        alias.symlink_to(workspace, target_is_directory=True)
+        workspace = alias
     package = workspace / "src" / "solver"
     package.mkdir(parents=True)
     (package.parent / "__init__.py").touch()
@@ -396,6 +405,7 @@ async def test_reconstruct_fallback_preserves_dependency_git_metadata(tmp_path, 
     (repository / "shared_rules.txt").symlink_to("../shared_rules.txt")
     (repository / "external_rates.txt").symlink_to("../../external_rules/rates.txt")
     (repository / "catalog").symlink_to(external, target_is_directory=True)
+    (repository / "published_rates.txt").symlink_to("../../current_catalog/../rates.txt")
     git(repository, "add", ".")
     git(repository, "commit", "-qm", "Record inventory rules")
     git(repository, "-c", "tag.gpgsign=false", "tag", "v1.2.3")
@@ -430,7 +440,7 @@ def solve(value):
         text=True,
     ).strip()
     adjustment = sum(int((repository / name).read_text()) for name in (
-        "current_rules.txt", "shared_rules.txt", "external_rates.txt", "catalog/rates.txt",
+        "current_rules.txt", "shared_rules.txt", "external_rates.txt", "catalog/rates.txt", "published_rates.txt",
     ))
     return [value + adjustment, tag]
 
@@ -448,11 +458,12 @@ if __name__ == "__main__":
         assert (dependency / "shared_rules.txt").readlink() == Path("../shared_rules.txt")
         assert (dependency / "external_rates.txt").readlink() == Path("../../external_rules/rates.txt")
         assert (dependency / "catalog").readlink() == external
+        assert (dependency / "published_rates.txt").readlink() == Path("../../current_catalog/../rates.txt")
         return [{"ok": True, "output": output} for output in outputs]
 
     task = ReconstructionTask(
         input_type="integer", input_constraints="Any integer.", function_name="solve", workspace=workspace,
-        oracle=lambda value: [value + 9, "v1.2.3"], evaluate=evaluate, candidate_file=filename,
+        oracle=lambda value: [value + 10, "v1.2.3"], evaluate=evaluate, candidate_file=filename,
         random_inputs=lambda count, exclude: [1, 2], tools=builtin_tools("file_write"),
     )
     result = await OpenCollab(workspace, model="scripted-local-model").workflow(
@@ -463,7 +474,7 @@ if __name__ == "__main__":
     assert result.ok, result.reason
     assert result.output["promotions"] == 1
     assert git(repository, "--no-optional-locks", "status", "--porcelain") == ""
-    assert await execute(workspace / filename, [9], workspace, as_module=True) == [[18, "v1.2.3"]]
+    assert await execute(workspace / filename, [9], workspace, as_module=True) == [[19, "v1.2.3"]]
 
 
 @pytest.mark.parametrize("layout", ["repository", "worktree", "submodule", "nested-submodule"])
