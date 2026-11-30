@@ -293,56 +293,80 @@ def _rebase_worktree_config_includes(source: Path, staged: Path) -> None:
             )
 
 
-def _project_worktree_gitdir(gitdir: Path, staged: Path, metadata: Path) -> Path:
-    config = gitdir / "config"
-    if not config.is_file():
-        return gitdir
-    try:
-        subprocess.check_output(
-            ["git", "config", "--includes", "--file", config, "--get", "core.worktree"],
-            stderr=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return gitdir
-
-    metadata.mkdir(parents=True, exist_ok=True)
-    projected = Path(mkdtemp(dir=metadata.resolve(), prefix="gitdir-"))
+def _project_worktree_gitdir(gitdir: Path, staged: Path, projected: Path) -> None:
+    projected.mkdir(parents=True, exist_ok=True)
+    projected = projected.resolve()
+    private_files = {"config", "config.worktree", "HEAD", "index"}
     for entry in gitdir.iterdir():
-        if entry.name in {"config", "HEAD", "index"}:
-            shutil.copy2(entry, projected / entry.name, follow_symlinks=entry.name != "HEAD")
+        target = projected / entry.name
+        if entry.suffix == ".lock" and entry.stem in private_files:
+            continue
+        if entry.name in private_files:
+            shutil.copy2(entry, target, follow_symlinks=entry.name != "HEAD")
+        elif entry.name == "commondir":
+            common = gitdir / os.fsdecode(entry.read_bytes().rstrip(b"\r\n"))
+            target.write_bytes(os.fsencode(os.path.relpath(common.resolve(), projected)) + b"\n")
+        elif entry.name == "gitdir":
+            target.write_bytes(os.fsencode(staged.resolve() / ".git") + b"\n")
         else:
-            (projected / entry.name).symlink_to(
+            target.symlink_to(
                 os.path.relpath(entry, projected), target_is_directory=entry.is_dir(),
             )
-    _rebase_worktree_config_includes(config, projected / config.name)
-    subprocess.run(
-        [
-            "git", "config", "--file", projected / config.name, "--replace-all",
-            "core.worktree", os.path.relpath(staged.resolve(), projected),
-        ],
-        check=True,
-    )
-    return projected
+    for name in ("config", "config.worktree"):
+        config = gitdir / name
+        if not config.is_file():
+            continue
+        staged_config = projected / name
+        _rebase_worktree_config_includes(config, staged_config)
+        try:
+            subprocess.check_output(
+                ["git", "config", "--includes", "--file", config, "--get", "core.worktree"],
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        subprocess.run(
+            [
+                "git", "config", "--file", staged_config, "--replace-all",
+                "core.worktree", os.path.relpath(staged.resolve(), projected),
+            ],
+            check=True,
+        )
 
 
-def _stage_gitfile(source: Path, staged: Path, metadata: Path) -> bool:
+def _stage_evaluation_git(source: Path, destination: Path, metadata: Path) -> bool:
     prefix = b"gitdir: "
+    is_directory = source.is_dir()
     try:
-        contents = source.read_bytes()
-        if not contents.startswith(prefix):
-            return False
-        pointer = os.fsdecode(contents[len(prefix):].rstrip(b"\r\n"))
-        if not pointer:
-            return False
-        # Git resolves a gitdir pointer from the directory containing the marker.
-        gitdir = (source.parent / pointer).resolve()
+        if is_directory:
+            gitdir = source.resolve()
+        else:
+            if not source.is_file():
+                return False
+            contents = source.read_bytes()
+            if not contents.startswith(prefix):
+                return False
+            pointer = os.fsdecode(contents[len(prefix):].rstrip(b"\r\n"))
+            if not pointer:
+                return False
+            gitdir = (source.parent / pointer).resolve()
     except (OSError, RuntimeError, ValueError):
         return False
-    projected = _project_worktree_gitdir(gitdir, staged, metadata)
-    if projected == gitdir and os.path.isabs(pointer):
+    head = gitdir / "HEAD"
+    if not (head.is_file() or head.is_symlink()):
         return False
+    staged = destination.parent
+    if is_directory and not source.is_symlink():
+        _project_worktree_gitdir(gitdir, staged, destination)
+        return True
+    metadata.mkdir(parents=True, exist_ok=True)
+    projected = Path(mkdtemp(dir=metadata.resolve(), prefix="gitdir-"))
+    _project_worktree_gitdir(gitdir, staged, projected)
     relative = os.path.relpath(projected, start=staged.resolve())
-    (staged / source.name).write_bytes(prefix + os.fsencode(relative) + b"\n")
+    if is_directory:
+        destination.symlink_to(relative, target_is_directory=True)
+    else:
+        destination.write_bytes(prefix + os.fsencode(relative) + b"\n")
     return True
 
 
@@ -552,20 +576,15 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                 mode = sibling.lstat().st_mode
             except FileNotFoundError:
                 return
+            if sibling.name == ".git" and _stage_evaluation_git(sibling, destination, git_metadata):
+                return
             if stat.S_ISREG(mode):
-                if sibling.name == ".git" and _stage_gitfile(sibling, destination.parent, git_metadata):
-                    return
                 if materialize_files or is_tracked(sibling):
                     _materialize_evaluation_file(sibling, destination)
                 else:
                     destination.symlink_to(os.path.relpath(sibling, destination.parent))
             elif stat.S_ISLNK(mode):
                 is_directory = sibling.is_dir()
-                if (
-                    sibling.name == ".git" and not is_directory
-                    and _stage_gitfile(sibling, destination.parent, git_metadata)
-                ):
-                    return
                 pointer_text = os.readlink(sibling)
                 pointer = Path(pointer_text)
                 if pointer.is_absolute():

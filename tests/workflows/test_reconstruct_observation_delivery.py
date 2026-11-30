@@ -723,6 +723,9 @@ async def test_reconstruct_evaluation_resolves_linked_git_metadata(tmp_path: Pat
         assert (checkout / ".git").read_text(encoding="utf-8").startswith("gitdir: ../")
     marker = checkout / ".git"
     original = marker.read_bytes() if marker.is_file() else None
+    live_gitdir = Path(git(checkout, "rev-parse", "--absolute-git-dir").strip())
+    live_index = live_gitdir / "index"
+    original_index = live_index.read_bytes()
     filename = (checkout / "version_report.py").relative_to(workspace).as_posix()
     labels = {"apple": "Apple", "pear": "Pear", "plum": "Plum"}
     label_data = json.dumps(labels)
@@ -760,7 +763,16 @@ if __name__ == "__main__":
     observed = []
 
     async def evaluate(candidate, inputs):
+        staged = candidate.parent
+        staged_marker = staged / ".git"
+        assert staged_marker.is_dir() == marker.is_dir()
+        staged_gitdir = Path(git(staged, "rev-parse", "--absolute-git-dir").strip())
+        assert not (staged_gitdir / "index").samefile(live_index)
+        assert git(staged, "status", "--porcelain", "--untracked-files=no") == ""
         candidate.with_name(label_file).write_text(label_data, encoding="utf-8")
+        git(staged, "add", "--", label_file)
+        assert git(staged, "diff", "--cached", "--name-only").splitlines() == [label_file]
+        assert live_index.read_bytes() == original_index
         output = await execute(candidate, inputs, workspace)
         observed.append(output)
         return [{"ok": True, "output": value} for value in output]
@@ -770,6 +782,8 @@ if __name__ == "__main__":
         candidate_file=filename, workspace=workspace, oracle=lambda label: f"{labels[label]} [v1.2.3]",
         evaluate=evaluate, random_inputs=lambda *_: ["apple", "pear"], tools=builtin_tools("file_write"),
     )
+    live_lock = live_gitdir / "index.lock"
+    live_lock.write_text("Reserved by the source checkout\n", encoding="utf-8")
     result = await OpenCollab(workspace, model="scripted-local-model").workflow(
         "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
         llm=Model(filename, [git_source]), budget=60_000, limit_mode="explicit", trace=False,
@@ -778,6 +792,9 @@ if __name__ == "__main__":
     assert result.tokens == 12 and result.output["promotions"] == 1
     assert result.output["final_program"] == "iter_001.py"
     assert observed == [["Apple [v1.2.3]", "Pear [v1.2.3]"]] * 2
+    assert live_index.read_bytes() == original_index
+    assert live_lock.read_text(encoding="utf-8") == "Reserved by the source checkout\n"
+    live_lock.unlink()
     assert not (checkout / label_file).exists()
     (checkout / label_file).write_text(label_data, encoding="utf-8")
     assert await execute(workspace / filename, ["plum"], workspace) == ["Plum [v1.2.3]"]
