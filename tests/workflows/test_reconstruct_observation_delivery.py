@@ -6,8 +6,10 @@ import importlib
 import json
 import os
 import py_compile
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -251,6 +253,93 @@ solve = adjust
     assert result.output["iterations"] == 1 and result.output["promotions"] == 1
     assert (tmp_path / filename).read_text(encoding="utf-8") == correct
     assert not list(tmp_path.glob("_oc_evaluate_*"))
+
+
+async def test_overlapping_reconstruct_evaluations_keep_test_discovery_in_one_checkout(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    tests = workspace / "tests"
+    tests.mkdir(parents=True)
+    (tests / "test_invoice_migration.py").write_text(
+        """import json
+import os
+import runpy
+import sqlite3
+
+
+def test_invoice_migration():
+    solve = runpy.run_path(os.environ["OC_TEST_CANDIDATE"])["solve"]
+    inputs = json.loads(os.environ["OC_TEST_INPUTS"])
+    with sqlite3.connect(os.environ["OC_TEST_DATABASE"]) as db:
+        db.execute("CREATE TABLE invoices (total INTEGER)")
+        db.executemany("INSERT INTO invoices VALUES (?)", [(solve(value),) for value in inputs])
+""",
+        encoding="utf-8",
+    )
+    first_staged = asyncio.Event()
+    second_finished = asyncio.Event()
+    receipts: dict[str, list[tuple[int, str]]] = {"first": [], "second": []}
+    program = "def solve(value):\n    return value + 5\n"
+
+    async def evaluate(label, candidate, inputs):
+        if label == "first" and not receipts[label]:
+            first_staged.set()
+            await asyncio.wait_for(second_finished.wait(), timeout=20)
+        database = tmp_path / f"{label}-{len(receipts[label])}.sqlite"
+        root = workspace if candidate.parent.name == ".oc_candidates" else candidate.parent
+        runner = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+            cwd=root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            env={
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "OC_TEST_CANDIDATE": str(candidate),
+                "OC_TEST_INPUTS": json.dumps(inputs),
+                "OC_TEST_DATABASE": str(database),
+            },
+        )
+        stdout, _ = await runner.communicate()
+        report = stdout.decode()
+        receipts[label].append((runner.returncode, report))
+        if runner.returncode:
+            return [{"ok": False, "error": report} for _ in inputs]
+        with closing(sqlite3.connect(database)) as connection:
+            rows = connection.execute("SELECT total FROM invoices ORDER BY rowid")
+            return [{"ok": True, "output": row[0]} for row in rows]
+
+    async def run(label):
+        filename = f"{label}.py"
+
+        async def verify(candidate, inputs):
+            return await evaluate(label, candidate, inputs)
+
+        task = ReconstructionTask(
+            input_type="integer", input_constraints="Any integer.", function_name="solve", workspace=workspace,
+            oracle=lambda value: value + 5, evaluate=verify, candidate_file=filename,
+            random_inputs=lambda count, exclude: [1, 2], tools=builtin_tools("file_write"),
+        )
+        return await OpenCollab(workspace, model="scripted-local-model").workflow(
+            "reconstruct",
+            {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
+            llm=Model(filename, [program]), budget=60_000, limit_mode="explicit", trace=False,
+        )
+
+    async def run_second():
+        await asyncio.wait_for(first_staged.wait(), timeout=20)
+        try:
+            return await run("second")
+        finally:
+            second_finished.set()
+
+    first, second = await asyncio.gather(run("first"), run_second())
+    for result, label in ((first, "first"), (second, "second")):
+        assert result.ok, result.reason
+        assert len(receipts[label]) == 2
+        for exit_code, report in receipts[label]:
+            assert exit_code == 0, report
+            assert "1 passed" in report, report
+        assert result.output["final_score"] == 1.0
+        assert (workspace / f"{label}.py").read_text(encoding="utf-8") == program
+    assert not list(workspace.glob("_oc_evaluate_*"))
 
 
 @pytest.mark.parametrize("layout", ["repository", "worktree", "submodule", "nested-submodule"])

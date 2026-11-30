@@ -287,7 +287,7 @@ def _stage_relative_gitfile(source: Path, staged: Path) -> bool:
 
 @contextmanager
 def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iterator[Path]:
-    prefix = "_oc_evaluate_"
+    prefix = "_oc_evaluate_stage_"
     original = Path(os.path.abspath(program))
     source = Path(os.path.abspath(workspace))
     if original.is_relative_to(source):
@@ -332,6 +332,9 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                 if sibling in (target, directory, archive_dir) or sibling.name == "__pycache__":
                     continue
                 is_directory = sibling.is_dir()
+                if is_directory and sibling.name.startswith(prefix):
+                    # Other staging trees would expand test discovery into another evaluation.
+                    continue
                 if is_directory or sibling.is_file():
                     if sibling.name == ".git" and not is_directory and _stage_relative_gitfile(sibling, staged):
                         continue
