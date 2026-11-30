@@ -43,16 +43,16 @@ def _context(repository, factory, total):
         candidate_workspace=EnvCandidateWorkspace(LocalEnvironment(str(repository))),
     )
 
-@pytest.mark.parametrize(("method", "slots", "first_spend", "escape"), [
-    ("agent", 1, 15, False),
-    ("agent", 2, 15, True),
-    ("agent", 1, 100, False),
-    ("agent_run", 1, 15, False),
-    ("candidate_agent", 1, 15, False),
-    ("candidate_workflow", 1, 15, False),
-    ("draft_findings", 2, 15, False),
+@pytest.mark.parametrize(("method", "slots", "first_spend"), [
+    ("agent", 1, 15),
+    ("agent", 2, 15),
+    ("agent", 1, 100),
+    ("agent_run", 1, 15),
+    ("candidate_agent", 1, 15),
+    ("candidate_workflow", 1, 15),
+    ("draft_findings", 2, 15),
 ])
-async def test_full_reservation_waits_for_actual_budget_spend(repository, method, slots, first_spend, escape):
+async def test_full_reservation_waits_for_actual_budget_spend(repository, method, slots, first_spend):
     ready, release = asyncio.Event(), asyncio.Event()
 
     async def mark_ready():
@@ -80,7 +80,7 @@ async def test_full_reservation_waits_for_actual_budget_spend(repository, method
             return (await getattr(ctx, method)("review", label="review", budget=100)).output
         if method == "draft_findings":
             return await ctx.draft_findings("review", budget=100)
-        return await ctx.agent("review", budget=100, over_budget_ok=escape)
+        return await ctx.agent("review", budget=100)
 
     tasks = [asyncio.create_task(ctx.agent("prepare", budget=100))]
     try:

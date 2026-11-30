@@ -556,9 +556,10 @@ class WorkflowContext(
         """Run one session, returning text, a validated payload, or None on session failure.
 
         ``budget`` requests a per-call allowance from the remaining shared pool.
-        None shares the available pool. An exhausted pool raises WorkflowBudgetExceeded
-        before session creation unless ``over_budget_ok`` permits the call.
-        Independent worker tasks can wait for outstanding reservations.
+        None shares the available pool. Independent workers can wait for outstanding
+        reservations. Where permitted, ``over_budget_ok=True`` attempts the one-shot
+        allowance when no tokens are available, including during outstanding reservations.
+        An exhausted pool without an applicable allowance raises WorkflowBudgetExceeded.
 
         ``tools`` accepts a preset name or a sequence of tools. Structured output
         and enforcement add their capture tool to that selection.
@@ -609,7 +610,7 @@ class WorkflowContext(
                 budget,
                 over_budget_ok=over_budget_ok,
                 label=label,
-                wait_for_release=True,
+                wait_for_release=not (over_budget_ok and self._budget_escape_state.allowed),
             )
             permit = self._active_concurrency_permit.get()
             if permit is None or permit.owner is not call_task:
