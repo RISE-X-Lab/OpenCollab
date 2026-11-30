@@ -25,6 +25,7 @@ from opencollab.application.ports import (
     _AUTOSAVE_EXPORT_SOURCE_SEQUENCE,
     SnapshotCapacityError,
     SnapshotSequenceConflict,
+    _autosave_journal_contention,
     _checkpoint_publication,
 )
 from opencollab.application.session_snapshot import decode_anthropic_history
@@ -75,14 +76,21 @@ _JOURNAL_LOCKS: dict[str, _JournalLockEntry] = {}
 _JOURNAL_LOCKS_GUARD = threading.Lock()
 
 @contextmanager
-def _journal_thread_lock(path: str) -> Iterator[None]:
+def _journal_thread_lock(
+    path: str, *, on_contention: Callable[[], None] | None = None,
+) -> Iterator[None]:
     key = os.path.abspath(path)
     with _JOURNAL_LOCKS_GUARD:
         entry = _JOURNAL_LOCKS.setdefault(key, _JournalLockEntry())
         entry.users += 1
     acquired = False
     try:
-        acquired = entry.lock.acquire(timeout=_JOURNAL_LOCK_TIMEOUT_SECONDS)
+        if on_contention is not None:
+            acquired = entry.lock.acquire(blocking=False)
+            if not acquired:
+                on_contention()
+        if not acquired:
+            acquired = entry.lock.acquire(timeout=_JOURNAL_LOCK_TIMEOUT_SECONDS)
         if not acquired:
             raise TimeoutError("timed out acquiring journal thread lock")
         yield
@@ -106,7 +114,9 @@ def _has_journal_sidecars(path: str) -> bool:
     return False
 
 @contextmanager
-def _journal_operation_lock(path: str, *, reading: bool = False) -> Iterator[bool]:
+def _journal_operation_lock(
+    path: str, *, reading: bool = False, on_contention: Callable[[], None] | None = None,
+) -> Iterator[bool]:
     """Serialize compaction and append on a stable cross-process lockfile.
 
     The lockfile is deliberately persistent. Removing it after unlock can split
@@ -114,7 +124,7 @@ def _journal_operation_lock(path: str, *, reading: bool = False) -> Iterator[boo
     to overlap. The snapshot and journal themselves are replaced by rename, so
     neither data inode can safely serve as this coordination point.
     """
-    with _journal_thread_lock(path):
+    with _journal_thread_lock(path, on_contention=on_contention):
         lock_path = f"{path}{_AUTOSAVE_JOURNAL_SUFFIX}{_AUTOSAVE_JOURNAL_LOCK_SUFFIX}"
         with ExitStack() as stack:
             if reading:
@@ -143,6 +153,7 @@ def _journal_operation_lock(path: str, *, reading: bool = False) -> Iterator[boo
                 handle.fileno(),
                 timeout_seconds=_JOURNAL_LOCK_TIMEOUT_SECONDS,
                 context="journal operation lock",
+                on_contention=on_contention,
             )
             try:
                 yield True
@@ -196,7 +207,7 @@ class SessionStore:
             raise
         try:
             if expected_sequence is not None:
-                with _journal_operation_lock(path):
+                with _journal_operation_lock(path, on_contention=_autosave_journal_contention.get()):
                     sequence = self._autosave_sequence_for_ownership(path)
                     if sequence > expected_sequence:
                         raise SnapshotSequenceConflict(

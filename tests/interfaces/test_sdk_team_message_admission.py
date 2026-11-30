@@ -1,7 +1,9 @@
 import asyncio
+import fcntl
 import json
 import subprocess
 import threading
+from contextlib import ExitStack
 
 import pytest
 
@@ -13,12 +15,12 @@ from tests.support.provider_sdk_http import completion_http_response, http_respo
 
 
 @pytest.mark.parametrize(
-    ("interrupt", "recipient_idle"),
-    [(False, False), (True, False), (False, True)],
-    ids=["complete", "interrupt-and-continue", "idle-recipient"],
+    ("interrupt", "recipient_idle", "second_sender"),
+    [(False, False, False), (True, False, False), (False, True, False), (False, True, True)],
+    ids=["complete", "interrupt-and-continue", "idle-recipient", "two-senders-with-file-lock"],
 )
 async def test_recipient_autosave_keeps_team_message_delivery_responsive(
-    tmp_path, monkeypatch, interrupt, recipient_idle,
+    tmp_path, monkeypatch, interrupt, recipient_idle, second_sender,
 ):
     monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
     monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
@@ -31,15 +33,22 @@ async def test_recipient_autosave_keeps_team_message_delivery_responsive(
             cwd=tmp_path, check=True, capture_output=True,
         )
     team = tmp_path / "team.yaml"
+    second_role = (
+        "  editor:\n    model: editor-fixture\n    prompt: Share the title.\n    tools: [message_agent]\n"
+        if second_sender else ""
+    )
+    second_route = "  editor: [lead]\n" if second_sender else ""
     team.write_text(
         "entry: lead\nroles:\n"
         "  lead:\n    model: lead-fixture\n    prompt: Summarize the table.\n    tools: []\n"
         "  analyst:\n    model: analyst-fixture\n    prompt: Share the count.\n    tools: [message_agent]\n"
-        "topology:\n  lead: []\n  analyst: [lead]\n",
+        f"{second_role}topology:\n  lead: []\n  analyst: [lead]\n{second_route}",
         encoding="utf-8",
     )
     analyst_ready = asyncio.Event()
     send_update = asyncio.Event()
+    editor_ready = asyncio.Event()
+    send_title = asyncio.Event()
     cancel_turn = asyncio.Event()
     journal_locked = threading.Event()
     release_journal = threading.Event()
@@ -49,6 +58,7 @@ async def test_recipient_autosave_keeps_team_message_delivery_responsive(
     leads = []
     notices = []
     update = "The verified table has 17 rows."
+    title = "The heading is Annual Inventory."
 
     async def handle(request):
         body = json.loads(request.content)
@@ -66,17 +76,27 @@ async def test_recipient_autosave_keeps_team_message_delivery_responsive(
             received_before_journal_release.append(not journal_released.is_set())
             if interrupt:
                 cancel_turn.set()
-            release_journal.set()
+            if second_sender and model == "analyst-fixture":
+                send_title.set()
+            else:
+                release_journal.set()
             return completion_http_response(request, text="Update sent.")
-        analyst_ready.set()
-        await send_update.wait()
+        if model == "analyst-fixture":
+            analyst_ready.set()
+            await send_update.wait()
+            outgoing = update
+        else:
+            assert model == "editor-fixture"
+            editor_ready.set()
+            await send_title.wait()
+            outgoing = title
         return http_response(request, 200, json={
             "id": "analyst-update", "object": "chat.completion", "created": 1, "model": model,
             "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
                 "role": "assistant", "content": None, "tool_calls": [{
                     "id": "send-count", "type": "function", "function": {
                         "name": "message_agent", "arguments": json.dumps({
-                            "to_role": "lead", "summary": "Verified count", "content": update,
+                            "to_role": "lead", "summary": "Table update", "content": outgoing,
                         }),
                     },
                 }],
@@ -102,7 +122,6 @@ async def test_recipient_autosave_keeps_team_message_delivery_responsive(
 
         def observe_event_loop():
             responsive.append(not journal_released.is_set())
-            release_journal.set()
 
         def queue_and_probe(message):
             queue_pending(message)
@@ -111,15 +130,24 @@ async def test_recipient_autosave_keeps_team_message_delivery_responsive(
         monkeypatch.setattr(recipient.state, "queue_pending_user_message", queue_and_probe)
 
     def hold_journal():
-        with _journal_operation_lock(scheduler.lead_session.auto_save_path):
+        path = scheduler.lead_session.auto_save_path
+        with ExitStack() as locks:
+            if second_sender:
+                file_lock = locks.enter_context(open(f"{path}.journal.lock", "a", encoding="utf-8"))
+                fcntl.flock(file_lock.fileno(), fcntl.LOCK_EX)
+            else:
+                locks.enter_context(_journal_operation_lock(path))
             journal_locked.set()
             release_journal.wait(1.0)
             journal_released.set()
 
     lead, holder = None, None
     analyst = asyncio.create_task(scheduler.run_turn(1, "Send the verified count."))
+    editor = asyncio.create_task(scheduler.run_turn(2, "Send the title.")) if second_sender else None
     try:
         await asyncio.wait_for(analyst_ready.wait(), 3)
+        if editor is not None:
+            await asyncio.wait_for(editor_ready.wait(), 3)
         holder = asyncio.create_task(asyncio.to_thread(hold_journal))
         assert await asyncio.to_thread(journal_locked.wait, 3)
 
@@ -151,16 +179,21 @@ async def test_recipient_autosave_keeps_team_message_delivery_responsive(
             await asyncio.wait_for(asyncio.gather(lead, analyst), 5)
         else:
             assert await asyncio.wait_for(analyst, 5) == "Update sent."
+            if editor is not None:
+                assert await asyncio.wait_for(editor, 5) == "Update sent."
     finally:
         release_journal.set()
         if holder is not None:
             await holder
         await scheduler.cleanup()
-        await asyncio.gather(*(task for task in (lead, analyst) if task is not None), return_exceptions=True)
+        await asyncio.gather(*(task for task in (lead, analyst, editor) if task is not None), return_exceptions=True)
 
     assert len(leads) == (1 if recipient_idle else 2)
     if recipient_idle:
         assert update in leads[0]
+        if second_sender:
+            assert title in leads[0]
+            assert leads[0].index(update) < leads[0].index(title)
     elif interrupt:
         assert update in leads[0]
         assert "Summarize the next table." in leads[1]
@@ -169,9 +202,12 @@ async def test_recipient_autosave_keeps_team_message_delivery_responsive(
         assert update in leads[1]
     saved = OpenCollab.read_session_snapshot(scheduler.lead_session.auto_save_path)
     assert sum(update in row.get("content", "") for row in saved["messages"]) == 1
+    if second_sender:
+        assert sum(title in row.get("content", "") for row in saved["messages"]) == 1
     assert not saved.get("pending_messages")
-    assert responsive == ([True] if recipient_idle else [])
-    assert received_before_journal_release == [not recipient_idle]
+    acknowledgements = [True] * (2 if second_sender else 1)
+    assert responsive == (acknowledgements if recipient_idle else [])
+    assert received_before_journal_release == acknowledgements
     assert len(notices) == int(interrupt)
     if notices:
         assert "interrupted by user" in notices[0]

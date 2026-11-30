@@ -32,6 +32,7 @@ from opencollab.application.ports import (
     SnapshotSequenceConflict,
     SnapshotStorePort,
     TracePort,
+    _autosave_journal_contention,
     _checkpoint_publication,
     _CheckpointPublication,
 )
@@ -176,6 +177,7 @@ class Session:
         self._autosave_writer_references = 0
         self._autosave_acquisition: asyncio.Task[None] | None = None
         self._background_autosave_acquisition: asyncio.Task[None] | None = None
+        self._background_autosave_contended: asyncio.Future[bool] | None = None
         self._run_cleanup_loop: asyncio.AbstractEventLoop | None = None
         self._auto_save_checkpoint_lock = threading.RLock()
         self._auto_save_pending_checkpoints: set[int] = set()
@@ -1481,14 +1483,34 @@ class Session:
         admission = self._background_autosave_acquisition
         if admission is None or admission.done():
             access = self._autosave_access(path, settle=True, require_current=True)
+            loop = asyncio.get_running_loop()
+            contended = self._background_autosave_contended = loop.create_future()
+
+            def report_contention(blocked: bool) -> None:
+                if not contended.done():
+                    contended.set_result(blocked)
 
             async def admit() -> None:
-                await await_owned_operation(asyncio.to_thread(access.__enter__))
-                access.__exit__(None, None, None)
+                token = _autosave_journal_contention.set(lambda: loop.call_soon_threadsafe(report_contention, True))
+                try:
+                    await await_owned_operation(asyncio.to_thread(access.__enter__))
+                    access.__exit__(None, None, None)
+                finally:
+                    _autosave_journal_contention.reset(token)
+                    report_contention(False)
 
             admission = self._background_autosave_acquisition = asyncio.create_task(admit())
             admission.add_done_callback(consume_task_result)
         return subscriber.enqueue(after=admission)
+
+    async def contended_autosave_admission(self) -> asyncio.Task[None] | None:
+        admission = self._background_autosave_acquisition
+        contended = self._background_autosave_contended
+        if admission is not None and not admission.done() and contended is not None:
+            await asyncio.wait({admission, contended}, return_when=asyncio.FIRST_COMPLETED)
+            if not admission.done() and contended.done() and contended.result():
+                return admission
+        return None
 
     async def _checkpoint_provider_retry_usage(self) -> bool:
         return await self._checkpoint_autosave("provider retry usage")

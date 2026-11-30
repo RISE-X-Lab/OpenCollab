@@ -666,6 +666,10 @@ class AutosaveOwnershipStorePort(Protocol):
         """
         ...
 
+_autosave_journal_contention: ContextVar[Callable[[], None] | None] = ContextVar(
+    "_autosave_journal_contention", default=None,
+)
+
 @runtime_checkable
 class JournalSnapshotStorePort(Protocol):
     """Optional incremental autosave writer with atomic compaction."""
