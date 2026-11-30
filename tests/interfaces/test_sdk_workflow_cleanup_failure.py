@@ -30,7 +30,7 @@ def _causes(error):
     return found
 
 
-@pytest.mark.parametrize("phase", ["session_close", "workspace_release"])
+@pytest.mark.parametrize("phase", ["session_close", "workspace_release", "pending_workspace_release"])
 @pytest.mark.parametrize("cancel_runner", [False, True], ids=["finish", "cancel"])
 async def test_workflow_teardown_keeps_the_native_error(tmp_path, monkeypatch, phase, cancel_runner):
     workspace = make_repo(tmp_path / "workspace")
@@ -41,7 +41,8 @@ async def test_workflow_teardown_keeps_the_native_error(tmp_path, monkeypatch, p
     completed = []
     requests = []
     checkouts = []
-    ready = asyncio.Event()
+    ready, release_started, release_allowed, release_finished = (asyncio.Event() for _ in range(4))
+    delayed_release = phase == "pending_workspace_release"
 
     def respond(request):
         requests.append(request)
@@ -49,11 +50,17 @@ async def test_workflow_teardown_keeps_the_native_error(tmp_path, monkeypatch, p
 
     async def close_client(client):
         await close(client)
-        if phase == "session_close" and completed:
+        if phase != "workspace_release" and completed:
             raise failure
 
     async def release_workspaces(factory, *, environment=None):
+        hold_release = delayed_release and bool(completed) and environment is None
+        if hold_release:
+            release_started.set()
+            await release_allowed.wait()
         await release(factory, environment=environment)
+        if hold_release:
+            release_finished.set()
         if phase == "workspace_release" and completed and environment is None:
             raise failure
 
@@ -78,9 +85,12 @@ async def test_workflow_teardown_keeps_the_native_error(tmp_path, monkeypatch, p
         config={"wire_protocol": "chat_completions", "llm_stream_chat": False},
     )
     async def run():
-        return await client.workflow(flow, artifacts=artifacts, trace=False, budget=80_000, cleanup_timeout=5)
+        return await client.workflow(
+            flow, artifacts=artifacts, trace=False, budget=80_000,
+            cleanup_timeout=0.5 if delayed_release else 5,
+        )
 
-    if cancel_runner:
+    async def cancel_and_check():
         observed = []
 
         async def capture_cancellation():
@@ -103,10 +113,21 @@ async def test_workflow_teardown_keeps_the_native_error(tmp_path, monkeypatch, p
         error, = observed
         assert error.args == ("stop inventory workflow",)
         assert any(str(failure) in note for note in getattr(error, "__notes__", ()))
-    else:
-        with pytest.raises(RunError) as caught:
-            await run()
-        assert failure in _causes(caught.value)
+
+    try:
+        if cancel_runner:
+            await cancel_and_check()
+        else:
+            with pytest.raises(RunError) as caught:
+                await run()
+            assert failure in _causes(caught.value)
+        if delayed_release:
+            assert release_started.is_set() and not release_finished.is_set()
+            assert checkouts[0].is_dir()
+    finally:
+        release_allowed.set()
+        if release_started.is_set():
+            await asyncio.wait_for(release_finished.wait(), 8)
     assert len(requests) == 1
     assert completed == ["Inventory verified."]
     assert (workspace / "inventory-report.txt").read_text() == completed[0]

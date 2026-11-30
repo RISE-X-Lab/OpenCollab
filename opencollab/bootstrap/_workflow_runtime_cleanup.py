@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 
 from opencollab.application.async_timeout import consume_task_result
@@ -21,6 +22,12 @@ from opencollab.bootstrap.agent_runtime import revoke_and_abort_environment, run
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
+
+@dataclass(frozen=True, slots=True)
+class _WorkflowCleanupResult:
+    succeeded: bool
+    lingering: tuple[asyncio.Future[Any], ...] = ()
+    failure: BaseException | None = None
 
 def _add_failure_note(error: BaseException, note: str) -> None:
     add_exception_note(error, note)
@@ -167,10 +174,10 @@ async def _quiesce_and_finalize_workflow_context(
     ctx: WorkflowContext,
     *,
     timeout: float,
-) -> tuple[bool, bool, tuple[asyncio.Future[Any], ...]]:
+) -> _WorkflowCleanupResult:
     quiesced, succeeded = await _quiesce_workflow_context(ctx, timeout=timeout)
     if not quiesced:
-        return False, False, (_defer_workspace_release(ctx),)
+        return _WorkflowCleanupResult(False, (_defer_workspace_release(ctx),))
     enqueued = True
     for session in _workflow_owned_sessions(ctx):
         enqueue = getattr(session, "enqueue_auto_save", None)
@@ -182,7 +189,7 @@ async def _quiesce_and_finalize_workflow_context(
             enqueued = False
     # Execution has already quiesced. A slow final save can finish without aborting its workspace.
     if not await _wait_for_context_cleanup(ctx, timeout=timeout):
-        return False, False, (_defer_workspace_release(ctx),)
+        return _WorkflowCleanupResult(False, (_defer_workspace_release(ctx),))
     final_succeeded = _session_persistence_succeeded(ctx)
 
     # After the sessions are closed, never before: removing a worktree an agent
@@ -194,7 +201,7 @@ async def _quiesce_and_finalize_workflow_context(
         close_owner.add_done_callback(consume_task_result)
         raise
     if close_owner not in done or ctx.pending_cleanup_tasks:
-        return False, False, (_defer_workspace_release(ctx, close_owner=close_owner),)
+        return _WorkflowCleanupResult(False, (_defer_workspace_release(ctx, close_owner=close_owner),))
 
     closed, close_errors = close_owner.result()
     try:
@@ -203,20 +210,21 @@ async def _quiesce_and_finalize_workflow_context(
         for error in close_errors:
             _add_failure_note(failure, f"workflow session cleanup also failed: {type(error).__name__}: {error}")
         raise
-    if close_errors and not pending_workspaces:
+    failure = None
+    if close_errors:
         first = close_errors[0]
         failure = RuntimeError(f"workflow session cleanup failed: {type(first).__name__}: {first}")
+        failure.__cause__ = first
         for error in close_errors[1:]:
             _add_failure_note(failure, f"another session cleanup failed: {type(error).__name__}: {error}")
-        raise failure from first
-    return (
-        not pending_workspaces,
+    return _WorkflowCleanupResult(
         succeeded
         and enqueued
         and final_succeeded
         and closed
         and workspaces_released,
         pending_workspaces,
+        failure,
     )
 
 def _defer_workspace_release(

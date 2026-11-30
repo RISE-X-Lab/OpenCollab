@@ -88,16 +88,14 @@ async def test_workflow_finalization_closes_session_resources():
     ctx = WorkflowContext(factory=object())
     ctx._track_session(session)
 
-    quiesced, succeeded, lingering = (
-        await workflow_cleanup._quiesce_and_finalize_workflow_context(
-            ctx,
-            timeout=MUST_SETTLE_SECONDS,
-        )
+    result = await workflow_cleanup._quiesce_and_finalize_workflow_context(
+        ctx,
+        timeout=MUST_SETTLE_SECONDS,
     )
 
-    assert quiesced
-    assert succeeded
-    assert not lingering
+    assert result.succeeded
+    assert not result.lingering
+    assert result.failure is None
     assert session.close_calls == 1
 
 @pytest.mark.asyncio
@@ -448,7 +446,7 @@ async def test_run_workflow_cleanup_failure_keeps_workflow_failure_as_cause(
     _patch_build_session(monkeypatch)
 
     async def failed_cleanup(ctx, *, timeout):
-        return True, False, ()
+        return workflow_cleanup._WorkflowCleanupResult(False)
 
     monkeypatch.setattr(
         workflow_execution,
@@ -471,7 +469,7 @@ async def test_run_workflow_cleanup_failure_is_note_on_primary_cancel(monkeypatc
     started = asyncio.Event()
 
     async def failed_cleanup(ctx, *, timeout):
-        return True, False, ()
+        return workflow_cleanup._WorkflowCleanupResult(False)
 
     monkeypatch.setattr(
         workflow_execution,

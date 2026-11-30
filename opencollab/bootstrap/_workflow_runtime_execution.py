@@ -201,7 +201,9 @@ async def run_workflow(
     )
     try:
         cleanup_result, cleanup_cancellation = await _await_owned_with_cancellation(cleanup_task)
-        _cleanup_quiesced, cleanup_succeeded, lingering = cleanup_result
+        cleanup_succeeded = cleanup_result.succeeded
+        lingering = cleanup_result.lingering
+        cleanup_failure = cleanup_result.failure
         cancellation = cancellation or cleanup_cancellation
     except BaseException as exc:
         cleanup_failure = exc
