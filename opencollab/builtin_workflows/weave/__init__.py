@@ -8,7 +8,7 @@ import json
 import math
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -429,9 +429,11 @@ class _WeaveRun:
             await asyncio.sleep(self.config.heartbeat_seconds)
 
     async def solve(self, prompt: str, *, soft: int | None, hard: int | None, steps: int | None,
-                    seconds: float | None, label: str) -> dict[str, Any]:
+                    seconds: float | None, label: str,
+                    on_admitted: Callable[[], None] | None = None) -> dict[str, Any]:
         config, state, adapter = self.config, self.state, self.adapter
         last_extended, last_notice, compactions = 0, None, 0
+        admission_error: Exception | None = None
 
         def event(observation: RunEvent) -> None:
             nonlocal compactions
@@ -445,7 +447,14 @@ class _WeaveRun:
             self.persist()
 
         def decide(snapshot: BudgetSnapshot) -> BudgetDecision:
-            nonlocal last_extended, last_notice
+            nonlocal last_extended, last_notice, on_admitted, admission_error
+            if on_admitted is not None:
+                start, on_admitted = on_admitted, None
+                try:
+                    start()
+                except Exception as error:
+                    admission_error = error
+                    raise
             cap = snapshot.soft_budget_tokens
             if cap is None:
                 return BudgetDecision(None)
@@ -483,10 +492,13 @@ class _WeaveRun:
                                        history_trigger_tokens=config.history_trigger_tokens,
                                        tool_cancellation_cleanup_timeout=config.tool_cleanup_seconds),
             )
+            if admission_error is not None:
+                raise admission_error
         except BaseException as error:
             primary_error = error
             raise
         finally:
+            on_admitted = None
             heartbeat.cancel()
             heartbeat_result, = await asyncio.gather(heartbeat, return_exceptions=True)
             if isinstance(heartbeat_result, Exception):
@@ -580,23 +592,36 @@ class _WeaveRun:
             allowance_value = _minimum(config.repair_budget, allowance)
             budget = None if not math.isfinite(allowance_value) else int(allowance_value)
             row = {"round": number, "status": "running", "targets": list(report.repair_targets)}
-            rounds.append(row)
-            self.persist("repair_started", number=number, check=report, allocation={"hard_tokens": budget})
             await self.ctx.phase(f"Repair round {number}")
-            prompt = self.adapter.repair_prompt(report, self.state)
+            # Prompt adapters can inspect the planned round before it starts.
+            rounds.append(row)
+            try:
+                prompt = self.adapter.repair_prompt(report, self.state)
+            finally:
+                rounds.pop()
             timeout = self.repair_timeout()
             if timeout <= 0:
-                rounds.pop()
                 stop = "budget_or_time_reserve"
                 break
+
+            def start_repair() -> None:
+                rounds.append(row)
+                try:
+                    self.persist("repair_started", number=number, check=report, allocation={"hard_tokens": budget})
+                except BaseException:
+                    rounds.pop()
+                    raise
+
             result = await self.solve(
                 prompt, soft=budget, hard=budget,
                 steps=config.repair_steps, seconds=_optional(timeout), label=f"repair-{number}",
+                on_admitted=start_repair,
             )
             if result["session_id"] is None and result["reason"] == "timeout":
-                rounds.pop()
                 stop = "budget_or_time_reserve"
                 break
+            if len(rounds) < number:
+                start_repair()
             row["result"] = result
             self.persist()
             report, stagnant = await self.finish_repair(row, report, stagnant)

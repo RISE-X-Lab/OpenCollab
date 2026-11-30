@@ -520,6 +520,96 @@ async def test_unavailable_repair_time_leaves_the_repair_available_on_resume(tmp
     assert len(adapter.checks) == 2 and adapter.checks[-1].passed
     assert (tmp_path / "result.txt").read_text() == "correct\n"
 
+@pytest.mark.parametrize("interrupt_during_agent", [False, True], ids=["preparing", "running"])
+async def test_only_started_repair_consumes_round_on_cancellation(tmp_path, interrupt_during_agent):
+    entering = asyncio.Event()
+    adapter = FileChecks(tmp_path)
+    config = _config(max_repair_rounds=1)
+    state = None
+
+    class Interruptible(FileModel):
+        async def complete(self, messages, **kwargs):
+            response = await super().complete(messages, **kwargs)
+            if state is None and interrupt_during_agent and any(
+                row["role"] == "user" and "repair-stage" in row["content"] for row in messages
+            ):
+                entering.set()
+                await asyncio.Future()
+            return response
+
+    async def flow(ctx, _args):
+        if state is None and not interrupt_during_agent:
+            phase = ctx.phase
+
+            async def pause_in_preparation(title):
+                await phase(title)
+                if title == "Repair round 1":
+                    entering.set()
+                    await asyncio.Future()
+
+            ctx.phase = pause_in_preparation
+        return await run_weave(ctx, [WeaveGroup("result", "write-stage")],
+                               adapter=adapter, config=config, state=state)
+
+    model = Interruptible()
+    options = dict(llm=model, budget=20_000, limit_mode="explicit", trace=False, run_id="cancelled-repair-admission")
+    running = asyncio.create_task(_client(tmp_path).workflow(flow, **options))
+    try:
+        await asyncio.wait_for(entering.wait(), 8)
+    finally:
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+    state = WeaveState(json.loads(json.dumps(adapter.saved[-1])))
+    assert state.data["status"] == "cancelled"
+    rounds = state.data["repair_rounds"]
+    if interrupt_during_agent:
+        assert len(rounds) == 1 and rounds[0]["status"] == "running"
+    else:
+        assert rounds == []
+
+    resumed = await _client(tmp_path).workflow(flow, **options)
+    assert resumed.ok
+    if interrupt_during_agent:
+        assert resumed.output["repair_rounds"][0]["status"] == "interrupted"
+        assert resumed.output["repair_stop_reason"] == "round_limit"
+        assert not resumed.output["delivery_ok"] and len(model.calls) == 3
+    else:
+        assert resumed.output["delivery_ok"] and resumed.output["repair_stop_reason"] == "passed"
+        assert len(model.calls) == 4
+        assert (tmp_path / "result.txt").read_text() == "correct\n"
+
+async def test_repair_start_save_failure_prevents_the_model_request(tmp_path):
+    storage_error = OSError("Cannot write repair progress")
+
+    class FailingAdapter(FileChecks):
+        fail_next_save = False
+
+        def on_update(self, kind, state, data):
+            super().on_update(kind, state, data)
+            if kind == "repair_started":
+                self.fail_next_save = True
+
+        def save_state(self, data):
+            if self.fail_next_save:
+                self.fail_next_save = False
+                raise storage_error
+            super().save_state(data)
+
+    model = FileModel()
+    adapter = FailingAdapter(tmp_path)
+
+    async def flow(ctx, _args):
+        return await run_weave(ctx, [WeaveGroup("result", "write-stage")], config=_config(), adapter=adapter)
+
+    result = await _client(tmp_path).workflow(
+        flow, llm=model, budget=20_000, limit_mode="explicit", trace=False,
+    )
+    assert result.error is storage_error
+    assert result.tokens == 12 and len(model.calls) == 2
+    assert (tmp_path / "result.txt").read_text() == "wrong\n"
+    assert adapter.saved[-1]["repair_rounds"] == []
+
 @pytest.mark.parametrize("changed", [False, True])
 async def test_completed_native_edit_extends_soft_allowance_within_the_same_session(tmp_path, changed):
     if not changed:
