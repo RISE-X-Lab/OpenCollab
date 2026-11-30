@@ -180,6 +180,13 @@ def _result(
         observation_errors=getattr(getattr(session, "runner", None), "observation_errors", ()),
     )
 
+def _note_environment_failure(error: BaseException, failure: BaseException | None) -> None:
+    if failure is not None:
+        detail = f"environment cleanup also failed: {type(failure).__name__}: {failure}"
+        if failure.__cause__ is not None:
+            detail += f" ({type(failure.__cause__).__name__}: {failure.__cause__})"
+        add_exception_note(error, detail)
+
 @_with_native_retry_budget_scope
 async def run_agent(
     *,
@@ -231,7 +238,7 @@ async def run_agent(
     finalization_succeeded = False
     finalization_attempts = 0
     max_finalization_attempts = 2
-    stop_task: asyncio.Task[tuple[bool, bool, bool]] | None = None
+    stop_task: asyncio.Task[tuple[BaseException | None, bool, bool]] | None = None
     deferred_close: asyncio.Task[None] | None = None
     environment_cleanup_failure: BaseException | None = None
     environment_cleaned = False
@@ -305,7 +312,7 @@ async def run_agent(
         await _terminate_session_tasks(session, cleanup_timeout_seconds)
         return False
 
-    async def stop_owned() -> tuple[bool, bool, bool]:
+    async def stop_owned() -> tuple[BaseException | None, bool, bool]:
         nonlocal deferred_close
         abort_failure = (
             await _environment_abort_failure(environment, cleanup_timeout_seconds)
@@ -337,9 +344,9 @@ async def run_agent(
             abort_failure = await _environment_abort_failure(environment, cleanup_timeout_seconds)
         if abort_failure is None:
             finish_environment_observation()
-        return abort_failure is None, terminal, finalized
+        return abort_failure, terminal, finalized
 
-    async def stop_once(*, propagate_cancellation: bool) -> tuple[bool, bool, bool]:
+    async def stop_once(*, propagate_cancellation: bool) -> tuple[BaseException | None, bool, bool]:
         nonlocal stop_task
         if stop_task is None:
             stop_task = asyncio.create_task(stop_owned())
@@ -352,13 +359,13 @@ async def run_agent(
         deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
         done, pending = await asyncio.wait({owner}, timeout=timeout_seconds)
         if pending:
-            aborted, terminated, finalized = await stop_once(
+            abort_failure, terminated, finalized = await stop_once(
                 propagate_cancellation=True
             )
-            if not aborted or not terminated or not finalized:
+            if abort_failure is not None or not terminated or not finalized:
                 raise AgentRuntimeLifecycleError(
                     "timed-out agent did not reach a quiescent terminal state"
-                )
+                ) from (environment_cleanup_failure or abort_failure)
             return _result(
                 session,
                 output=_completed_session_output_before(session, deadline),
@@ -373,8 +380,7 @@ async def run_agent(
             finalized = await finalize_with_retry()
             finish_environment_observation()
             if not finalized:
-                if environment_cleanup_failure is not None:
-                    add_exception_note(exc, f"environment cleanup also failed: {environment_cleanup_failure}")
+                _note_environment_failure(exc, environment_cleanup_failure)
                 raise AgentRuntimeLifecycleError(
                     "failed agent cleanup or persistence did not quiesce"
                 ) from exc
@@ -401,10 +407,11 @@ async def run_agent(
             cleanup_environment=cleanup_environment,
         )
     except asyncio.CancelledError as cancellation:
-        aborted, terminated, finalized = await stop_once(
+        abort_failure, terminated, finalized = await stop_once(
             propagate_cancellation=False
         )
-        if not aborted or not terminated or not finalized:
+        if abort_failure is not None or not terminated or not finalized:
+            _note_environment_failure(cancellation, environment_cleanup_failure or abort_failure)
             raise AgentRuntimeLifecycleError(
                 "cancelled agent did not reach a quiescent terminal state"
             ) from cancellation

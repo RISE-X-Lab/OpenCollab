@@ -15,12 +15,17 @@ from tests.support.session_characterization_test_support import FakeTool
 
 
 @pytest.mark.parametrize("outcome", ["retry", "permanent"])
-async def test_run_control_waits_for_owned_environment_cleanup(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize("ending", ["completed", "deadline", "caller"])
+async def test_run_control_waits_for_owned_environment_cleanup(tmp_path, monkeypatch, outcome, ending):
     artifacts = tmp_path / "artifacts"
     retry_entered, release_retry = threading.Event(), threading.Event()
+    answer_started, answer_stopped = asyncio.Event(), asyncio.Event()
     environments, paths, events, requests, failures = [], [], [], [], []
+    cancellations = []
     unlink_calls = 0
     answer = "The verified quantity is 42."
+    interrupted = ending != "completed"
+    tokens = 4 if interrupted else 8
 
     class StageEvidence(FakeTool):
         async def execute_with_runtime(self, args, runtime):
@@ -30,10 +35,16 @@ async def test_run_control_waits_for_owned_environment_cleanup(tmp_path, monkeyp
             )))
             return "Temporary evidence staged."
 
-    def respond(request):
+    async def respond(request):
         received = json.loads(request.content)
         requests.append(received["model"])
         if any(message["role"] == "tool" for message in received["messages"]):
+            if interrupted:
+                answer_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    answer_stopped.set()
             return completion_http_response(request, text=answer)
         payload = completion_http_response(request).json()
         payload["choices"][0]["finish_reason"] = "tool_calls"
@@ -73,33 +84,65 @@ async def test_run_control_waits_for_owned_environment_cleanup(tmp_path, monkeyp
         if event.type == "cleanup_completed":
             events.append((paths[0].is_file(), unlink_calls, event.used_tokens))
 
-    task = asyncio.create_task(app.agent2(
-        "Verify the inventory.", tools=[StageEvidence("stage_evidence")], artifacts=artifacts,
-        trace=False, cleanup_timeout=4, budget=20_000, run_control=RunControl(on_event=observe),
-    ))
+    async def run():
+        try:
+            return await app.agent2(
+                "Verify the inventory.", tools=[StageEvidence("stage_evidence")], artifacts=artifacts,
+                trace=False, cleanup_timeout=4, budget=20_000, run_control=RunControl(on_event=observe),
+                timeout=3 if ending == "deadline" else None,
+            )
+        except asyncio.CancelledError as exc:
+            cancellations.append(exc.args)
+            raise
+
+    task = asyncio.create_task(run())
     try:
+        if interrupted:
+            await asyncio.wait_for(answer_started.wait(), 7)
+            if ending == "caller":
+                task.cancel("operator ended inventory verification")
         if outcome == "retry":
             assert await asyncio.to_thread(retry_entered.wait, 8)
             assert paths[0].read_text() == "quantity=42\n"
             assert events == []
             release_retry.set()
-            result = await asyncio.wait_for(asyncio.shield(task), 10)
-            assert (result.status, result.output, result.tokens) == ("completed", answer, 8)
-            assert result.metrics["execution_quiesced"] is True
-            assert events == [(False, 2, 8)]
+            if ending == "caller":
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(task), 10)
+                assert cancellations == [("operator ended inventory verification",)]
+            else:
+                result = await asyncio.wait_for(asyncio.shield(task), 10)
+                expected = ("stopped", "timeout", None, 4) if interrupted else ("completed", None, answer, 8)
+                assert (result.status, result.reason, result.output, result.tokens) == expected
+                assert result.metrics["execution_quiesced"] is True
+            assert events == [(False, 2, tokens)]
         else:
-            with pytest.raises(RunError, match="cleanup or persistence") as failure:
+            message = "quiescent terminal state" if interrupted else "cleanup or persistence"
+            with pytest.raises(RunError, match=message) as failure:
                 await asyncio.wait_for(asyncio.shield(task), 10)
             error = failure.value
-            while error is not None and error is not failures[-1]:
+            chain = []
+            while error is not None:
+                chain.append(error)
                 error = error.__cause__
-            assert error is failures[-1]
+            if ending == "caller":
+                cancellation = chain[-1]
+                assert isinstance(cancellation, asyncio.CancelledError)
+                assert cancellation.args == ("operator ended inventory verification",)
+                assert any(str(failures[-1]) in note for note in cancellation.__notes__)
+            else:
+                assert chain[-1] is failures[-1]
             assert paths[0].read_text() == "quantity=42\n"
             assert events == []
         snapshot = app.read_session_snapshot(artifacts / "agent.json")
-        assert unlink_calls == 2 and requests == ["gpt-4o", "gpt-4o"]
-        assert snapshot["messages"][-1]["content"] == answer
-        assert snapshot["session_state"]["used_tokens"] == 8
+        assert unlink_calls == (3 if interrupted and outcome == "permanent" else 2)
+        assert requests == ["gpt-4o", "gpt-4o"]
+        if interrupted:
+            assert answer_stopped.is_set()
+            assert snapshot["messages"][-1]["role"] == "tool"
+        else:
+            assert snapshot["messages"][-1]["content"] == answer
+        assert snapshot["session_state"]["used_tokens"] == tokens
     finally:
         release_retry.set()
         if not task.done():
