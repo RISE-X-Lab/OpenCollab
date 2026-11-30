@@ -9,6 +9,7 @@ submit ``insufficient_evidence=true``.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -79,7 +80,13 @@ class SubmitFindingsTool:
         self._on_capture = on_capture
         self.parameters = SUBMIT_FINDINGS_SCHEMA
         self.captured: dict[str, Any] | None = None
+        self.captured_at: float | None = None
         self.terminal_capture_accepted = False
+
+    def captured_before(self, deadline: float | None) -> dict[str, Any] | None:
+        if deadline is not None and (self.captured_at is None or self.captured_at >= deadline):
+            return None
+        return self.captured
 
     def to_openai_schema(self) -> dict[str, Any]:
         return {
@@ -129,6 +136,7 @@ class SubmitFindingsTool:
                 f"result). These findings are missing it: {uncited}. Add the anchor or set "
                 "verified=false, then call submit_findings again. Do NOT fabricate an anchor."
             )
+        self.captured_at = time.monotonic()
         self.captured = params
         self.terminal_capture_accepted = True
         if self._on_capture is not None:

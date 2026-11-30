@@ -52,7 +52,7 @@ class _FakeSession:
 
     async def run_loop(self, cancel_event=None):
         if self._capture is not None and self.submit_tool is not None:
-            self.submit_tool.captured = self._capture
+            await self.submit_tool.execute_with_runtime(self._capture, None)
         return self.reply
 
 class _ScriptedFactory:

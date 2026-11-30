@@ -564,7 +564,7 @@ class _FakeState:
         self.messages = []
 
 class _EnforcedFakeSession:
-    """Scripted scout session that stashes captured findings on the submit tool."""
+    """Scripted scout session that submits findings through the provided tool."""
 
     def __init__(self, *, capture=None, reply="", used_tokens=30_000, max_budget_tokens=100_000):
         self.runner = _FakeRunner()
@@ -579,7 +579,7 @@ class _EnforcedFakeSession:
 
     async def run_loop(self, cancel_event=None):
         if self._capture is not None and self.submit_tool is not None:
-            self.submit_tool.captured = self._capture
+            await self.submit_tool.execute_with_runtime(self._capture, None)
         return self.reply
 
 class _EnforcedFakeFactory:

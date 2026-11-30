@@ -14,7 +14,6 @@ Pure application layer: domain + stdlib imports only.
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -105,16 +104,17 @@ class WorkflowAgentsMixin:
             await self.log(f"agent failed ({label or 'agent'}): {exc}")
 
         # Salvage gathered evidence even after a timeout or exception.
+        captured = submit_tool.captured_before(deadline)
         ledger = self._scout_ledger(session)
         report = harvest_findings(
-            submit_tool.captured, text or "", self._session_messages(session), ledger=ledger,
+            captured, text or "", self._session_messages(session), ledger=ledger,
             draft=harvest_fallback,
         )
         # A scout with evidence but no structured commit gets one bounded salvage
         # call with submit_findings as its only tool. The original deadline still
         # bounds recovery, and every finding must cite existing evidence or abstain.
         if (
-            submit_tool.captured is None
+            captured is None
             and ledger
             and not filtered_failure
             and not self._agent_output_filtered(session)
@@ -128,7 +128,7 @@ class WorkflowAgentsMixin:
             )
             if synthesized and synthesized.strip():
                 report = synthesized
-        self._emit_commitment_terminus(session, label, submit_tool, report)
+        self._emit_commitment_terminus(session, label, captured, report)
         return report if report else text
 
     async def _synthesize_dead_scout(
@@ -156,14 +156,7 @@ class WorkflowAgentsMixin:
             max_chars=prompt_chars,
         )
         capture_done = asyncio.Event()
-        accepted_at: float | None = None
-
-        def record_capture() -> None:
-            nonlocal accepted_at
-            accepted_at = time.monotonic()
-            capture_done.set()
-
-        submit_tool = SubmitFindingsTool(on_capture=record_capture)
+        submit_tool = SubmitFindingsTool(on_capture=capture_done.set)
         synth_label = f"{label}:synth" if label else "synth"
         session_budget = self._capped_session_budget(commit_reserve)
         try:
@@ -197,12 +190,10 @@ class WorkflowAgentsMixin:
         except Exception as exc:  # noqa: BLE001 — one dead salvage never kills the fleet
             self._record_agent_failure(synth_label, exc)
             await self.log(f"dead-scout synth failed ({synth_label}): {exc}")
-            if not isinstance(exc, CallerTimeoutError) or accepted_at is None:
+            if not isinstance(exc, CallerTimeoutError) or submit_tool.captured is None:
                 return None
 
-        captured = submit_tool.captured
-        if accepted_at is not None and (deadline is None or accepted_at >= deadline):
-            captured = None
+        captured = submit_tool.captured_before(deadline)
         report = format_findings_report(captured) if captured is not None else ""
         self._emit_dead_scout_synthesis(synth_label, ledger, captured, bool(report.strip()))
         return report if report.strip() else None
@@ -298,7 +289,7 @@ class WorkflowAgentsMixin:
             self._record_agent_failure(draft_label, exc)
             await self.log(f"draft failed ({label or 'draft'}): {exc}")
             return None
-        return submit_tool.captured
+        return submit_tool.captured_before(deadline)
 
     @staticmethod
     def _scout_ledger(session: Any) -> list[dict[str, Any]]:
@@ -355,14 +346,14 @@ class WorkflowAgentsMixin:
         return list(messages) if messages else []
 
     def _emit_commitment_terminus(
-        self, session: Any, label: str | None, submit_tool: SubmitFindingsTool, report: str | None
+        self, session: Any, label: str | None, captured: dict[str, Any] | None, report: str | None
     ) -> None:
         """Emit one ``commitment_terminus`` event per scout to orchestration.jsonl
         (no-op when no tracer is wired)."""
         state = getattr(session, "state", None)
         payload = commitment_terminus_payload(
             role=label,
-            captured=submit_tool.captured,
+            captured=captured,
             wind_down_done=bool(getattr(state, "wind_down_done", False)),
             used_tokens=int(getattr(state, "used_tokens", 0) or 0),
             max_budget_tokens=getattr(session, "max_budget_tokens", None),
