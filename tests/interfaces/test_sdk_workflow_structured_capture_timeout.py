@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
+import time
 
 import pytest
 
 from opencollab import OpenCollab
 from opencollab.adapters.llm.client import LLMClient
+from opencollab.application import structured_output
 from opencollab.application.session import Session
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 
@@ -83,4 +86,91 @@ async def test_validated_capture_survives_the_caller_deadline_during_checkpoint(
     assert result.output == (None if capture_stage == "neither" else expected)
     manifest = json.loads((artifacts / "workflow.json").read_text())
     assert manifest["tokens_spent"] == result.tokens
+    assert manifest["evidence_complete"] is True
+
+
+@pytest.mark.parametrize("collection", ["parallel", "pipeline"])
+@pytest.mark.parametrize("correction", [False, True], ids=["initial", "correction"])
+@pytest.mark.parametrize("slow_validation", [False, True], ids=["within-deadline", "after-deadline"])
+async def test_collection_only_delivers_structured_results_validated_before_the_deadline(
+    tmp_path, monkeypatch, collection, correction, slow_validation,
+):
+    timeout = 1.0
+    requested_at = 0.0
+    validation_times = []
+    requests = []
+    sibling_finished = asyncio.Event()
+    schema = {"type": "object", "properties": {"measurement": {"type": "integer"}}, "required": ["measurement"]}
+    submissions = {"target": {"measurement": 42}, "sibling": {"measurement": 43}}
+    original_validate = structured_output.validate
+
+    def validate(data, rules):
+        errors = original_validate(data, rules)
+        if data == submissions["target"]:
+            if slow_validation:
+                # Validation occupies the event loop past the deadline before its timer can resume.
+                time.sleep(timeout + 0.1)
+            validation_times.append(time.monotonic() - requested_at)
+        return errors
+
+    async def handler(request):
+        prompts = [row["content"] for row in json.loads(request.content)["messages"] if row["role"] == "user"]
+        source = prompts[0].split(" ", 1)[0]
+        retry = any("You MUST call" in prompt for prompt in prompts)
+        requests.append((source, retry))
+        response = completion_http_response(request, text="The measurement is ready.").json()
+        if source == "sibling" or not correction or retry:
+            response["choices"][0].update(
+                finish_reason="tool_calls",
+                message={
+                    "role": "assistant", "content": None,
+                    "tool_calls": [{
+                        "id": f"{source}-measurement", "type": "function",
+                        "function": {"name": "structured_output", "arguments": json.dumps(submissions[source])},
+                    }],
+                },
+            )
+        return http_response(request, 200, json=response)
+
+    async def workflow(ctx, _inputs):
+        async def measure(source):
+            nonlocal requested_at
+            if source == "target":
+                await sibling_finished.wait()
+                requested_at = time.monotonic()
+            try:
+                return await ctx.agent(f"{source} measurement", schema=schema, tools=[], timeout=timeout)
+            finally:
+                if source == "sibling":
+                    sibling_finished.set()
+
+        if collection == "parallel":
+            return await ctx.parallel([lambda: measure("target"), lambda: measure("sibling")])
+
+        async def stage(_previous, source, _index):
+            return await measure(source)
+
+        return await ctx.pipeline(["target", "sibling"], stage)
+
+    monkeypatch.setattr(structured_output, "validate", validate)
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", "")
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    install_sdk_transport(monkeypatch, "openai", handler)
+    artifacts = tmp_path / "artifacts"
+    async with LLMClient(
+        model="gpt-4o", api_key=tmp_path.name, base_url="https://offline.invalid/v1", max_retries=0, stream_chat=False,
+    ) as model:
+        result = await OpenCollab(tmp_path, model="gpt-4o", config={"max_output_tokens": 128}).workflow(
+            workflow, llm=model, budget=20_000, concurrency=2, task_concurrency=2, limit_mode="explicit",
+            artifacts=artifacts, trace=True, timeout=15,
+        )
+
+    [validation_time] = validation_times
+    assert (validation_time >= timeout) is slow_validation
+    assert requests == [("sibling", False), ("target", False)] + ([("target", True)] if correction else [])
+    assert result.status == "completed", result.reason
+    assert result.output == [None if slow_validation else submissions["target"], submissions["sibling"]]
+    manifest = json.loads((artifacts / "workflow.json").read_text())
+    assert result.tokens == manifest["tokens_spent"] == 4 * len(requests)
     assert manifest["evidence_complete"] is True
