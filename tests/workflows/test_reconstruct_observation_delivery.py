@@ -255,7 +255,10 @@ solve = adjust
     assert not list(tmp_path.glob("_oc_evaluate_*"))
 
 
-async def test_overlapping_reconstruct_evaluations_keep_test_discovery_in_one_checkout(tmp_path: Path) -> None:
+@pytest.mark.parametrize("placement", ["workspace", "nested-fallback", "mixed-fallback"])
+async def test_overlapping_reconstruct_evaluations_keep_test_discovery_in_one_checkout(
+    tmp_path: Path, monkeypatch, placement: str,
+) -> None:
     workspace = tmp_path / "workspace"
     tests = workspace / "tests"
     tests.mkdir(parents=True)
@@ -278,6 +281,25 @@ def test_invoice_migration():
     first_staged = asyncio.Event()
     second_finished = asyncio.Event()
     receipts: dict[str, list[tuple[int, str]]] = {"first": [], "second": []}
+    filenames = {name: Path(f"{name}.py") for name in receipts}
+    if placement != "workspace":
+        filenames = {"first": Path("balances/first.py"), "second": Path("invoices/second.py")}
+        for filename in filenames.values():
+            (workspace / filename.parent).mkdir()
+        (workspace / "balances_alias").symlink_to("balances", target_is_directory=True)
+        reconstruct_module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
+        allocate = reconstruct_module._allocate_evaluation_directory
+        denied = {workspace}
+        if placement == "mixed-fallback":
+            denied.add(workspace / "invoices")
+
+        def allocate_allowed(parent):
+            if parent in denied:
+                raise PermissionError(errno.EACCES, "staging directory creation denied")
+            return allocate(parent)
+
+        monkeypatch.setattr(reconstruct_module, "_allocate_evaluation_directory", allocate_allowed)
+
     helpers = workspace / "_oc_evaluate_stage_helpers"
     helpers.mkdir()
     (helpers / "__init__.py").write_text("def invoice(value):\n    return value + 5\n", encoding="utf-8")
@@ -286,9 +308,12 @@ def test_invoice_migration():
     async def evaluate(label, candidate, inputs):
         if label == "first" and not receipts[label]:
             first_staged.set()
-            await asyncio.wait_for(second_finished.wait(), timeout=20)
+            await asyncio.wait_for(second_finished.wait(), timeout=35)
         database = tmp_path / f"{label}-{len(receipts[label])}.sqlite"
-        root = workspace if candidate.parent.name == ".oc_candidates" else candidate.parent
+        root = (workspace if candidate.parent.name == ".oc_candidates"
+                else candidate.parents[len(filenames[label].parts) - 1])
+        if placement != "workspace":
+            assert (root / "balances_alias").is_dir()
         runner = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
             cwd=root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
@@ -300,8 +325,14 @@ def test_invoice_migration():
                 "OC_TEST_DATABASE": str(database),
             },
         )
-        stdout, _ = await runner.communicate()
-        report = stdout.decode()
+        try:
+            stdout, _ = await asyncio.wait_for(runner.communicate(), timeout=10)
+            report = stdout.decode()
+        except asyncio.TimeoutError:
+            if runner.returncode is None:
+                runner.kill()
+            await runner.communicate()
+            report = "Pytest did not complete within the subprocess check window."
         receipts[label].append((runner.returncode, report))
         if runner.returncode:
             return [{"ok": False, "error": report} for _ in inputs]
@@ -310,7 +341,7 @@ def test_invoice_migration():
             return [{"ok": True, "output": row[0]} for row in rows]
 
     async def run(label):
-        filename = f"{label}.py"
+        filename = filenames[label].as_posix()
 
         async def verify(candidate, inputs):
             return await evaluate(label, candidate, inputs)
@@ -341,9 +372,9 @@ def test_invoice_migration():
             assert exit_code == 0, report
             assert "1 passed" in report, report
         assert result.output["final_score"] == 1.0
-        assert (workspace / f"{label}.py").read_text(encoding="utf-8") == program
-    assert set(workspace.glob("_oc_evaluate_*")) == {helpers}
-    assert not list(workspace.glob("._oc_evaluate_*.reconstruct-stage"))
+        assert (workspace / filenames[label]).read_text(encoding="utf-8") == program
+    assert set(workspace.rglob("_oc_evaluate_*")) == {helpers}
+    assert not list(workspace.rglob("._oc_evaluate_*.reconstruct-stage"))
 
 
 @pytest.mark.parametrize("layout", ["repository", "worktree", "submodule", "nested-submodule"])

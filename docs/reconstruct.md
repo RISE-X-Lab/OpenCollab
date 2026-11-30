@@ -73,6 +73,8 @@ filename and permissions. The staging directory preserves the candidate's
 package layout and links to accessible sibling files, such as
 `candidate.json`, and packages. Staging uses the workspace root when writable,
 then the candidate's parent, then the archive directory.
+Fallback staging links packages through a filtered directory view that
+excludes other evaluations' temporary checkouts. Resource files remain linked.
 Run the copy in the agent's execution environment, never in the harness process.
 The staging directory is removed when the evaluation ends.
 

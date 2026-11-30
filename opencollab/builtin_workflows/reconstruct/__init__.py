@@ -304,6 +304,19 @@ def _is_evaluation_owner(path: Path) -> bool:
         return False
 
 
+def _is_evaluation_artifact(path: Path) -> bool:
+    name = path.name
+    if name == "__pycache__":
+        return True
+    if name.startswith(_EVALUATION_PREFIX) and path.is_dir():
+        return _is_evaluation_owner(_evaluation_owner_path(path))
+    return (
+        name.startswith(f".{_EVALUATION_PREFIX}")
+        and path.suffix == _EVALUATION_OWNER_SUFFIX
+        and _is_evaluation_owner(path)
+    )
+
+
 def _allocate_evaluation_directory(parent: Path) -> tuple[Path, Path]:
     while True:
         fd, filename = mkstemp(dir=parent, prefix=f".{_EVALUATION_PREFIX}", suffix=_EVALUATION_OWNER_SUFFIX)
@@ -359,6 +372,48 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
         else:
             staged.mkdir()
         archive_dir = Path(os.path.abspath(archive.parent))
+        source_root, staged_root = source, staged
+        dependency_root = directory / "dependencies" if parent != workspace else None
+        physical_root = source_root.resolve() if dependency_root is not None else source_root
+        excluded = {directory, owner, archive_dir}
+
+        def link_dependency(sibling: Path, destination: Path) -> None:
+            if sibling in excluded or _is_evaluation_artifact(sibling):
+                return
+            is_directory = sibling.is_dir()
+            if not is_directory and not sibling.is_file():
+                return
+            if sibling.name == ".git" and not is_directory and _stage_relative_gitfile(sibling, destination.parent):
+                return
+
+            link_target = sibling
+            if dependency_root is not None and is_directory and sibling.name != ".git":
+                if sibling.is_symlink():
+                    try:
+                        target = sibling.resolve(strict=True)
+                        if target.is_relative_to(physical_root):
+                            link_target = staged_root / target.relative_to(physical_root)
+                    except (OSError, RuntimeError):
+                        pass
+                else:
+                    try:
+                        entries = list(sibling.iterdir())
+                    except PermissionError:
+                        pass
+                    except FileNotFoundError:
+                        return
+                    else:
+                        # A fallback can place peer stages under arbitrary source packages.
+                        link_target = dependency_root / sibling.relative_to(source_root)
+                        link_target.mkdir(parents=True)
+                        for entry in entries:
+                            link_dependency(entry, link_target / entry.name)
+                        if link_target == destination:
+                            return
+            destination.symlink_to(
+                os.path.relpath(link_target, start=destination.parent), target_is_directory=is_directory,
+            )
+
         for part in relative.parts:
             target = source / part
             try:
@@ -366,21 +421,8 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             except PermissionError:
                 siblings = []
             for sibling in siblings:
-                if sibling in (target, directory, owner, archive_dir) or sibling.name == "__pycache__":
-                    continue
-                is_directory = sibling.is_dir()
-                if (is_directory and sibling.name.startswith(_EVALUATION_PREFIX)
-                        and _is_evaluation_owner(_evaluation_owner_path(sibling))):
-                    continue
-                if (sibling.name.startswith(f".{_EVALUATION_PREFIX}") and sibling.suffix == _EVALUATION_OWNER_SUFFIX
-                        and _is_evaluation_owner(sibling)):
-                    continue
-                if is_directory or sibling.is_file():
-                    if sibling.name == ".git" and not is_directory and _stage_relative_gitfile(sibling, staged):
-                        continue
-                    (staged / sibling.name).symlink_to(
-                        os.path.relpath(sibling, start=staged), target_is_directory=is_directory,
-                    )
+                if sibling != target:
+                    link_dependency(sibling, staged / sibling.name)
             source = target
             staged /= part
             if source != original:
