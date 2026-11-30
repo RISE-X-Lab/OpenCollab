@@ -573,12 +573,24 @@ class _WeaveRun:
             rounds.append(row)
             self.persist("repair_started", number=number, check=report, allocation={"hard_tokens": budget})
             await self.ctx.phase(f"Repair round {number}")
-            timeout = min(_minimum(config.repair_timeout), max(config.minimum_session_seconds,
-                                                               seconds - config.repair_agent_time_reserve))
-            row["result"] = await self.solve(
-                self.adapter.repair_prompt(report, self.state), soft=budget, hard=budget,
+            prompt = self.adapter.repair_prompt(report, self.state)
+            seconds = self.seconds_left() - config.repair_time_reserve
+            if seconds < config.minimum_repair_seconds or seconds <= 0:
+                rounds.pop()
+                stop = "budget_or_time_reserve"
+                break
+            timeout = min(_minimum(config.repair_timeout), seconds, max(
+                config.minimum_session_seconds, seconds - config.repair_agent_time_reserve,
+            ))
+            result = await self.solve(
+                prompt, soft=budget, hard=budget,
                 steps=config.repair_steps, seconds=_optional(timeout), label=f"repair-{number}",
             )
+            if result["session_id"] is None and result["reason"] == "timeout":
+                rounds.pop()
+                stop = "budget_or_time_reserve"
+                break
+            row["result"] = result
             self.persist()
             report, stagnant = await self.finish_repair(row, report, stagnant)
             if not report._can_finish_repair:
@@ -645,12 +657,19 @@ class _WeaveRun:
                 self.persist("group_started", group=group, number=number, allocation=allocation_info)
                 await self.ctx.phase(f"Task group {number}")
                 before = dict(self.adapter.source_snapshot())
-                timeout = max(config.minimum_session_seconds, window - check_reserve - config.cleanup_seconds)
+                prompt = self.adapter.group_prompt(group, state)
+                now = time.monotonic()
+                timeout = min(deadline - now, self.seconds_left(), max(
+                    config.minimum_session_seconds, group_deadline - now - check_reserve - config.cleanup_seconds,
+                ))
                 if timeout <= 0:
                     stop = "main_budget_steps_or_time_reserve"
                     break
-                info = await self.solve(self.adapter.group_prompt(group, state), soft=budget, hard=cap,
+                info = await self.solve(prompt, soft=budget, hard=cap,
                                         steps=pass_steps, seconds=_optional(timeout), label=f"group-{number}")
+                if info["session_id"] is None and info["reason"] == "timeout":
+                    stop = "main_budget_steps_or_time_reserve"
+                    break
                 after = dict(self.adapter.source_snapshot())
                 changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
                 saved = {"status": "generated", "changed_files": changed, "result": info}

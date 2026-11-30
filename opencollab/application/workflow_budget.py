@@ -193,6 +193,7 @@ class WorkflowBudgetMixin:
         cap: int | None,
         over_budget_ok: bool,
         label: str | None,
+        deadline: float | None = None,
     ) -> _BudgetLease:
         if lease.reserved == 0:
             return lease
@@ -201,7 +202,7 @@ class WorkflowBudgetMixin:
         if available <= 0:
             self.budget.release(lease)
             return await self._acquire_budget_lease(
-                cap, over_budget_ok=over_budget_ok, label=label,
+                cap, over_budget_ok=over_budget_ok, label=label, deadline=deadline,
             )
         # An explicitly capped call can use tokens returned while it was queued.
         lease.total = min(lease.total if cap is None else cap, available)
@@ -279,6 +280,7 @@ class WorkflowBudgetMixin:
         over_budget_ok: bool,
         label: str | None = None,
         wait_for_release: bool = False,
+        deadline: float | None = None,
     ) -> _BudgetLease:
         """Reserve call capacity before agent admission."""
         cap = _positive_budget(cap)
@@ -296,7 +298,8 @@ class WorkflowBudgetMixin:
             # Register sibling calls before the first uncapped allowance is chosen.
             await asyncio.sleep(0)
             while True:
-                async with self._budget_lock:
+                await self._wait_for_admission(self._budget_lock.acquire, deadline)
+                try:
                     remaining = self.budget.remaining()
                     if remaining == float("inf"):
                         return _BudgetLease(total=cap, reserved=0, sessions=[])
@@ -315,7 +318,9 @@ class WorkflowBudgetMixin:
                         return await self._reserve_available_budget(
                             cap, available, initial, remaining, over_budget_ok=over_budget_ok, label=label,
                         )
-                await released.wait()
+                finally:
+                    self._budget_lock.release()
+                await self._wait_for_admission(released.wait, deadline)
         finally:
             self._budget_waiters -= 1
 

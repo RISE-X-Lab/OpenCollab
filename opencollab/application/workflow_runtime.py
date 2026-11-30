@@ -126,18 +126,23 @@ class WorkflowRuntimeMixin:
     async def _run_with_concurrency_permit(
         self,
         operation: Callable[[], Awaitable[Any]],
+        *,
+        deadline: float | None = None,
     ) -> Any:
         """Run one collection unit under a task-reentrant shared permit."""
         current = asyncio.current_task()
         active = self._active_concurrency_permit.get()
         if active is not None and active.owner is current:
-            await asyncio.gather(
-                *(asyncio.shield(task) for task in active.pending_cleanup_tasks if not task.done()),
-                return_exceptions=True,
+            await self._wait_for_admission(
+                lambda: asyncio.gather(
+                    *(asyncio.shield(task) for task in active.pending_cleanup_tasks if not task.done()),
+                    return_exceptions=True,
+                ),
+                deadline,
             )
             return await operation()
 
-        await self._semaphore.acquire()
+        await self._wait_for_admission(self._semaphore.acquire, deadline)
         permit = _ConcurrencyPermit(owner=current, pending_cleanup_tasks=[])
         token = self._active_concurrency_permit.set(permit)
         handed_to_cleanup = False
@@ -156,6 +161,16 @@ class WorkflowRuntimeMixin:
             self._active_concurrency_permit.reset(token)
             if not handed_to_cleanup:
                 self._semaphore.release()
+
+    async def _wait_for_admission(self, wait: Callable[[], Awaitable[Any]], deadline: float | None) -> None:
+        remaining = self._remaining_timeout(deadline)
+        if remaining is None:
+            await wait()
+            return
+        try:
+            await asyncio.wait_for(wait(), remaining)
+        except asyncio.TimeoutError as exc:
+            raise CallerTimeoutError from exc
 
     def _track_pending_cleanup(self, task: asyncio.Task[Any]) -> None:
         """Own a background cleanup task and always consume its final result."""

@@ -86,7 +86,7 @@ class WorkflowAgentRunMixin:
         cleanup_timeout = float(cleanup_timeout)
         if not math.isfinite(cleanup_timeout) or cleanup_timeout <= 0:
             raise ValueError("cleanup_timeout must be positive and finite")
-        timeout = self._normalize_timeout(timeout)
+        deadline = self._timeout_deadline(timeout)
         if not isinstance(tools, str):
             validate_unique_tool_names(
                 [tool.name for tool in tools or ()],
@@ -102,7 +102,7 @@ class WorkflowAgentRunMixin:
         released = False
         try:
             lease = await self._acquire_budget_lease(
-                budget, over_budget_ok=False, label=label, wait_for_release=True,
+                budget, over_budget_ok=False, label=label, wait_for_release=True, deadline=deadline,
             )
 
             async def execute() -> WorkflowAgentResult:
@@ -114,11 +114,11 @@ class WorkflowAgentRunMixin:
                 try:
                     self._raise_if_environment_revoked()
                     lease = await self._refresh_budget_lease(
-                        lease, cap=budget, over_budget_ok=False, label=label,
+                        lease, cap=budget, over_budget_ok=False, label=label, deadline=deadline,
                     )
                     budget_token = self._active_budget_lease.set(lease)
-                    deadline = self._timeout_deadline(timeout)
                     try:
+                        self._remaining_timeout(deadline)
                         options: dict[str, Any] = {}
                         if max_steps is not None:
                             options["max_steps"] = max_steps
@@ -209,7 +209,13 @@ class WorkflowAgentRunMixin:
                     else:
                         self._release_lease_when_quiescent(lease, release_slot=False)
 
-            return await self._run_with_concurrency_permit(execute)
+            return await self._run_with_concurrency_permit(execute, deadline=deadline)
+        except CallerTimeoutError:
+            return WorkflowAgentResult(
+                None, "stopped", "timeout", 0, 0, None, None if lease is None else lease.total, None,
+                True, not self._agent_run_environment_unsafe
+                and not bool(getattr(self._factory, "environment_revoked", False)),
+            )
         finally:
             if budget_token is not None:
                 self._active_budget_lease.reset(budget_token)
