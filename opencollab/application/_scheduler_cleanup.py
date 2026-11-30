@@ -392,6 +392,8 @@ class SchedulerCleanupMixin:
             self._record_agent_cancellation(scb, reason, reason=reason)
 
     async def _abort_session_environments(self, aids: set[int], *, timeout: float) -> bool:
+        entry_environment = getattr(self._sessions.get(0), "env", None) if self.preserve_entry_changes else None
+        entry_shared = False
         environments: list[tuple[int, Any]] = []
         seen: set[int] = set()
         for aid in aids:
@@ -405,16 +407,19 @@ class SchedulerCleanupMixin:
                     ]
                 )
             for environment in candidates:
-                if environment is not None and id(environment) not in seen:
+                if environment is None:
+                    continue
+                if aid != 0 and environment is entry_environment:
+                    entry_shared = True
+                if id(environment) not in seen:
                     seen.add(id(environment))
                     environments.append((aid, environment))
 
-        entry_environment = getattr(self._sessions.get(0), "env", None) if self.preserve_entry_changes else None
         succeeded = True
         abort_tasks: set[asyncio.Task[Any]] = set()
         for aid, environment in environments:
             entry = environment is entry_environment
-            if entry and aids == {0} and self._entry_patch_capturing:
+            if entry and not entry_shared and self._entry_patch_capturing:
                 # The cancelled agent's tools have settled. The checkout now runs the diff reader.
                 continue
             try:
