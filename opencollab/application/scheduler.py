@@ -24,7 +24,6 @@ from opencollab.application.events import (
     default_scheduler_event_factory,
 )
 from opencollab.application.ports import (
-    EnvironmentPort,
     EventPublisherPort,
     PermissionPort,
     SessionFactoryPort,
@@ -88,7 +87,8 @@ class Scheduler(
         self.preserve_entry_changes = False
         self._cleanup_timeout = self._validate_cleanup_timeout(cleanup_timeout)
         self.entry_patch_path: str | None = None
-        self._entry_patch_publication: tuple[EnvironmentPort, asyncio.Task[None]] | None = None
+        self._entry_patch_publication: asyncio.Task[str] | None = None
+        self._entry_patch_capturing = False
         self._session_factory = session_factory
         self._worktree_pool = worktree_pool
         self._event_sink = event_sink

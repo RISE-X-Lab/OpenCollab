@@ -20,6 +20,7 @@ from tests.support.worktree_delivery_support import make_repo
     ('completed', 'trace'), ('deadline', 'trace'), ('caller', 'trace'), ('caller', 'publication'),
     ('caller', 'late-publication'), ('deadline', 'late-publication'),
     ('caller', 'late-io-error'), ('deadline', 'late-io-error'),
+    ('caller', 'model'), ('deadline', 'model'),
 ])
 async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, monkeypatch, outcome, pause):
     source = make_repo(tmp_path / 'source')
@@ -43,6 +44,16 @@ async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, mon
     publication_allowed = asyncio.Event()
     observation = Scheduler._trace_worktree_changes
     publish = Scheduler._preserve_adoption_candidate
+    start_driver = Scheduler._start_agent_task
+    model_cancelled = asyncio.Event()
+
+    if pause == 'model':
+        def observe_entry(scheduler, aid, session, **kwargs):
+            if aid == 0:
+                captured['checkout'] = Path(session.env.workspace)
+            return start_driver(scheduler, aid, session, **kwargs)
+
+        monkeypatch.setattr(Scheduler, '_start_agent_task', observe_entry)
 
     async def observe(scheduler, aid, role, env, *, diff):
         await observation(scheduler, aid, role, env, diff=diff)
@@ -59,7 +70,8 @@ async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, mon
         env = scheduler._sessions[aid].env
         captured.update(checkout=Path(env.workspace), diff=diff, env=env, scheduler=scheduler)
         observation_entered.set()
-        await publication_allowed.wait()
+        if pause != 'model':
+            await publication_allowed.wait()
         return await publish(scheduler, aid, diff)
 
     if pause != 'trace':
@@ -71,10 +83,17 @@ async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, mon
 
         monkeypatch.setattr(scheduler_factory, 'write_regular_bytes_atomic', fail_patch_write)
 
-    def respond(request):
+    async def respond(request):
         messages = json.loads(request.content)['messages']
         if any(message['role'] == 'tool' for message in messages):
             requests.append('answer')
+            if pause == 'model':
+                assert (captured['checkout'] / 'solution.py').read_text() == solution
+                observation_entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    model_cancelled.set()
             return completion_http_response(request, text=answer)
         requests.append('write')
         payload = completion_http_response(request).json()
@@ -101,7 +120,7 @@ async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, mon
             return await client.team(
                 'Write and report the answer.', config=config, artifacts=artifacts,
                 trace=True, isolation='worktree', run_id=run_id, budget=20_000,
-                timeout=12.0 if outcome == 'deadline' else None, cleanup_timeout=1.0,
+                timeout=12.0 if outcome == 'deadline' else None, cleanup_timeout=3.0 if pause == 'model' else 1.0,
             )
         except asyncio.CancelledError as exc:
             assert exc.args == ('caller stopped after the diff was captured',)
@@ -140,15 +159,22 @@ async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, mon
     manifest = json.loads((artifacts / 'team.json').read_text())
     trajectory = [json.loads(line) for line in (artifacts / 'trajectory.jsonl').read_text().splitlines()]
     snapshot = client.read_session_snapshot(next(artifacts.glob('agent_0_*.json')))
-    usage = [json.loads(line)['usage']['total_tokens'] for line in ledger.read_text().splitlines()]
+    usage_rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+    usage = [row['usage']['total_tokens'] for row in usage_rows]
     patches = list(artifacts.glob('agent_0_*.patch'))
     print(f'{outcome=} {requests=} {usage=} {manifest=}')
     print(f'output={getattr(result, "output", None)!r} tokens={getattr(result, "tokens", None)} '
           f'phase={snapshot["session_state"]["phase"]!r} patch_count={len(patches)} '
           f'checkout_exists={captured["checkout"].exists()}')
     assert requests == ['write', 'answer']
-    assert usage == [4, 4]
-    assert snapshot['messages'][-1]['content'] == answer
+    if pause == 'model':
+        assert model_cancelled.is_set()
+        assert usage == [4, 0]
+        assert [row['status'] for row in usage_rows] == ['success', 'error']
+        assert snapshot['messages'][-1]['role'] == 'tool'
+    else:
+        assert usage == [4, 4]
+        assert snapshot['messages'][-1]['content'] == answer
     assert snapshot['session_state']['used_tokens'] == sum(usage)
     assert manifest['run_id'] == snapshot['run_id'] == run_id
     assert {row['run_id'] for row in trajectory} == {run_id}
@@ -157,7 +183,7 @@ async def test_isolated_team_preserves_entry_patch_during_shutdown(tmp_path, mon
     if result is not None:
         assert result.metrics['run_id'] == run_id
         assert result.metrics['execution_quiesced'] is not late_publication
-        assert result.output == answer
+        assert result.output == (None if pause == 'model' else answer)
         assert result.tokens == sum(usage)
         assert (result.status, result.reason) == (
             ('completed', None) if outcome == 'completed' else ('stopped', 'timeout')

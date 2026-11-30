@@ -454,6 +454,8 @@ class LifecycleMixin:
             self._release_leases(aid)
             reason = "Error: agent cancelled before completing delegated work"
             self._record_agent_cancellation(scb, reason)
+            if self._shutting_down:
+                await self._recover_interrupted_entry_changes(aid, session)
             try:
                 await self.emit_scheduler_event(
                     self._events.agent_cancelled(aid, scb.agent.name)
@@ -513,6 +515,7 @@ class LifecycleMixin:
         # overwrite that state or publish a successful completion.
         if self._shutting_down:
             self._finalize_cleanup_failure(aid)
+            await self._recover_interrupted_entry_changes(aid, session)
             return
 
         scb.result = result

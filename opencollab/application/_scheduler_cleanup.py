@@ -126,10 +126,10 @@ class SchedulerCleanupMixin:
         pending = {task for task in pending if not task.done()}
         self._pending_shutdown_tasks = pending
         publication = self._entry_patch_publication
-        patch_pending = publication is not None and not publication[1].done()
+        patch_pending = publication is not None and not publication.done()
         if patch_pending:
             # Repeated cleanup may cancel drivers, while patch publication owns its fallback.
-            pending = pending | {publication[1]}
+            pending = pending | {publication}
         if pending:
             failures.append("execution tasks did not quiesce")
         if interrupted_deliveries:
@@ -244,8 +244,11 @@ class SchedulerCleanupMixin:
                 else "worktree pool release skipped because owned work did not quiesce"
             )
         if failures:
+            entry_pending = self.preserve_entry_changes and any(
+                aid == 0 and task in pending for aid, task in running_execution
+            )
             if environments_aborted and (
-                patch_pending or any(task in pending for _aid, task in running_public_turns)
+                patch_pending or entry_pending or any(task in pending for _aid, task in running_public_turns)
             ):
                 self._continue_cleanup_after_turns(pending, timeout=timeout)
             failure = RuntimeError("technical scheduler cleanup failed: " + "; ".join(failures))
@@ -406,9 +409,14 @@ class SchedulerCleanupMixin:
                     seen.add(id(environment))
                     environments.append((aid, environment))
 
+        entry_environment = getattr(self._sessions.get(0), "env", None) if self.preserve_entry_changes else None
         succeeded = True
         abort_tasks: set[asyncio.Task[Any]] = set()
         for aid, environment in environments:
+            entry = environment is entry_environment
+            if entry and aids == {0} and self._entry_patch_capturing:
+                # The cancelled agent's tools have settled. The checkout now runs the diff reader.
+                continue
             try:
                 revoke = getattr(environment, "revoke", None)
                 if callable(revoke):
@@ -416,10 +424,8 @@ class SchedulerCleanupMixin:
             except BaseException as exc:
                 succeeded = False
                 logger.error("session environment revoke failed for aid %s: %s", aid, exc)
-            # A failed patch write still needs the checkout as its recovery copy.
-            publication = self._entry_patch_publication
-            publishing = publication is not None and environment is publication[0] and not publication[1].done()
-            abort = getattr(environment, "abort_execution" if publishing else "abort", None)
+            # An interrupted entry still needs its checkout to publish or retain changes.
+            abort = getattr(environment, "abort_execution" if entry else "abort", None)
             if not callable(abort):
                 continue
             try:
