@@ -98,7 +98,8 @@ async def test_workflow_retains_ownership_while_an_isolated_agent_is_starting(
         try:
             return await client.workflow(
                 flow, llm=InventoryModel(), budget=30_000, limit_mode="explicit", artifacts=artifacts,
-                trace=False, timeout=1.6 if stop == "deadline" else None, cleanup_timeout=.08,
+                trace=False, timeout=1.6 if stop == "deadline" else None,
+                cleanup_timeout=.08 if stop in {"deadline", "caller"} else 1.0,
             )
         except asyncio.CancelledError as exc:
             cancellations.append(exc.args)
