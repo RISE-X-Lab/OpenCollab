@@ -142,8 +142,9 @@ command name or exit status. Native read-only tools keep existing applicability,
 and executing the test again provides a new current result.
 
 The mechanical public-test comparison uses current records from completed runs.
-Timeout records and earlier records with subsequent edits remain available to
-the adjudicator through individual and shared evidence (either inline or paged).
+For pytest, a nonzero exit needs a failure report to take part in that comparison.
+Timeouts, unconfirmed failures and earlier records with subsequent edits remain
+available to the adjudicator through individual and shared evidence (either inline or paged).
 The adjudicator assesses the final candidate and the recorded edits or shell
 commands against the task requirements. This also applies to an observed
 notes-file write, whose effect on test inputs remains uncertain from the write

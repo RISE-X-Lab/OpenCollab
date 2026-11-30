@@ -8,6 +8,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from click import unstyle
 
 from opencollab import OpenCollab
 from opencollab.adapters._env_base import ExecResult
@@ -322,11 +323,12 @@ async def test_real_pytest_same_names_keep_the_unrelated_directory_pass(tmp_path
             "alpha/test_example.py", "alpha/test_example.py::test_case",
             "beta/test_example.py", "beta/test_example.py::test_case",
         }
-        output = await tool.execute_with_runtime({"command": f"cd alpha && RUN_MODE=fail {command}"}, runtime(env))
-        assert "Exit code: 1" in output and "1 failed" in output
+        output = await tool.execute_with_runtime({"command": f"cd alpha && RUN_MODE=fail {command} -qq"}, runtime(env))
+        assert "Exit code: 1" in output and "FAILED test_example.py::test_case" in unstyle(output)
         assert tool.verified_targets == {"beta/test_example.py", "beta/test_example.py::test_case"}
         assert [record["exit_code"] for record in tool.verification_records] == [0, 0, 1]
         assert [record["verified"] for record in tool.verification_records] == [True, True, False]
+        assert "failure_unconfirmed" not in tool.verification_records[-1]
     finally:
         await env.cleanup()
 

@@ -24,7 +24,7 @@ def _public_record(record: dict[str, Any]) -> dict[str, Any]:
         "exit_code": record.get("exit_code"),
         "verified": record.get("verified") is True,
     }
-    for field in ("applicability", "post_test_edits", "post_test_commands", "timed_out"):
+    for field in ("applicability", "post_test_edits", "post_test_commands", "timed_out", "failure_unconfirmed"):
         if field in record:
             public[field] = copy.deepcopy(record[field])
     return public
@@ -54,7 +54,7 @@ def _record_state(record: dict[str, Any]) -> str | None:
     exit_code = record.get("exit_code")
     if not all(_record_key(record)) or isinstance(exit_code, bool) or not isinstance(exit_code, int):
         return None
-    if record.get("timed_out") is True:
+    if record.get("timed_out") is True or record.get("failure_unconfirmed") is True:
         return "incomplete"
     if exit_code == 0 and record.get("verified") is True:
         return "green"

@@ -401,20 +401,47 @@ async def test_duo_named_sdk_executes_candidates_and_adopts_verified_patch(
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "1 passed" in completed.stdout
 
-@pytest.mark.parametrize("times_out", [True, False])
-async def test_duo_distinguishes_public_test_timeout_from_failure(tmp_path, monkeypatch, times_out):
+@pytest.mark.parametrize(("outcome", "exit_code", "issue_field"), [
+    ("timeout", -1, "timed_out"),
+    ("missing-executable", 127, "failure_unconfirmed"),
+    ("missing-module", 1, "failure_unconfirmed"),
+    ("missing-plugin", 1, "failure_unconfirmed"),
+    ("failed-assertion", 1, None),
+    ("quiet-assertion", 1, None),
+])
+async def test_duo_distinguishes_incomplete_public_test_runs_from_failures(
+    tmp_path, monkeypatch, outcome, exit_code, issue_field,
+):
     simulate_candidate_sandbox(monkeypatch)
     repo = _repository(tmp_path / "repo", both_pass=True)
-    (repo / "test_public.py").write_text(
-        "from time import sleep\nfrom source import value\n\n"
-        "def test_public():\n    sleep(1.25)\n    assert value() >= 2\n",
-        encoding="utf-8",
-    )
-    _git(repo, "add", "test_public.py")
-    _git(repo, "commit", "-qm", "Set up a slower public test")
-    command = f"{shlex.quote(sys.executable)} -m pytest -q -rA -p no:cacheprovider test_public.py"
+    if outcome == "timeout":
+        (repo / "test_public.py").write_text(
+            "from time import sleep\nfrom source import value\n\n"
+            "def test_public():\n    sleep(1.25)\n    assert value() >= 2\n",
+            encoding="utf-8",
+        )
+    ignore = repo / ".gitignore"
+    ignore.write_text(ignore.read_text() + ".venv\nlocal_pytest_plugin.py\npytest.ini\n", encoding="utf-8")
+    _git(repo, "add", "test_public.py", ".gitignore")
+    _git(repo, "commit", "-qm", "Configure the public test fixture")
+    python = shlex.quote(sys.executable)
+    runner = {
+        "missing-executable": ".venv/bin/pytest",
+        "missing-module": ".venv/bin/python -m pytest",
+        "missing-plugin": ".venv/bin/python -m pytest -p local_pytest_plugin",
+    }.get(outcome, f"{python} -m pytest")
+    available_venv = shlex.quote(str(Path(sys.executable).parent.parent))
+    command = f"{runner} -q -rA -p no:cacheprovider test_public.py"
+    setup = {}
+    if outcome.startswith("missing-"):
+        setup = {"A": f"ln -s {available_venv} .venv", "B": f"{python} -m venv --without-pip .venv"}
+    if outcome == "missing-plugin":
+        setup["B"] = setup["A"]
+        setup["A"] += " && touch local_pytest_plugin.py"
+    if outcome == "quiet-assertion":
+        setup["B"] = "printf '[pytest]\\naddopts = -q --no-summary\\n' > pytest.ini"
     judge = _ScriptedJudge(file_evidence=False)
-    values = {"A": 2, "B": 3} if times_out else {"A": 3, "B": 0}
+    values = {"A": 2, "B": 3} if issue_field else {"A": 3, "B": 0}
 
     class Solver:
         def context_window(self):
@@ -431,8 +458,10 @@ async def test_duo_distinguishes_public_test_timeout_from_failure(tmp_path, monk
                     "path": "source.py", "mode": "create", "overwrite": True,
                     "content": f"def value():\n    return {values[role]}\n",
                 }, step)
-            if step == 1:
-                timeout = 1 if times_out and role == "B" else 20
+            if role in setup and step == 1:
+                return _tool_response("bash", {"command": setup[role]}, step)
+            if step == (2 if role in setup else 1):
+                timeout = 1 if outcome == "timeout" and role == "B" else 30
                 return _tool_response("bash", {"command": command, "timeout": timeout}, step)
             return LLMResponse(content=f"Candidate {role} finished", usage=Usage(5, 3))
 
@@ -443,22 +472,24 @@ async def test_duo_distinguishes_public_test_timeout_from_failure(tmp_path, monk
 
     assert result.ok, result.reason
     assert (repo / "source.py").read_text() == "def value():\n    return 3\n"
+    passing, = result.output["candidates"]["A"]["public_test_records"]
+    assert (passing["exit_code"], passing["verified"]) == (0, True)
     record, = result.output["candidates"]["B"]["public_test_records"]
-    assert record["verified"] is False
-    if times_out:
+    assert (record["exit_code"], record["verified"]) == (exit_code, False)
+    if issue_field:
         assert result.output["adopted"] == "B"
         assert result.output["selection_reason"] == "contract-adjudicated"
-        assert record["timed_out"] is True
+        assert record[issue_field] is True
         messages, = judge.calls
         prompt = next(message["content"] for message in messages if "\nCandidate evidence\n" in message["content"])
         payload, _ = json.JSONDecoder().raw_decode(prompt.split("\nCandidate evidence\n", 1)[1])
         shared, = payload["inline_comparison"]["shared_public_test_records"]
-        assert shared["B"]["timed_out"] is True
+        assert shared["B"][issue_field] is True
     else:
         assert result.output["adopted"] == "A"
         assert result.output["selection_reason"] == "same-command-public-red"
-        assert record["exit_code"] == 1
         assert "timed_out" not in record
+        assert "failure_unconfirmed" not in record
         assert not judge.calls
 
 async def test_duo_role_deadline_uses_resolved_sdk_model_timeout(tmp_path, monkeypatch):
