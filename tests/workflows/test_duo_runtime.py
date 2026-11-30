@@ -401,6 +401,66 @@ async def test_duo_named_sdk_executes_candidates_and_adopts_verified_patch(
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "1 passed" in completed.stdout
 
+@pytest.mark.parametrize("times_out", [True, False])
+async def test_duo_distinguishes_public_test_timeout_from_failure(tmp_path, monkeypatch, times_out):
+    simulate_candidate_sandbox(monkeypatch)
+    repo = _repository(tmp_path / "repo", both_pass=True)
+    (repo / "test_public.py").write_text(
+        "from time import sleep\nfrom source import value\n\n"
+        "def test_public():\n    sleep(1.25)\n    assert value() >= 2\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "test_public.py")
+    _git(repo, "commit", "-qm", "Set up a slower public test")
+    command = f"{shlex.quote(sys.executable)} -m pytest -q -rA -p no:cacheprovider test_public.py"
+    judge = _ScriptedJudge(file_evidence=False)
+    values = {"A": 2, "B": 3} if times_out else {"A": 3, "B": 0}
+
+    class Solver:
+        def context_window(self):
+            return judge.context_window()
+
+        async def complete(self, messages, tools=None, **kwargs):
+            prompt = next(message["content"] for message in messages if message["role"] == "user")
+            role = next((role for role in values if f"You are candidate {role}" in prompt), None)
+            if role is None:
+                return await judge.complete(messages, tools, **kwargs)
+            step = sum(message["role"] == "tool" for message in messages)
+            if step == 0:
+                return _tool_response("file_write", {
+                    "path": "source.py", "mode": "create", "overwrite": True,
+                    "content": f"def value():\n    return {values[role]}\n",
+                }, step)
+            if step == 1:
+                timeout = 1 if times_out and role == "B" else 20
+                return _tool_response("bash", {"command": command, "timeout": timeout}, step)
+            return LLMResponse(content=f"Candidate {role} finished", usage=Usage(5, 3))
+
+    result = await OpenCollab(repo, model="scripted-local-model").workflow(
+        "duo", {"goal": "value() must return 3"},
+        llm=Solver(), budget=100_000, max_steps=5, trace=False, limit_mode="explicit",
+    )
+
+    assert result.ok, result.reason
+    assert (repo / "source.py").read_text() == "def value():\n    return 3\n"
+    record, = result.output["candidates"]["B"]["public_test_records"]
+    assert record["verified"] is False
+    if times_out:
+        assert result.output["adopted"] == "B"
+        assert result.output["selection_reason"] == "contract-adjudicated"
+        assert record["timed_out"] is True
+        messages, = judge.calls
+        prompt = next(message["content"] for message in messages if "\nCandidate evidence\n" in message["content"])
+        payload, _ = json.JSONDecoder().raw_decode(prompt.split("\nCandidate evidence\n", 1)[1])
+        shared, = payload["inline_comparison"]["shared_public_test_records"]
+        assert shared["B"]["timed_out"] is True
+    else:
+        assert result.output["adopted"] == "A"
+        assert result.output["selection_reason"] == "same-command-public-red"
+        assert record["exit_code"] == 1
+        assert "timed_out" not in record
+        assert not judge.calls
+
 async def test_duo_role_deadline_uses_resolved_sdk_model_timeout(tmp_path, monkeypatch):
     simulate_candidate_sandbox(monkeypatch)
     monkeypatch.delenv("OPENCOLLAB_LLM_TIMEOUT", raising=False)

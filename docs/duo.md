@@ -141,12 +141,13 @@ leaves those effects uncertain rather than inferring unchanged inputs from a
 command name or exit status. Native read-only tools keep existing applicability,
 and executing the test again provides a new current result.
 
-The mechanical public-test comparison uses current records. Earlier records
-with subsequent edits remain available to the adjudicator through individual
-and shared evidence (either inline or paged). The adjudicator assesses the
-final candidate and the recorded edits or shell commands against the task requirements. This also
-applies to an observed notes-file write, whose effect on test inputs remains
-uncertain from the write facts alone.
+The mechanical public-test comparison uses current records from completed runs.
+Timeout records and earlier records with subsequent edits remain available to
+the adjudicator through individual and shared evidence (either inline or paged).
+The adjudicator assesses the final candidate and the recorded edits or shell
+commands against the task requirements. This also applies to an observed
+notes-file write, whose effect on test inputs remains uncertain from the write
+facts alone.
 
 Correctness and compatibility determine the comparison. Architectural ambition,
 longer reports, more changes and more files confer no preference. A covered

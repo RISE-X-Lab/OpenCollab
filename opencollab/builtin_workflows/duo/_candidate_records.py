@@ -24,7 +24,7 @@ def _public_record(record: dict[str, Any]) -> dict[str, Any]:
         "exit_code": record.get("exit_code"),
         "verified": record.get("verified") is True,
     }
-    for field in ("applicability", "post_test_edits", "post_test_commands"):
+    for field in ("applicability", "post_test_edits", "post_test_commands", "timed_out"):
         if field in record:
             public[field] = copy.deepcopy(record[field])
     return public
@@ -54,6 +54,8 @@ def _record_state(record: dict[str, Any]) -> str | None:
     exit_code = record.get("exit_code")
     if not all(_record_key(record)) or isinstance(exit_code, bool) or not isinstance(exit_code, int):
         return None
+    if record.get("timed_out") is True:
+        return "incomplete"
     if exit_code == 0 and record.get("verified") is True:
         return "green"
     if exit_code != 0 and record.get("verified") is False:
@@ -64,7 +66,7 @@ def _verified_for_budget_fallback(candidate: CandidateRun) -> bool:
     if not candidate.effective_diff.strip() or candidate.lifecycle_errors:
         return False
     states = {_record_state(record) for record in _candidate_records(candidate)}
-    return "green" in states and "red" not in states
+    return "green" in states and states.isdisjoint({"red", "incomplete"})
 
 def _public_red_winner(
     candidate_a: CandidateRun,

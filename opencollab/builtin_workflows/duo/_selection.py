@@ -102,6 +102,7 @@ def _shared_public_records(
         for record in dual._candidate_records(candidate_b)
         if all(dual._record_key(record))
     }
+    optional_fields = ("applicability", "post_test_edits", "post_test_commands", "timed_out")
     return [
         {
             "target": key[0],
@@ -110,14 +111,12 @@ def _shared_public_records(
             "A": {
                 "exit_code": records_a[key].get("exit_code"),
                 "verified": records_a[key].get("verified") is True,
-                **{field: records_a[key][field] for field in ("applicability", "post_test_edits", "post_test_commands")
-                   if field in records_a[key]},
+                **{field: records_a[key][field] for field in optional_fields if field in records_a[key]},
             },
             "B": {
                 "exit_code": records_b[key].get("exit_code"),
                 "verified": records_b[key].get("verified") is True,
-                **{field: records_b[key][field] for field in ("applicability", "post_test_edits", "post_test_commands")
-                   if field in records_b[key]},
+                **{field: records_b[key][field] for field in optional_fields if field in records_b[key]},
             },
         }
         for key in sorted(records_a.keys() & records_b.keys())

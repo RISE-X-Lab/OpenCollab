@@ -208,15 +208,18 @@ class BashEvidence:
         truncated = any(getattr(result, field, False) for field in (
             "stdout_truncated", "stderr_truncated", "stdout_dropped_bytes", "stderr_dropped_bytes",
         ))
+        timed_out = getattr(result, "timed_out", False) is True
         for target in spec.targets:
             identity = _pytest_target(target, spec.workspace, local_filesystem) if pytest else target
             proof_target = relative_target(target, spec.workspace) if pytest else target
-            verified = spec.provable and has_pass_evidence(result.returncode, output, runner=spec.runner,
-                                         target=proof_target, output_truncated=truncated)
+            verified = spec.provable and not timed_out and has_pass_evidence(
+                result.returncode, output, runner=spec.runner, target=proof_target, output_truncated=truncated,
+            )
             self._verification_records.append({
                 "target": target, "runner": spec.runner, "command": command, "workspace": spec.workspace,
                 "exit_code": result.returncode, "verified": verified,
                 "applicability": "current", "post_test_edits": [],
+                **({"timed_out": True} if timed_out else {}),
             })
             if verified:
                 self._verified_targets.add((pytest, identity))
