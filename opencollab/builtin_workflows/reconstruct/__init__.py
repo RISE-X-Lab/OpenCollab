@@ -30,7 +30,7 @@ from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import mkstemp
+from tempfile import mkdtemp, mkstemp
 from typing import Any, Awaitable, Callable, Sequence
 
 from opencollab.application.async_timeout import await_owned_operation
@@ -272,20 +272,54 @@ def _read_candidate_source(path: Path) -> str:
         return ""
 
 
-def _stage_relative_gitfile(source: Path, staged: Path) -> bool:
+def _project_worktree_gitdir(gitdir: Path, staged: Path, metadata: Path) -> Path:
+    config = gitdir / "config"
+    if not config.is_file():
+        return gitdir
+    try:
+        subprocess.check_output(
+            ["git", "config", "--includes", "--file", config, "--get", "core.worktree"],
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return gitdir
+
+    metadata.mkdir(parents=True, exist_ok=True)
+    projected = Path(mkdtemp(dir=metadata.resolve(), prefix="gitdir-"))
+    for entry in gitdir.iterdir():
+        if entry.name in {"config", "HEAD", "index"}:
+            shutil.copy2(entry, projected / entry.name, follow_symlinks=entry.name != "HEAD")
+        else:
+            (projected / entry.name).symlink_to(
+                os.path.relpath(entry, projected), target_is_directory=entry.is_dir(),
+            )
+    subprocess.run(
+        [
+            "git", "config", "--file", projected / config.name, "--replace-all",
+            "core.worktree", os.path.relpath(staged.resolve(), projected),
+        ],
+        check=True,
+    )
+    return projected
+
+
+def _stage_gitfile(source: Path, staged: Path, metadata: Path) -> bool:
     prefix = b"gitdir: "
     try:
         contents = source.read_bytes()
         if not contents.startswith(prefix):
             return False
         pointer = os.fsdecode(contents[len(prefix):].rstrip(b"\r\n"))
-        if not pointer or os.path.isabs(pointer):
+        if not pointer:
             return False
         # Git resolves a gitdir pointer from the directory containing the marker.
         gitdir = (source.parent / pointer).resolve()
-        relative = os.path.relpath(gitdir, start=staged.resolve())
     except (OSError, RuntimeError, ValueError):
         return False
+    projected = _project_worktree_gitdir(gitdir, staged, metadata)
+    if projected == gitdir and os.path.isabs(pointer):
+        return False
+    relative = os.path.relpath(projected, start=staged.resolve())
     (staged / source.name).write_bytes(prefix + os.fsencode(relative) + b"\n")
     return True
 
@@ -392,6 +426,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
         source_root = source
         physical_root = source_root.resolve()
         dependency_base = directory / ".projected" / "dependencies"
+        git_metadata = dependency_base.with_name("gitdirs")
 
         def dependency_path(path: Path) -> Path:
             return dependency_base.joinpath(*path.parts[1:])
@@ -496,7 +531,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             except FileNotFoundError:
                 return
             if stat.S_ISREG(mode):
-                if sibling.name == ".git" and _stage_relative_gitfile(sibling, destination.parent):
+                if sibling.name == ".git" and _stage_gitfile(sibling, destination.parent, git_metadata):
                     return
                 if materialize_files or is_tracked(sibling):
                     _materialize_evaluation_file(sibling, destination)
@@ -504,7 +539,10 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                     destination.symlink_to(os.path.relpath(sibling, destination.parent))
             elif stat.S_ISLNK(mode):
                 is_directory = sibling.is_dir()
-                if sibling.name == ".git" and not is_directory and _stage_relative_gitfile(sibling, destination.parent):
+                if (
+                    sibling.name == ".git" and not is_directory
+                    and _stage_gitfile(sibling, destination.parent, git_metadata)
+                ):
                     return
                 pointer_text = os.readlink(sibling)
                 pointer = Path(pointer_text)

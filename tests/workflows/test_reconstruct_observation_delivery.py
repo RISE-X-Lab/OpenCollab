@@ -724,6 +724,8 @@ async def test_reconstruct_evaluation_resolves_linked_git_metadata(tmp_path: Pat
     marker = checkout / ".git"
     original = marker.read_bytes() if marker.is_file() else None
     filename = (checkout / "version_report.py").relative_to(workspace).as_posix()
+    labels = {"apple": "Apple", "pear": "Pear", "plum": "Plum"}
+    label_data = json.dumps(labels)
     git_source = """
 import json
 import subprocess
@@ -731,10 +733,15 @@ import sys
 from pathlib import Path
 
 def report(value):
-    version = subprocess.check_output(
-        ["git", "describe", "--tags", "--exact-match"], cwd=Path(__file__).absolute().parent, text=True
+    working_directory = Path(__file__).absolute().parent
+    checkout = subprocess.check_output(
+        ["git", "rev-parse", "--show-toplevel"], cwd=working_directory, text=True
     ).strip()
-    return f"{value} [{version}]"
+    labels = json.loads((Path(checkout) / "labels.json").read_text())
+    version = subprocess.check_output(
+        ["git", "describe", "--tags", "--exact-match"], cwd=working_directory, text=True
+    ).strip()
+    return f"{labels[value]} [{version}]"
 
 if __name__ == "__main__":
     print(json.dumps([report(value) for value in json.loads(sys.argv[1])]))
@@ -742,13 +749,14 @@ if __name__ == "__main__":
     observed = []
 
     async def evaluate(candidate, inputs):
+        candidate.with_name("labels.json").write_text(label_data, encoding="utf-8")
         output = await execute(candidate, inputs, workspace)
         observed.append(output)
         return [{"ok": True, "output": value} for value in output]
 
     task = ReconstructionTask(
         input_type="text", input_constraints="Any label.", function_name="report",
-        candidate_file=filename, workspace=workspace, oracle=lambda label: f"{label} [v1.2.3]",
+        candidate_file=filename, workspace=workspace, oracle=lambda label: f"{labels[label]} [v1.2.3]",
         evaluate=evaluate, random_inputs=lambda *_: ["apple", "pear"], tools=builtin_tools("file_write"),
     )
     result = await OpenCollab(workspace, model="scripted-local-model").workflow(
@@ -758,8 +766,10 @@ if __name__ == "__main__":
     assert result.ok, result.reason
     assert result.tokens == 12 and result.output["promotions"] == 1
     assert result.output["final_program"] == "iter_001.py"
-    assert observed == [["apple [v1.2.3]", "pear [v1.2.3]"]] * 2
-    assert await execute(workspace / filename, ["plum"], workspace) == ["plum [v1.2.3]"]
+    assert observed == [["Apple [v1.2.3]", "Pear [v1.2.3]"]] * 2
+    assert not (checkout / "labels.json").exists()
+    (checkout / "labels.json").write_text(label_data, encoding="utf-8")
+    assert await execute(workspace / filename, ["plum"], workspace) == ["Plum [v1.2.3]"]
     assert (marker.read_bytes() if marker.is_file() else None) == original
     assert not list(workspace.rglob("_oc_evaluate_*"))
 
