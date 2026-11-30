@@ -580,7 +580,7 @@ class SchedulerTeamMixin:
         if not diff:
             return result
         if len(diff) > WORKTREE_DIFF_MAX_CHARS:
-            if partial and isinstance(env, RecoverableChangesPort):
+            if partial and not recovery and isinstance(env, RecoverableChangesPort):
                 recovery = f"\n\n[Full partial changes retained at {env.retain_changes()}]"
             diff = (
                 diff[:WORKTREE_DIFF_KEEP_CHARS]
