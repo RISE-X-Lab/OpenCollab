@@ -532,7 +532,7 @@ async def test_reconstruct_holds_git_view_during_source_updates(tmp_path: Path, 
 
 
 def test_reconstruct_projects_a_chain_of_git_alternates_at_the_supported_depth(tmp_path: Path) -> None:
-    workspace = make_repo(tmp_path / 'Inventory "源"')
+    workspace = make_repo(tmp_path / 'Inventory "\u6e90"')
     for depth in range(6):
         previous = workspace
         workspace = tmp_path / f"shared {depth}"
