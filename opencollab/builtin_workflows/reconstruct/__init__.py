@@ -293,19 +293,21 @@ def _rebase_worktree_config_includes(source: Path, staged: Path) -> None:
             )
 
 
-def _project_worktree_gitdir(gitdir: Path, staged: Path, projected: Path) -> None:
-    projected.mkdir(parents=True, exist_ok=True)
-    projected = projected.resolve()
-    private_files = {"config", "config.worktree", "HEAD", "index"}
+def _project_git_entries(gitdir: Path, staged: Path, projected: Path) -> None:
+    private_files = {
+        "config", "config.worktree", "index", "packed-refs",
+        "HEAD", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "REBASE_HEAD", "REVERT_HEAD",
+        "CHERRY_PICK_HEAD", "BISECT_HEAD", "AUTO_MERGE",
+    }
+    private_directories = {"refs", "logs", "reftable"}
     for entry in gitdir.iterdir():
         target = projected / entry.name
-        if entry.suffix == ".lock" and entry.stem in private_files:
+        if entry.name == "commondir" or (entry.suffix == ".lock" and entry.stem in private_files):
             continue
         if entry.name in private_files:
             shutil.copy2(entry, target, follow_symlinks=entry.name != "HEAD")
-        elif entry.name == "commondir":
-            common = gitdir / os.fsdecode(entry.read_bytes().rstrip(b"\r\n"))
-            target.write_bytes(os.fsencode(os.path.relpath(common.resolve(), projected)) + b"\n")
+        elif entry.name in private_directories and entry.is_dir():
+            shutil.copytree(entry, target, ignore=shutil.ignore_patterns("*.lock"))
         elif entry.name == "gitdir":
             target.write_bytes(os.fsencode(staged.resolve() / ".git") + b"\n")
         else:
@@ -332,6 +334,18 @@ def _project_worktree_gitdir(gitdir: Path, staged: Path, projected: Path) -> Non
             ],
             check=True,
         )
+
+
+def _project_worktree_gitdir(gitdir: Path, staged: Path, projected: Path) -> None:
+    projected.mkdir(parents=True, exist_ok=True)
+    projected = projected.resolve()
+    _project_git_entries(gitdir, staged, projected)
+    common = gitdir / "commondir"
+    if common.is_file():
+        source_common = (gitdir / os.fsdecode(common.read_bytes().rstrip(b"\r\n"))).resolve()
+        projected_common = Path(mkdtemp(dir=projected, prefix="common-"))
+        _project_git_entries(source_common, staged, projected_common)
+        (projected / common.name).write_bytes(os.fsencode(projected_common.name) + b"\n")
 
 
 def _stage_evaluation_git(source: Path, destination: Path, metadata: Path) -> bool:

@@ -134,19 +134,26 @@ async def test_reconstruct_callbacks_cannot_rewrite_observed_examples(tmp_path: 
 
 
 @pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
-@pytest.mark.parametrize("linked", [False, True], ids=["direct", "relative-link"])
+@pytest.mark.parametrize("access", ["direct", "relative-link", "absolute-directory"])
 async def test_reconstruct_evaluation_has_private_candidate_sidecar(
-    tmp_path: Path, tracked: bool, linked: bool,
+    tmp_path: Path, tracked: bool, access: str,
 ) -> None:
     git(tmp_path, "init", "-q")
     state_file = tmp_path / "candidate.state.json"
     target = state_file
+    linked = access == "relative-link"
+    state_path = 'Path(__file__).with_suffix(".state.json")'
     if linked:
         folder = tmp_path / "state"
         folder.mkdir()
         target = folder / "runs.json"
         (folder / "active.json").symlink_to(target.name)
         state_file.symlink_to("state/active.json")
+    elif access == "absolute-directory":
+        resources = tmp_path / "resources"
+        resources.mkdir()
+        (tmp_path / "active").symlink_to(resources.resolve(), target_is_directory=True)
+        state_path = 'Path(__file__).parent / "active" / ".." / "candidate.state.json"'
     target.write_text('{"runs": 0}', encoding="utf-8")
     target.chmod(0o640)
     if linked:
@@ -157,14 +164,16 @@ async def test_reconstruct_evaluation_has_private_candidate_sidecar(
         git(tmp_path, "add", state_file.name)
         if linked:
             git(tmp_path, "add", "state")
+        elif access == "absolute-directory":
+            git(tmp_path, "add", "active")
         git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
             "-c", "commit.gpgsign=false", "commit", "-qm", "Add initial batch state")
-    program = '''import json
+    program = f'''import json
 import sys
 from pathlib import Path
 
-state_file = Path(__file__).with_suffix(".state.json")
-state = json.loads(state_file.read_text()) if state_file.exists() else {"runs": 0}
+state_file = {state_path}
+state = json.loads(state_file.read_text()) if state_file.exists() else {{"runs": 0}}
 
 def solve(value):
     return value + state["runs"]
@@ -812,6 +821,52 @@ if __name__ == "__main__":
     assert result.output["promotions"] == 1
     assert git(repository, "--no-optional-locks", "status", "--porcelain") == ""
     assert await execute(workspace / filename, [9], workspace, as_module=True) == [[21, "v1.2.3"]]
+
+
+@pytest.mark.parametrize("layout", ["repository", "worktree", "submodule"])
+@pytest.mark.parametrize("packed", [False, True], ids=["loose-refs", "packed-refs"])
+def test_reconstruct_preserves_the_git_revision_during_evaluation(tmp_path: Path, layout: str, packed: bool) -> None:
+    repository = make_repo(tmp_path / "repository")
+    git(repository, "-c", "tag.gpgsign=false", "tag", "v1")
+    workspace = repository
+    if layout == "worktree":
+        workspace = tmp_path / "linked"
+        git(repository, "worktree", "add", "-b", "inventory", str(workspace))
+    elif layout == "submodule":
+        parent = make_repo(tmp_path / "parent")
+        git(parent, "-c", "protocol.file.allow=always", "submodule", "add", str(repository), "inventory")
+        workspace = parent / "inventory"
+        git(workspace, "switch", "-c", "regional")
+    if packed:
+        git(workspace, "pack-refs", "--all")
+    git(workspace, "reset", "--soft", "HEAD")
+
+    candidate = workspace / "candidate.py"
+    candidate.write_text(SOURCE, encoding="utf-8")
+    candidates = workspace / ".oc_candidates"
+    candidates.mkdir()
+    archive = candidates / "iter_001.py"
+    archive.write_bytes(candidate.read_bytes())
+    branch = git(workspace, "branch", "--show-current")
+    stage = importlib.import_module("opencollab.builtin_workflows.reconstruct")._evaluation_directory
+
+    with stage(archive, candidate, workspace) as staged:
+        assert git(staged.parent, "branch", "--show-current") == branch
+        assert git(staged.parent, "--no-optional-locks", "describe", "--tags", "--dirty").strip() == "v1"
+        revision = git(staged.parent, "rev-parse", "HEAD")
+        assert git(staged.parent, "reflog", "-1", "--format=%H", "HEAD") == revision
+        assert git(staged.parent, "rev-parse", "ORIG_HEAD") == revision
+        git(workspace, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Release regional inventory")
+        git(workspace, "-c", "tag.gpgsign=false", "tag", "v2")
+        git(workspace, "reset", "--soft", "HEAD")
+        assert git(workspace, "describe", "--tags").strip() == "v2"
+        assert git(workspace, "rev-parse", "ORIG_HEAD") != revision
+        assert git(staged.parent, "--no-optional-locks", "describe", "--tags", "--dirty").strip() == "v1"
+        assert git(staged.parent, "reflog", "-1", "--format=%H", "HEAD") == revision
+        assert git(staged.parent, "rev-parse", "ORIG_HEAD") == revision
+
+    with stage(archive, candidate, workspace) as staged:
+        assert git(staged.parent, "--no-optional-locks", "describe", "--tags", "--dirty").strip() == "v2"
 
 
 @pytest.mark.parametrize("layout", ["repository", "worktree", "submodule", "nested-submodule"])
