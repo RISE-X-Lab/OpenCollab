@@ -16,12 +16,17 @@ import posixpath
 import shlex
 import tarfile
 import tempfile
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
-from opencollab.adapters._docker_snapshot import _copy_artifact_to_host, _import_workspace_archive
+from opencollab.adapters._docker_snapshot import (
+    _copy_artifact_to_host,
+    _docker_runtime_image,
+    _import_workspace_archive,
+)
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters.tools.base import Tool
 from opencollab.application.async_timeout import await_owned_operation
@@ -112,7 +117,7 @@ class DockerCandidateRunner:
         return f"{self._cws}/{rel.as_posix()}"
 
     def for_reconstruction(
-        self, candidate_file: str, create_environment: Callable[[], EnvironmentPort],
+        self, candidate_file: str, create_environment: Callable[[str], EnvironmentPort],
     ) -> CandidateRunner:
         if PurePosixPath(candidate_file).name != candidate_file or candidate_file in {"", ".", ".."}:
             raise ValueError("Reconstruction requires a workspace-root candidate filename")
@@ -136,7 +141,10 @@ class DockerCandidateRunner:
 
 class _ReconstructionCandidateRunner:
     def __init__(
-        self, runner: DockerCandidateRunner, candidate_file: str, create_environment: Callable[[], EnvironmentPort],
+        self,
+        runner: DockerCandidateRunner,
+        candidate_file: str,
+        create_environment: Callable[[str], EnvironmentPort],
     ) -> None:
         self._live = runner
         self._candidate_file = candidate_file
@@ -204,14 +212,26 @@ class _ReconstructionCandidateRunner:
         snapshot = await await_owned_operation(
             asyncio.to_thread(self._archive, program, inputs), propagate_cancellation=True,
         )
-        environment = self._create_environment()
+        source = self._live._env
+        if not isinstance(source, DockerEnvironment):
+            raise TypeError("Reconstruction requires a Docker agent container")
+        image = f"opencollab-reconstruct:{uuid.uuid4().hex}"
+        environment = self._create_environment(image)
         workspace = self._live._cws
         if (
             not isinstance(environment, DockerEnvironment) or environment.workspace != workspace
-            or environment is self._live._env
+            or environment is source
             or environment._container_id is not None or environment._container_name is not None
+            or environment._image != image
         ):
             raise ValueError("Reconstruction requires a new owned Docker container at the original workspace path")
+        async with _docker_runtime_image(source, image):
+            return await self._run_private(environment, snapshot, function_name, inputs)
+
+    async def _run_private(
+        self, environment: DockerEnvironment, snapshot: bytes, function_name: str, inputs: list[Any],
+    ) -> list[dict[str, Any]]:
+        workspace = environment.workspace
         failure: BaseException | None = None
         try:
             await _import_workspace_archive(environment, snapshot)

@@ -206,6 +206,11 @@ class ShellEnvironment:
 
 
 class FixtureDocker(DockerEnvironment):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.runtime_images: set[str] = set()
+        self.snapshots: list[str] = []
+
     async def setup(self, mount_dir: str | None = None) -> str:
         assert mount_dir is None
         self._container_id = "c" * 64
@@ -222,6 +227,14 @@ class FixtureDocker(DockerEnvironment):
         return path
 
     async def _docker(self, *args: str, timeout: float = 120.0, input_bytes: bytes | None = None):
+        if args[0] == "commit":
+            assert args[-2] == self._container_id
+            self.runtime_images.add(args[-1])
+            self.snapshots.append(args[-1])
+            return ProcessResult(0, b"fixture image", b"")
+        if args[:2] == ("image", "rm"):
+            self.runtime_images.remove(args[-1])
+            return ProcessResult(0, b"", b"")
         if args[0] == "exec":
             command = args[args.index(self._container_id) + 1:]
             if command[0] == "chown":
@@ -291,9 +304,17 @@ def solve(size):
 
 # archived_candidate
 ''')
-    environment = FixtureDocker(image="fixture", workspace=str(container_workspace))
-    runner = DockerCandidateRunner(ShellEnvironment(), workspace, str(container_workspace), sys.executable)
-    evaluator = runner.for_reconstruction(CANDIDATE_FILE, lambda: environment)
+    live = FixtureDocker(image="fixture", workspace=str(container_workspace))
+    live_id = await live.setup()
+    environments = []
+
+    def new_environment(image):
+        environment = FixtureDocker(image=image, workspace=str(container_workspace))
+        environments.append(environment)
+        return environment
+
+    runner = DockerCandidateRunner(live, workspace, str(container_workspace), sys.executable)
+    evaluator = runner.for_reconstruction(CANDIDATE_FILE, new_environment)
 
     assert await evaluator.run(program, "solve", [1_100_000]) == [
         {"ok": True, "output": [17, "v1-dirty" if dirty else "v1", "x" * 1_100_000]},
@@ -301,7 +322,9 @@ def solve(size):
     assert (workspace / CANDIDATE_FILE).read_text() == "def solve(size):\n    return -1\n"
     assert (rates / "value.txt").read_text() == (rates / "alias.txt").read_text() == "17"
     assert (workspace / ".git" / "index").read_bytes() == original_index
-    assert environment._container_id is None
+    assert [environment._image for environment in environments] == live.snapshots
+    assert len(environments) == 1 and environments[0]._container_id is None
+    assert not live.runtime_images and live._container_id == live_id
 
 
 async def test_reconstruction_runner_keeps_live_path_for_unrelated_links(tmp_path) -> None:
@@ -309,7 +332,7 @@ async def test_reconstruction_runner_keeps_live_path_for_unrelated_links(tmp_pat
     program.write_text(CORRECT_PROGRAM)
     (tmp_path / "unrelated").symlink_to(tmp_path.with_name(f"{tmp_path.name}-other"))
 
-    def new_environment():
+    def new_environment(_image):
         pytest.fail("unrelated link selected the snapshot evaluator")
 
     runner = DockerCandidateRunner(ShellEnvironment(), tmp_path, str(tmp_path), sys.executable)
@@ -330,13 +353,21 @@ async def test_reconstruction_runner_rejects_a_borrowed_container_without_cleani
     initial_id = await borrowed.setup()
     if mounted:
         borrowed.host_workspace = str(workspace)
-    live = borrowed if mounted else ShellEnvironment()
+    live = borrowed if mounted else FixtureDocker(image="fixture", workspace=str(container_workspace))
+    if not mounted:
+        await live.setup()
     runner = DockerCandidateRunner(live, workspace, str(container_workspace), sys.executable)
-    evaluator = runner.for_reconstruction(CANDIDATE_FILE, lambda: borrowed)
+
+    def new_environment(image):
+        borrowed._image = image
+        return borrowed
+
+    evaluator = runner.for_reconstruction(CANDIDATE_FILE, new_environment)
 
     with pytest.raises(ValueError, match="owned Docker container"):
         await evaluator.run(program, "solve", [[1]])
     assert borrowed._container_id == initial_id
+    assert not live.snapshots
 
 
 def test_container_runner_registers_candidate_for_dataclass_annotations(tmp_path: Path) -> None:

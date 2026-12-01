@@ -207,7 +207,7 @@ async def run_task(
     try:
         client = OpenCollab(workspace, environment=environment)
         if mode == "paper-active":
-            evaluator = runner.for_reconstruction(CANDIDATE_FILE, lambda: docker_environment(docker_image))
+            evaluator = runner.for_reconstruction(CANDIDATE_FILE, docker_environment)
             binding = make_reconstruction_task(task, workspace, evaluator, tools, log)
             # Workflow arguments are recorded with the artifacts, so the live
             # binding travels through a registry token, not the args dict.

@@ -7,6 +7,7 @@ import shlex
 import shutil
 import stat
 import tempfile
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
 from opencollab.adapters._team_candidate_environment import _TeamCandidateEnvironment
 from opencollab.adapters.safe_anchored_files import open_regular_read_at
 from opencollab.application.async_timeout import await_owned_operation
+from opencollab.application.exception_notes import add_exception_note
 
 
 async def _copy_to_host(environment: Any, source: str, target: Path, *, directory: bool = False) -> None:
@@ -192,6 +194,37 @@ async def _set_docker_workspace_owner(target: DockerEnvironment, container: str)
     )
     if ownership.returncode or ownership.stdout_dropped_bytes or ownership.stderr_dropped_bytes:
         raise OSError("Docker isolated workspace ownership could not be assigned")
+
+
+@asynccontextmanager
+async def _docker_runtime_image(source: DockerEnvironment, image: str) -> AsyncIterator[None]:
+    source._ensure_active()
+    container = source._container_id
+    if container is None or source.container_reference is not None:
+        raise ValueError("A runtime image requires an active owned agent container")
+    failure = None
+    try:
+        # Docker commits the writable layer without the bound workspace.
+        committed = await await_owned_operation(
+            source._docker("commit", "--", container, image, timeout=900),
+            propagate_cancellation=True,
+        )
+        _complete(committed.to_exec_result(), "Docker runtime image snapshot")
+        yield
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        try:
+            removed = await await_owned_operation(
+                source._docker("image", "rm", "--", image), propagate_cancellation=failure is None,
+            )
+            if not removed.returncode or b"No such image" not in removed.stderr:
+                _complete(removed.to_exec_result(), "Docker runtime image cleanup")
+        except Exception as exc:
+            if failure is None:
+                raise
+            add_exception_note(failure, f"Docker runtime image cleanup failed ({exc})")
 
 
 async def _import_workspace_archive(target: DockerEnvironment, archive: bytes) -> None:
