@@ -120,6 +120,37 @@ Set `module_path = Path(candidate_file)` when the workspace root is the project'
 Python import root. The subprocess imports the staged file under its usual
 package name, so relative and absolute imports share the same package.
 
+For a checkout with absolute links into its workspace, run the evaluator in a
+private container at that same path. This preserves both the link stored by Git
+and the archived candidate reached through it. Use an image that contains the
+evaluator's tools and dependencies.
+
+```python
+import json
+import shlex
+
+from opencollab.environments import docker_evaluation_workspace
+
+async def run_candidate(program_path, inputs):
+    async with docker_evaluation_workspace(
+        workspace, program_path, candidate_file, image=evaluation_image,
+    ) as (environment, candidate):
+        result = await environment.exec_cmd(
+            shlex.join(("python3", candidate, json.dumps(inputs))),
+        )
+        if result.returncode:
+            return [{"ok": False, "error": result.stderr} for _ in inputs]
+        return [{"ok": True, "output": value} for value in json.loads(result.stdout)]
+```
+
+Set `execution_workspace` to the original absolute path written into the links
+when it differs from the resolved host path. For an owned Docker agent container
+with the host checkout bind-mounted, pass `source=agent_environment` in place of
+`image` to carry over the agent's installed dependencies. Keep its dependencies
+in the container or its workspace. The copy includes the checkout's files and Git
+metadata under the workspace root. An evaluation image can provide files outside
+that root.
+
 `kind` is one of `list`, `two_lists`, `int`, `pair`, `string`, `points` or
 `other`; `other` disables the coverage gate and the domain check.
 

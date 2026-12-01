@@ -24,13 +24,13 @@ from typing import Any, Protocol
 
 from opencollab.adapters._docker_snapshot import (
     _copy_artifact_to_host,
-    _docker_runtime_image,
-    _import_workspace_archive,
+    _evaluation_workspace_archive,
+    _EvaluationWorkspaceArchive,
+    _open_docker_workspace_archive,
 )
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters.tools.base import Tool
 from opencollab.application.async_timeout import await_owned_operation
-from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.ports import EnvironmentPort
 from opencollab.builtin_workflows.reconstruct import CANDIDATES_DIR, _is_evaluation_artifact
 
@@ -181,19 +181,8 @@ class _ReconstructionCandidateRunner:
                     return True
         return False
 
-    def _archive(self, program: Path, inputs: list[Any]) -> bytes:
-        workspace = self._live._workspace
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w") as archive:
-            for directory, folders, files in os.walk(workspace):
-                parent = Path(directory)
-                folders[:] = [name for name in folders if not self._excluded(parent / name)]
-                for name in (*folders, *files):
-                    source = parent / name
-                    relative = source.relative_to(workspace).as_posix()
-                    if relative != self._candidate_file and not self._excluded(source):
-                        archive.add(source, arcname=relative, recursive=False)
-            archive.add(program, arcname=self._candidate_file, recursive=False)
+    def _archive(self, program: Path, inputs: list[Any]) -> _EvaluationWorkspaceArchive:
+        def add_runner(archive: tarfile.TarFile) -> None:
             directory = tarfile.TarInfo(RUNNER_DIR)
             directory.type = tarfile.DIRTYPE
             directory.mode = 0o700
@@ -204,7 +193,11 @@ class _ReconstructionCandidateRunner:
                 member.size = len(payload)
                 member.mode = 0o600
                 archive.addfile(member, io.BytesIO(payload))
-        return buffer.getvalue()
+
+        return _evaluation_workspace_archive(
+            self._live._workspace, program, PurePosixPath(self._candidate_file),
+            exclude=self._excluded, add_files=add_runner,
+        )
 
     async def run(self, program: Path, function_name: str, inputs: list[Any]) -> list[dict[str, Any]]:
         if not program.is_file() or not await asyncio.to_thread(self._needs_snapshot):
@@ -225,40 +218,27 @@ class _ReconstructionCandidateRunner:
             or environment._image != image
         ):
             raise ValueError("Reconstruction requires a new owned Docker container at the original workspace path")
-        async with _docker_runtime_image(source, image):
-            return await self._run_private(environment, snapshot, function_name, inputs)
+        async with _open_docker_workspace_archive(environment, snapshot, source=source):
+            return await self._run_private(environment, function_name, inputs)
 
     async def _run_private(
-        self, environment: DockerEnvironment, snapshot: bytes, function_name: str, inputs: list[Any],
+        self, environment: DockerEnvironment, function_name: str, inputs: list[Any],
     ) -> list[dict[str, Any]]:
         workspace = environment.workspace
-        failure: BaseException | None = None
-        try:
-            await _import_workspace_archive(environment, snapshot)
-            cmd = _candidate_command(
-                workspace, self._live._python, f"{workspace}/{self._candidate_file}", function_name,
-            )
-            result = await environment.exec_cmd(cmd, timeout=CANDIDATE_TIMEOUT_SECONDS)
-            if result.returncode == 0 and not getattr(result, "timed_out", False):
-                with tempfile.TemporaryDirectory(prefix="oc-reconstruct-result-") as directory:
-                    output = Path(directory) / "out.json"
-                    try:
-                        await _copy_artifact_to_host(environment, f"{workspace}/{RUNNER_DIR}/out.json", output)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        return json.loads(output.read_text(encoding="utf-8"))
-            return [{"ok": False, "error": _execution_error(result)} for _ in inputs]
-        except BaseException as exc:
-            failure = exc
-            raise
-        finally:
-            try:
-                await await_owned_operation(environment.cleanup(), propagate_cancellation=failure is None)
-            except Exception as exc:
-                if failure is None:
-                    raise
-                add_exception_note(failure, f"Reconstruction workspace cleanup failed ({exc})")
+        cmd = _candidate_command(
+            workspace, self._live._python, f"{workspace}/{self._candidate_file}", function_name,
+        )
+        result = await environment.exec_cmd(cmd, timeout=CANDIDATE_TIMEOUT_SECONDS)
+        if result.returncode == 0 and not getattr(result, "timed_out", False):
+            with tempfile.TemporaryDirectory(prefix="oc-reconstruct-result-") as directory:
+                output = Path(directory) / "out.json"
+                try:
+                    await _copy_artifact_to_host(environment, f"{workspace}/{RUNNER_DIR}/out.json", output)
+                except FileNotFoundError:
+                    pass
+                else:
+                    return json.loads(output.read_text(encoding="utf-8"))
+        return [{"ok": False, "error": _execution_error(result)} for _ in inputs]
 
 
 class InProcessCandidateRunner:

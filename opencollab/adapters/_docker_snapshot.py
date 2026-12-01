@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import posixpath
 import shlex
 import shutil
 import stat
+import tarfile
 import tempfile
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from pathlib import Path
+import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from opencollab.adapters._candidate_physical import _initialized_submodule_paths
@@ -227,14 +231,15 @@ async def _docker_runtime_image(source: DockerEnvironment, image: str) -> AsyncI
             add_exception_note(failure, f"Docker runtime image cleanup failed ({exc})")
 
 
-async def _import_workspace_archive(target: DockerEnvironment, archive: bytes) -> None:
+@dataclass(frozen=True)
+class _EvaluationWorkspaceArchive:
+    data: bytes
+    candidate: PurePosixPath
+    deferred_program: str | None = None
+
+
+async def _import_workspace_archive(target: DockerEnvironment, archive: _EvaluationWorkspaceArchive) -> None:
     workspace = target.workspace
-    if (
-        target.container_reference is not None or target.host_workspace is not None or target._options.mounts
-        or not workspace.startswith("/") or workspace.startswith("//")
-        or workspace == "/" or posixpath.normpath(workspace) != workspace
-    ):
-        raise ValueError("Workspace archive replacement requires an owned container without host mounts")
     container = await target.setup()
     if target.host_workspace is not None:
         raise ValueError("Workspace archive replacement requires an owned container without host mounts")
@@ -245,9 +250,86 @@ async def _import_workspace_archive(target: DockerEnvironment, archive: bytes) -
         f"mkdir -p -- {quoted} && find {quoted} -mindepth 1 -maxdepth 1 -exec rm -rf -- {{}} +",
     )
     _complete(prepared.to_exec_result(), "Docker private workspace preparation")
-    copied = await target._docker("cp", "--", "-", f"{container}:{workspace}", timeout=900, input_bytes=archive)
+    copied = await target._docker("cp", "--", "-", f"{container}:{workspace}", timeout=900, input_bytes=archive.data)
     _complete(copied.to_exec_result(), "Docker workspace archive import")
     await _set_docker_workspace_owner(target, container)
+    if archive.deferred_program is not None:
+        destination = await target._resolve_write_target(posixpath.join(workspace, archive.candidate.as_posix()))
+        filename = shlex.quote(destination)
+        program = shlex.quote(posixpath.join(workspace, archive.deferred_program))
+        staged = await target._docker(
+            "exec", "--user", "0", "--", container, "sh", "-ec",
+            f"mkdir -p -- {shlex.quote(posixpath.dirname(destination))} && "
+            f"rm -f -- {filename} && mv -- {program} {filename}",
+        )
+        _complete(staged.to_exec_result(), "Docker candidate placement")
+
+
+def _evaluation_workspace_archive(
+    workspace: Path,
+    program: Path,
+    candidate: PurePosixPath,
+    *,
+    exclude: Callable[[Path], bool],
+    add_files: Callable[[tarfile.TarFile], None] | None = None,
+) -> _EvaluationWorkspaceArchive:
+    if candidate.is_absolute() or not candidate.parts or ".." in candidate.parts:
+        raise ValueError("The evaluation candidate must have a workspace-relative filename")
+    parent = workspace.joinpath(*candidate.parent.parts)
+    if not program.is_file():
+        raise ValueError("Evaluation requires an archived candidate file")
+    # Keep a live candidate link when evaluating that directory entry itself.
+    if program.parent.resolve() / program.name != parent.resolve() / candidate.name:
+        program = program.resolve(strict=True)
+    deferred = None
+    if any(workspace.joinpath(*prefix.parts).is_symlink() for prefix in candidate.parents):
+        deferred = f".oc-evaluation-program-{uuid.uuid4().hex}"
+    destination = deferred or candidate.as_posix()
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for directory, folders, files in os.walk(workspace):
+            current = Path(directory)
+            folders[:] = [name for name in folders if not exclude(current / name)]
+            for name in (*folders, *files):
+                source = current / name
+                relative = source.relative_to(workspace).as_posix()
+                if relative != destination and not exclude(source):
+                    archive.add(source, arcname=relative, recursive=False)
+        archive.add(program, arcname=destination, recursive=False)
+        if add_files is not None:
+            add_files(archive)
+    return _EvaluationWorkspaceArchive(buffer.getvalue(), candidate, deferred)
+
+
+@asynccontextmanager
+async def _open_docker_workspace_archive(
+    target: DockerEnvironment, archive: _EvaluationWorkspaceArchive, *, source: DockerEnvironment | None = None,
+) -> AsyncIterator[DockerEnvironment]:
+    if target is source or target._container_id is not None or target._container_name is not None:
+        raise ValueError("Evaluation requires a new owned Docker container")
+    workspace = target.workspace
+    if (
+        target.container_reference is not None or target.host_workspace is not None or target._options.mounts
+        or not workspace.startswith("/") or workspace.startswith("//")
+        or workspace == "/" or posixpath.normpath(workspace) != workspace
+    ):
+        raise ValueError("Workspace archive replacement requires an owned container without host mounts")
+    runtime = _docker_runtime_image(source, target._image) if source is not None else nullcontext()
+    async with runtime:
+        failure: BaseException | None = None
+        try:
+            await _import_workspace_archive(target, archive)
+            yield target
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            try:
+                await await_owned_operation(target.cleanup(), propagate_cancellation=failure is None)
+            except Exception as exc:
+                if failure is None:
+                    raise
+                add_exception_note(failure, f"Evaluation workspace cleanup failed ({exc})")
 
 
 async def _import_snapshot(source: Any, target: DockerEnvironment | VMEnvironment) -> str:

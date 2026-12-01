@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import py_compile
+import shlex
 import shutil
 import subprocess
 import sys
@@ -19,9 +20,11 @@ from io2code_oc.tasks import Task, jsonable, kind_of, outputs_match
 from io2code_oc.tools import CheckCandidateTool, DockerCandidateRunner, InProcessCandidateRunner, QueryLog
 from io2code_oc.workflow import CANDIDATE_FILE
 
+import opencollab.bootstrap.reconstruct as evaluation
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters._env_process import ProcessResult
 from opencollab.builtin_workflows import ReconstructionTask, reconstruct
+from opencollab.environments import docker_evaluation_workspace
 
 EXAMPLE_DIR = Path(__file__).resolve().parents[1]
 CORRECT_PROGRAM = "def solve(xs):\n    return sum(abs(x) for x in xs)\n"
@@ -226,6 +229,12 @@ class FixtureDocker(DockerEnvironment):
         assert Path(path).resolve().is_relative_to(self.workspace)
         return path
 
+    async def _resolve_write_target(self, target: str, **kwargs) -> str:
+        path = Path(target)
+        parent = path.parent.resolve()
+        assert parent.is_relative_to(self.workspace)
+        return str(parent / path.name)
+
     async def _docker(self, *args: str, timeout: float = 120.0, input_bytes: bytes | None = None):
         if args[0] == "commit":
             assert args[-2] == self._container_id
@@ -325,6 +334,73 @@ def solve(size):
     assert [environment._image for environment in environments] == live.snapshots
     assert len(environments) == 1 and environments[0]._container_id is None
     assert not live.runtime_images and live._container_id == live_id
+
+
+@pytest.mark.parametrize("owned_source", [False, True], ids=["local-checkout", "docker-source"])
+async def test_sdk_evaluation_workspace_preserves_absolute_link_and_candidate(
+    tmp_path, monkeypatch, owned_source,
+) -> None:
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    guest = tmp_path / "evaluation path"
+    guest.mkdir()
+    rates = workspace / "rates"
+    rates.mkdir()
+    source_value = rates / "value.txt"
+    source_value.write_text("17")
+    link = workspace / "active"
+    link.symlink_to(guest / "rates")
+    candidate = workspace / "src" / "program.py"
+    candidate.parent.mkdir()
+    candidate.write_text("print(-1)\n")
+    (workspace / "package").symlink_to(guest / "src")
+    subprocess.run(["git", "init", "-q", workspace], check=True)
+    subprocess.run(["git", "-C", workspace, "add", "active", "rates"], check=True)
+    subprocess.run([
+        "git", "-C", workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "Record rates",
+    ], check=True)
+    subprocess.run(["git", "-C", workspace, "-c", "tag.gpgsign=false", "tag", "v1"], check=True)
+    index = (workspace / ".git" / "index").read_bytes()
+    archive_dir = workspace / ".oc_candidates"
+    archive_dir.mkdir()
+    archived = archive_dir / "best.py"
+    implementation = archive_dir / "implementation.py"
+    archived.symlink_to(implementation.name)
+    implementation.write_text('''from pathlib import Path
+import subprocess
+
+assert "archived evaluator" in Path("active/../src/program.py").read_text()
+assert not Path(".oc_candidates").exists()
+version = subprocess.check_output(["git", "describe", "--tags", "--dirty"], text=True).strip()
+value = Path("active/value.txt")
+print(value.read_text(), version)
+value.write_text("99")
+# archived evaluator
+''')
+    monkeypatch.setattr(evaluation, "DockerEnvironment", FixtureDocker)
+    source = None
+    options = {"image": "fixture", "execution_workspace": str(guest)}
+    if owned_source:
+        source = FixtureDocker(image="fixture", workspace=str(guest))
+        await source.setup()
+        source.host_workspace = str(workspace)
+        options = {"source": source}
+
+    async with docker_evaluation_workspace(workspace, archived, "package/program.py", **options) as (env, program):
+        assert program == str(guest / "package" / "program.py")
+        result = await env.exec_cmd(shlex.join((sys.executable, program)))
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "17 v1"
+        assert (guest / "rates" / "value.txt").read_text() == "99"
+    assert env._container_id is None
+    if source is not None:
+        assert len(source.snapshots) == 1
+        assert not source.runtime_images
+        assert source._container_id is not None
+    assert candidate.read_text() == "print(-1)\n"
+    assert source_value.read_text() == "17"
+    assert (workspace / ".git" / "index").read_bytes() == index
 
 
 async def test_reconstruction_runner_keeps_live_path_for_unrelated_links(tmp_path) -> None:
