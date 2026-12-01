@@ -12,6 +12,7 @@ from opencollab.adapters.env import LocalEnvironment
 from opencollab.adapters.vm_isolation import VMIsolationPool
 from opencollab.adapters.worktree_pool import WorktreePool
 from opencollab.application.async_timeout import await_owned_operation
+from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.isolation import isolation_name
 from opencollab.application.ports import EnvironmentPort, WorktreePoolPort
 
@@ -219,17 +220,21 @@ class SessionEnvironmentPool:
                         continue
                 retained_sources.update(owner.sources)
             order.done(*ready)
-        if first_failure is not None:
-            raise first_failure
+        retained_pools = {id(owner.pool) for owner in self._owners.values()}
         failures = []
         for key, pool in reversed(tuple(self._pools.items())):
+            if id(pool) in retained_pools:
+                continue
             try:
                 await pool.release()
             except Exception as exc:
                 failures.append(exc)
-                break
             else:
                 del self._pools[key]
+        if first_failure is not None:
+            for failure in failures:
+                add_exception_note(first_failure, f"another environment pool cleanup failed: {failure}")
+            raise first_failure
         if not failures and self._owned_source is not None:
             await self._owned_source.cleanup()
             self._owned_source = None

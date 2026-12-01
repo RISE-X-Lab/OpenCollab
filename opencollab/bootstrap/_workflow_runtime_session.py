@@ -274,22 +274,24 @@ class WorkflowSessionFactory:
         """Release each owned environment and retain failed leases for retry."""
         errors: list[Exception] = []
         if self._strategy_pool is not None:
-            for owner, env in tuple(self._strategy_envs):
-                if environment is not None and owner is not environment:
-                    continue
-                try:
-                    await self._strategy_pool.release_env(env)
-                except Exception as exc:
-                    errors.append(exc)
-                else:
-                    self._strategy_envs.remove((owner, env))
-            if environment is None and not errors:
+            if environment is None:
                 try:
                     await self._strategy_pool.release()
                 except Exception as exc:
                     errors.append(exc)
                 else:
                     self._strategy_pool = None
+                    self._strategy_envs.clear()
+            else:
+                for owner, env in tuple(self._strategy_envs):
+                    if owner is not environment:
+                        continue
+                    try:
+                        await self._strategy_pool.release_env(env)
+                    except Exception as exc:
+                        errors.append(exc)
+                    else:
+                        self._strategy_envs.remove((owner, env))
         for owner, lease in tuple(self._candidate_isolation_leases):
             if environment is not None and owner is not environment:
                 continue

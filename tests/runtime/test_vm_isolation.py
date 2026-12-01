@@ -19,12 +19,14 @@ from opencollab.adapters import candidate_workspace, vm_isolation, worktree_pool
 from opencollab.adapters._env_vm import VMEnvironment, VMOperationError, VMTransportError
 from opencollab.adapters._vm_leases import VMCapacityError, _VMLeases
 from opencollab.adapters.env import LocalEnvironment
+from opencollab.adapters.llm.types import LLMResponse, Usage
 from opencollab.adapters.session_environments import SessionEnvironmentPool
 from opencollab.adapters.vm_config import VMConnection, VMResource
 from opencollab.adapters.vm_isolation import VMIsolationPool
 from opencollab.application.scheduler import Scheduler
 from opencollab.bootstrap import scheduler_factory
 from opencollab.bootstrap.vm import vm_isolation_provider
+from opencollab.sdk.result import RunError
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 
 
@@ -465,6 +467,71 @@ async def test_failed_vm_reset_still_returns_an_independent_guest(tmp_path, loca
     finally:
         ready.touch()
         await pool.release()
+    with sqlite3.connect(database) as connection:
+        assert not connection.execute("SELECT 1 FROM vm_leases").fetchall()
+
+
+@pytest.mark.parametrize("entrypoint", ["pool", "workflow"])
+async def test_failed_vm_session_reset_still_releases_independent_group(tmp_path, local_vm, entrypoint):
+    source = tmp_path / "source"
+    _repository(source)
+    ready = tmp_path / "reset-ready"
+    database = str(tmp_path / "leases.sqlite")
+    healthy = _resource(tmp_path / "healthy", "healthy")
+    recovering = _resource(tmp_path / "recovering", "recovering", reset_command=f"test -f '{ready}'")
+    providers = {
+        f"vm-{scope}": vm_isolation_provider([resource], lease_database=database, scope=scope)
+        for scope, resource in (("group", healthy), ("session", recovering))
+    }
+    environments = []
+    cleanup = None
+
+    async def record(environment, label):
+        assert (await environment.exec_cmd(f"printf {label} > answer.txt")).returncode == 0
+        environments.append(environment)
+
+    class Model:
+        async def complete(self, *_args, **_kwargs):
+            return LLMResponse(content="Complete.", usage=Usage(2, 3), finish_reason="stop")
+
+    roles = (("vm-group", "healthy"), ("vm-session", "recovering"))
+
+    async def workflow(ctx, _args):
+        nonlocal cleanup
+        cleanup = ctx._factory.release_isolated_envs
+        for isolation, label in roles:
+            result = await ctx.agent_run("Generate the report", isolation=isolation, label=label, tools=[])
+            assert result.status == "completed"
+            await record(ctx.sessions[-1].env, label)
+        return "Both reports generated."
+
+    try:
+        if entrypoint == "pool":
+            pool = SessionEnvironmentPool(
+                str(source), providers=providers, owned_save_dir=str(tmp_path / "artifacts"),
+            )
+            cleanup = pool.release
+            for isolation, label in roles:
+                await record(await pool.acquire(label, isolation=isolation), label)
+            with pytest.raises(RuntimeError, match="VM guest reset"):
+                await cleanup()
+        else:
+            with pytest.raises(RunError, match="without finalized execution evidence"):
+                await OpenCollab(source, model="fixture", environment_providers=providers).workflow(
+                    workflow, llm=Model(), artifacts=tmp_path / "artifacts", cleanup_timeout=20,
+                )
+
+        with sqlite3.connect(database) as connection:
+            assert connection.execute("SELECT resource_id FROM vm_leases").fetchall() == [("recovering",)]
+        for environment, (_, label) in zip(environments, roles, strict=True):
+            assert (Path(environment.export_directory) / "answer.txt").read_text() == label
+        registry = _VMLeases(database, [healthy], 0)
+        assert await registry.acquire("next-run") == healthy
+        registry.release(healthy, "next-run")
+    finally:
+        ready.touch()
+        if cleanup is not None:
+            await cleanup()
     with sqlite3.connect(database) as connection:
         assert not connection.execute("SELECT 1 FROM vm_leases").fetchall()
 
