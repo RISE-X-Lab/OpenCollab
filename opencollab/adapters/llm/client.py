@@ -26,6 +26,7 @@ from opencollab.adapters.llm.anthropic_provider import (
 from opencollab.adapters.llm.first_token import recording
 from opencollab.adapters.llm.openai_provider import _build_request_kwargs, complete_openai
 from opencollab.adapters.llm.providers import (
+    CHAT_COMPLETIONS,
     RESPONSES,
     is_anthropic,
     is_dashscope_endpoint,
@@ -110,6 +111,7 @@ class LLMClient:
         auth_token: str | None = None,
         request_pool: str | None = None,
         request_capacity: int | None = None,
+        fold_startup_system_messages: bool = False,
     ):
         if context_window is not None and (
             isinstance(context_window, bool)
@@ -140,6 +142,15 @@ class LLMClient:
         self.max_retries = max(0, max_retries)
         self.request_timeout = request_timeout
         self.wire_protocol = normalize_wire_protocol(wire_protocol)
+        if not isinstance(fold_startup_system_messages, bool):
+            raise ValueError("fold_startup_system_messages must be a boolean")
+        if fold_startup_system_messages and (
+            is_anthropic(provider) or self.wire_protocol != CHAT_COMPLETIONS
+        ):
+            raise ValueError(
+                "fold_startup_system_messages requires an OpenAI-compatible Chat Completions route"
+            )
+        self.fold_startup_system_messages = fold_startup_system_messages
         self.supports_response_session_identity = self.wire_protocol == RESPONSES
         self._responses_prompt_cache_namespace = (
             uuid.uuid4().hex if self.wire_protocol == RESPONSES else None
@@ -239,7 +250,13 @@ class LLMClient:
             return _estimate_anthropic_request_tokens(messages, tools)
         if self.wire_protocol != RESPONSES:
             request = _build_request_kwargs(
-                self.model, messages, tools, 0.0, thinking, thinking_params
+                self.model,
+                messages,
+                tools,
+                0.0,
+                thinking,
+                thinking_params,
+                fold_startup_system_messages=self.fold_startup_system_messages,
             )
             return estimate_request_tokens(request["messages"], request.get("tools"))
         projected = []
@@ -457,6 +474,7 @@ class LLMClient:
                             stream=self.stream_chat,
                             first_event_timeout=self.first_event_timeout,
                             stream_idle_timeout=self.stream_idle_timeout,
+                            fold_startup_system_messages=self.fold_startup_system_messages,
                         )
                 except BaseException as exc:
                     provider_error = exc

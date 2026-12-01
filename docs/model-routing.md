@@ -56,6 +56,13 @@ retry, timeout and output settings continue through the ordinary provider path.
 Responses requests retain their response items, provider identity and optional
 `response_session_id` handling.
 
+For a Chat Completions endpoint that only accepts one leading system message,
+set `fold_startup_system_messages: true` on that route. The default is `false`;
+when enabled, only consecutive leading plain-text system messages carrying
+OpenCollab context provenance are combined for the provider request. The
+internal context sources remain separate, and caller-authored or later system
+messages keep their original boundaries.
+
 `request_pool` and `request_capacity` are supplied together. The pool is an
 existing absolute local directory shared by all participating processes. The
 runtime verifies the directory before acquiring a request slot. Its slot files

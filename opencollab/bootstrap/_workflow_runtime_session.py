@@ -138,6 +138,7 @@ class WorkflowSessionFactory:
         model, provider, wire_protocol = (settings[key] for key in ("model", "provider", "wire_protocol"))
         api_key, auth_token, base_url = (settings[key] for key in ("api_key", "auth_token", "base_url"))
         context_window = settings["context_window"]
+        self._fold_startup_system_messages = settings.get("fold_startup_system_messages", False)
         self._logical_model = settings.get("logical_model")
         self._request_pool = settings.get("request_pool")
         self._request_capacity = settings.get("request_capacity")
@@ -391,6 +392,7 @@ class WorkflowSessionFactory:
             model=self._model,
             provider=self._provider,
             wire_protocol=self._wire_protocol,
+            fold_startup_system_messages=self._fold_startup_system_messages,
             api_key=self._api_key,
             auth_token=self._auth_token,
             base_url=self._base_url,

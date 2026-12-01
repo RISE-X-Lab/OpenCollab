@@ -27,6 +27,7 @@ def configured_model_client(
         **({"request_pool": config["request_pool"], "request_capacity": config["request_capacity"]}
            if config.get("request_pool") is not None else {}),
         wire_protocol=config.get("wire_protocol", "chat_completions"),
+        fold_startup_system_messages=config.get("fold_startup_system_messages", False),
         context_window=config.get("context_window"),
         max_retries=config.get("llm_max_retries", 3),
         request_timeout=config.get("llm_timeout", 600.0),

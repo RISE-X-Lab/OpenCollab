@@ -280,6 +280,7 @@ class AuthoredWorkflowTool(Tool):
                              "context_window", "llm_timeout", "llm_max_retries", "llm_connect_timeout",
                              "llm_first_event_timeout", "llm_stream_idle_timeout", "llm_stream_chat",
                              "provider_error_time_budget", "thinking_params_explicit", "model_routes",
+                             "fold_startup_system_messages",
                              "request_pool", "request_capacity", "logical_model"}}
         config["max_output_tokens"] = parent.agent.max_tokens_per_step
         tool_limits = {
@@ -318,7 +319,7 @@ class AuthoredWorkflowTool(Tool):
             "thinking", "thinking_params", "thinking_params_explicit", "reasoning_effort",
             "context_window", "max_output_tokens", "llm_timeout", "llm_max_retries",
             "llm_connect_timeout", "llm_first_event_timeout", "llm_stream_idle_timeout",
-            "llm_stream_chat", "provider_error_time_budget",
+            "llm_stream_chat", "provider_error_time_budget", "fold_startup_system_messages",
         }}
         request_bytes = json.dumps(request, allow_nan=False).encode("utf-8")
         self._children[child_id] = child

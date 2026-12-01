@@ -65,6 +65,7 @@ class SpawnConfig:
     thinking: bool = DEFAULT_THINKING
     thinking_params: dict | None = None
     wire_protocol: str = "chat_completions"
+    fold_startup_system_messages: bool = False
     reasoning_effort: str | None = None
     llm_max_retries: int = 3
     llm_connect_timeout: float = 30.0
@@ -85,6 +86,7 @@ class SpawnConfig:
             {key: getattr(self, key) for key in (
                 "model", "provider", "api_key", "auth_token", "base_url", "wire_protocol",
                 "context_window", "model_routes", "request_pool", "request_capacity", "logical_model",
+                "fold_startup_system_messages",
             )},
             model,
         )
@@ -263,6 +265,7 @@ class ContextBuilder:
             model=model,
             provider=model_settings["provider"],
             wire_protocol=model_settings["wire_protocol"],
+            fold_startup_system_messages=model_settings.get("fold_startup_system_messages", False),
             api_key=model_settings["api_key"],
             auth_token=model_settings["auth_token"],
             base_url=model_settings["base_url"],

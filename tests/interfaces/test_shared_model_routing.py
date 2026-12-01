@@ -138,6 +138,14 @@ def test_routes_resolve_env_file_secrets_once(tmp_path, monkeypatch):
     {"request_pool": "/tmp/pool", "request_capacity": True},
     {"model_routes": {"worker": {"model": "physical", "request_capacity": 2}}},
     {"model_routes": {"worker": {"model": "physical", "unexpected": True}}},
+    {"model_routes": {"worker": {
+        "model": "physical", "wire_protocol": "responses",
+        "fold_startup_system_messages": True,
+    }}},
+    {"model_routes": {"worker": {
+        "model": "physical", "provider": "anthropic",
+        "fold_startup_system_messages": True,
+    }}},
 ])
 def test_invalid_pool_and_route_configuration_fails_explicitly(tmp_path, bad):
     with pytest.raises(ValueError):
@@ -365,7 +373,8 @@ def test_resolved_config_keeps_physical_identity_across_bootstrap_paths(tmp_path
 
     client = OpenCollab(tmp_path, model="worker", model_routes={
         "worker": {"model": "physical-worker",
-            "api_key": "local", "base_url": "https://worker.example/v1"},  # pragma: allowlist secret
+            "api_key": "local", "base_url": "https://worker.example/v1",
+            "fold_startup_system_messages": True},  # pragma: allowlist secret
         "physical-worker": {"model": "unrelated-model",
             "api_key": "other", "base_url": "https://other.example/v1"},  # pragma: allowlist secret
     })
@@ -377,11 +386,13 @@ def test_resolved_config_keeps_physical_identity_across_bootstrap_paths(tmp_path
     spawn = SpawnConfig(
         model=config["model"], provider=config["provider"], api_key=config["api_key"],
         base_url=config["base_url"], llm_timeout=10, tracer=None, event_bus=None, permission_policy=None,
-        model_routes=config["model_routes"], logical_model=config["logical_model"],
+            model_routes=config["model_routes"], logical_model=config["logical_model"],
+            fold_startup_system_messages=config["fold_startup_system_messages"],
     )
     agent = ContextBuilder(team, spawn).build_agent("reader")
     assert agent.model == "physical-worker"
     assert agent.base_url == "https://worker.example/v1"
+    assert agent.fold_startup_system_messages is True
     captured = []
     factory = WorkflowSessionFactory(
         model=config["model"], provider=config["provider"], api_key=config["api_key"],
@@ -391,8 +402,10 @@ def test_resolved_config_keeps_physical_identity_across_bootstrap_paths(tmp_path
     factory.build_workflow_session(prompt="finish", budget=100, tools=[])
     assert captured[0]["agent"].model == "physical-worker"
     assert captured[0]["agent"].base_url == "https://worker.example/v1"
+    assert captured[0]["agent"].fold_startup_system_messages is True
     explicit = OpenCollab(tmp_path, config=config, model="physical-worker")
     assert resolve_model_route(explicit._config)["model"] == "unrelated-model"
+    assert resolve_model_route(explicit._config)["fold_startup_system_messages"] is False
 
 
 @pytest.mark.parametrize("entry", ["sdk_team", "cli_team", "sdk_workflow", "cli_workflow"])

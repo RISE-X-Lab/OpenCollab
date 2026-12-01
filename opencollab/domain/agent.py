@@ -35,6 +35,7 @@ class Agent:
     model: str = "gpt-4o"
     provider: str = "openai"
     wire_protocol: str = "chat_completions"
+    fold_startup_system_messages: bool = False
     api_key: str | None = None
     auth_token: str | None = field(default=None, repr=False, kw_only=True)
     base_url: str | None = None

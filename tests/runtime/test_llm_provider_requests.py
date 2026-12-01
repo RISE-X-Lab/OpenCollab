@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import sys
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 
 from opencollab.adapters.llm.anthropic_provider import _build_request_kwargs as build_anthropic_kwargs
 from opencollab.adapters.llm.anthropic_provider import convert_to_anthropic_messages
+from opencollab.adapters.llm.client import LLMClient
 from opencollab.adapters.llm.openai_provider import _build_request_kwargs as build_openai_kwargs
 from opencollab.adapters.llm.openai_provider import _parse_response as parse_openai_response
 from opencollab.adapters.llm.types import model_capabilities, model_matches_family
+from opencollab.domain.context import ContextLayer, ContextPlan, ContextPosition, ContextSource
 from tests.support.llm_provider_test_support import _openai_resp
 
 
@@ -26,6 +29,97 @@ def test_openai_thinking_on_adds_extra_body():
         thinking_params={"enable_thinking": True},
     )
     assert kwargs["extra_body"] == {"enable_thinking": True}
+
+def _team_startup_messages():
+    return ContextPlan(
+        sources=(
+            ContextSource(
+                "identity", ContextLayer.IDENTITY, ContextPosition.SYSTEM,
+                "You are the lead agent.",
+            ),
+            ContextSource(
+                "team", ContextLayer.TEAM, ContextPosition.SYSTEM,
+                "Coordinate with your team.",
+            ),
+        )
+    ).startup_system_messages()
+
+def test_openai_folds_contiguous_framework_system_messages():
+    messages = _team_startup_messages()
+    messages.append({"role": "user", "content": "Inspect the repository."})
+    original = deepcopy(messages)
+    kwargs = build_openai_kwargs(
+        "qwen3.5-27b",
+        messages,
+        None,
+        0.2,
+        fold_startup_system_messages=True,
+    )
+
+    assert kwargs["messages"] == [
+        {
+            "role": "system",
+            "content": "You are the lead agent.\n\nCoordinate with your team.",
+        },
+        {"role": "user", "content": "Inspect the repository."},
+    ]
+    assert messages == original
+
+def test_openai_preserves_framework_system_boundaries_by_default():
+    messages = _team_startup_messages()
+    messages.append({"role": "user", "content": "Inspect the repository."})
+
+    kwargs = build_openai_kwargs("qwen3.5-27b", messages, None, 0.2)
+
+    assert kwargs["messages"] == [
+        {"role": "system", "content": "You are the lead agent."},
+        {"role": "system", "content": "Coordinate with your team."},
+        {"role": "user", "content": "Inspect the repository."},
+    ]
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [
+            {"role": "system", "content": "caller system"},
+            {"role": "system", "content": "framework system", "_ctx": {}},
+        ],
+        [
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": "not plain text"}],
+                "_ctx": {},
+            },
+            {"role": "system", "content": "framework system", "_ctx": {}},
+        ],
+        [
+            {"role": "system", "content": "framework system", "_ctx": {}},
+            {"role": "user", "content": "first turn"},
+            {"role": "system", "content": "later system", "_ctx": {}},
+        ],
+    ],
+)
+def test_openai_keeps_non_framework_or_nonleading_system_messages(messages):
+    kwargs = build_openai_kwargs(
+        "qwen3.5-27b", messages, None, 0.2, fold_startup_system_messages=True
+    )
+
+    assert kwargs["messages"] == [
+        {key: value for key, value in message.items() if key in {"role", "content"}}
+        for message in messages
+    ]
+
+@pytest.mark.parametrize(
+    ("provider", "wire_protocol"),
+    [("anthropic", "chat_completions"), ("openai", "responses")],
+)
+def test_llm_client_rejects_folding_on_unsupported_routes(provider, wire_protocol):
+    with pytest.raises(ValueError, match="requires an OpenAI-compatible Chat Completions route"):
+        LLMClient(
+            provider=provider,
+            wire_protocol=wire_protocol,
+            fold_startup_system_messages=True,
+        )
 
 @pytest.mark.parametrize(
     "field",

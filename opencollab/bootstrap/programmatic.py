@@ -360,6 +360,7 @@ async def run_agent(
         model=config["model"],
         provider=config["provider"],
         wire_protocol=config.get("wire_protocol", "chat_completions"),
+        fold_startup_system_messages=config.get("fold_startup_system_messages", False),
         api_key=config.get("api_key"),
         auth_token=config.get("auth_token"),
         base_url=config.get("base_url"),
