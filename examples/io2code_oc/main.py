@@ -192,9 +192,7 @@ async def run_task(
         log.entries = [{"input": i, "output": o} for i, o in task.visible]
         log.preloaded = len(log.entries)
 
-    # The caller owns the Docker environment's lifecycle: the task workspace is
-    # bind-mounted into the container (network off) for the whole run, and the
-    # same container executes every candidate program.
+    # The agent and its candidate checks use the task's network-isolated container.
     environment = docker_environment(docker_image)
     await environment.setup(mount_dir=str(workspace))
     runner = DockerCandidateRunner(environment, workspace)
@@ -209,7 +207,8 @@ async def run_task(
     try:
         client = OpenCollab(workspace, environment=environment)
         if mode == "paper-active":
-            binding = make_reconstruction_task(task, workspace, runner, tools, log)
+            evaluator = runner.for_reconstruction(CANDIDATE_FILE, lambda: docker_environment(docker_image))
+            binding = make_reconstruction_task(task, workspace, evaluator, tools, log)
             # Workflow arguments are recorded with the artifacts, so the live
             # binding travels through a registry token, not the args dict.
             result = await client.workflow(
@@ -220,12 +219,13 @@ async def run_task(
                 artifacts=task_dir / "artifacts",
             )
         else:
+            evaluator = runner
             flow = make_workflow(
                 task, tools, log, workspace, runner, max_queries=max_queries, max_rounds=max_rounds, mode=mode
             )
             result = await client.workflow(flow, budget=budget, max_steps=max_steps, artifacts=task_dir / "artifacts")
         program = workspace / CANDIDATE_FILE
-        score = await score_held_out(task, program, runner)
+        score = await score_held_out(task, program, evaluator)
     finally:
         await environment.cleanup()
     elapsed = time.time() - started

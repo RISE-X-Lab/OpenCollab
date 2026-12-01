@@ -72,6 +72,9 @@ git 工作区和容器，产出 `result.json`（状态、隐藏测试得分、�
 写程序的那一步是 OpenCollab 的 agent 会话，不是论文的进化式 DIO-Agent。`main.py` 只负责绑定：
 oracle、benchmark 的输入生成器、容器内执行候选程序、工具，以及结束后的隐藏测试判分。
 
+工作区中出现指向 `/workspace` 内部的绝对符号链接时，归档评估与隐藏测试会将工作区
+复制到独立容器中的同一路径。Git 保留原始链接内容和索引，候选程序写入自己的容器。
+
 ## 可选的验证纪律（reconstruct workflow 的参数）
 
 | 开关 | 规则 |

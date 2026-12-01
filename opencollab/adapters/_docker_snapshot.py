@@ -180,6 +180,43 @@ async def _snapshot_contents(source: Any):
         )
 
 
+async def _set_docker_workspace_owner(target: DockerEnvironment, container: str) -> None:
+    identity = _complete(await target.exec_cmd("id -u; id -g"), "Docker workspace user").splitlines()
+    if len(identity) != 2 or any(not item.isdecimal() for item in identity):
+        raise RuntimeError("Docker workspace user identity is incomplete")
+    # Archive transport can retain host IDs. Assign the private copy to the
+    # configured image user before Git checks its ownership.
+    ownership = await target._docker(
+        "exec", "--user", "0", "--", container, "chown", "-Rh", ":".join(identity), "--", target.workspace,
+        timeout=900,
+    )
+    if ownership.returncode or ownership.stdout_dropped_bytes or ownership.stderr_dropped_bytes:
+        raise OSError("Docker isolated workspace ownership could not be assigned")
+
+
+async def _import_workspace_archive(target: DockerEnvironment, archive: bytes) -> None:
+    workspace = target.workspace
+    if (
+        target.container_reference is not None or target.host_workspace is not None or target._options.mounts
+        or not workspace.startswith("/") or workspace.startswith("//")
+        or workspace == "/" or posixpath.normpath(workspace) != workspace
+    ):
+        raise ValueError("Workspace archive replacement requires an owned container without host mounts")
+    container = await target.setup()
+    if target.host_workspace is not None:
+        raise ValueError("Workspace archive replacement requires an owned container without host mounts")
+    quoted = shlex.quote(workspace)
+    prepared = await target._docker(
+        "exec", "--user", "0", "--", container, "sh", "-ec",
+        f"if [ -L {quoted} ]; then rm -- {quoted}; fi; "
+        f"mkdir -p -- {quoted} && find {quoted} -mindepth 1 -maxdepth 1 -exec rm -rf -- {{}} +",
+    )
+    _complete(prepared.to_exec_result(), "Docker private workspace preparation")
+    copied = await target._docker("cp", "--", "-", f"{container}:{workspace}", timeout=900, input_bytes=archive)
+    _complete(copied.to_exec_result(), "Docker workspace archive import")
+    await _set_docker_workspace_owner(target, container)
+
+
 async def _import_snapshot(source: Any, target: DockerEnvironment | VMEnvironment) -> str:
     async with _snapshot_contents(source) as (contents, prefix):
         if isinstance(target, VMEnvironment):
@@ -190,15 +227,5 @@ async def _import_snapshot(source: Any, target: DockerEnvironment | VMEnvironmen
         copied = await target._docker("cp", "--", str(contents) + "/.", f"{container}:{target.workspace}", timeout=900)
         if copied.returncode or copied.stdout_dropped_bytes or copied.stderr_dropped_bytes:
             raise OSError("Docker isolated workspace import failed")
-        identity = _complete(await target.exec_cmd("id -u; id -g"), "Docker workspace user").splitlines()
-        if len(identity) != 2 or any(not item.isdecimal() for item in identity):
-            raise RuntimeError("Docker workspace user identity is incomplete")
-        # Docker's archive transport can retain host IDs. Normalize the private
-        # copy before Git checks ownership, including for images with USER set.
-        ownership = await target._docker(
-            "exec", "--user", "0", "--", container, "chown", "-Rh", ":".join(identity), "--", target.workspace,
-            timeout=900,
-        )
-        if ownership.returncode or ownership.stdout_dropped_bytes or ownership.stderr_dropped_bytes:
-            raise OSError("Docker isolated workspace ownership could not be assigned")
+        await _set_docker_workspace_owner(target, container)
         return posixpath.normpath(posixpath.join(target.workspace, prefix))

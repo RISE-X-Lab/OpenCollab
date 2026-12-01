@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import py_compile
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +19,8 @@ from io2code_oc.tasks import Task, jsonable, kind_of, outputs_match
 from io2code_oc.tools import CheckCandidateTool, DockerCandidateRunner, InProcessCandidateRunner, QueryLog
 from io2code_oc.workflow import CANDIDATE_FILE
 
+from opencollab.adapters._env_docker import DockerEnvironment
+from opencollab.adapters._env_process import ProcessResult
 from opencollab.builtin_workflows import ReconstructionTask, reconstruct
 
 EXAMPLE_DIR = Path(__file__).resolve().parents[1]
@@ -200,6 +203,140 @@ class ShellEnvironment:
         return SimpleNamespace(
             returncode=result.returncode, stdout=result.stdout, stderr=result.stderr, timed_out=False
         )
+
+
+class FixtureDocker(DockerEnvironment):
+    async def setup(self, mount_dir: str | None = None) -> str:
+        assert mount_dir is None
+        self._container_id = "c" * 64
+        return self._container_id
+
+    async def exec_cmd(self, cmd: str, timeout: float = 120.0, *, input_bytes: bytes | None = None):
+        result = subprocess.run(
+            ["sh", "-ec", cmd], cwd=self.workspace, input=input_bytes, capture_output=True, timeout=timeout,
+        )
+        return ProcessResult(result.returncode, result.stdout, result.stderr).to_exec_result()
+
+    async def _contained_file_path(self, path: str) -> str:
+        assert Path(path).resolve().is_relative_to(self.workspace)
+        return path
+
+    async def _docker(self, *args: str, timeout: float = 120.0, input_bytes: bytes | None = None):
+        if args[0] == "exec":
+            command = args[args.index(self._container_id) + 1:]
+            if command[0] == "chown":
+                assert command[-1] == self.workspace
+                command = (*command[:2], "--", command[2], command[-1])
+        else:
+            assert args[0] == "cp"
+            source, destination = args[-2:]
+            if source != "-":
+                shutil.copyfile(source.split(":", 1)[1], destination)
+                return ProcessResult(0, b"", b"")
+            assert destination == f"{self._container_id}:{self.workspace}"
+            command = ("tar", "-xf", "-", "-C", self.workspace)
+        result = subprocess.run(command, input=input_bytes, capture_output=True, timeout=timeout)
+        return ProcessResult(result.returncode, result.stdout, result.stderr)
+
+    async def cleanup(self) -> None:
+        self._container_id = None
+
+
+@pytest.mark.parametrize("dirty", [False, True], ids=["clean", "staged-and-working-changes"])
+async def test_reconstruction_runner_imports_archived_candidate_at_original_container_path(tmp_path, dirty) -> None:
+    workspace = tmp_path / "source"
+    workspace.mkdir()
+    container_workspace = tmp_path / "private checkout"
+    container_workspace.mkdir()
+    (container_workspace / "image-only.txt").write_text("old image contents")
+    (tmp_path / "prefix").mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "-C", str(workspace), *args], text=True).strip()
+
+    git("init", "-q")
+    rates = workspace / "rates"
+    rates.mkdir()
+    (rates / "value.txt").write_text("17")
+    os.link(rates / "value.txt", rates / "alias.txt")
+    (workspace / "active_rates").symlink_to(tmp_path / "prefix" / ".." / container_workspace.name / "rates")
+    note = workspace / "notes.txt"
+    note.write_text("committed")
+    git("add", ".")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "Regional rates")
+    git("-c", "tag.gpgsign=false", "tag", "v1")
+    if dirty:
+        note.write_text("staged")
+        git("add", "notes.txt")
+        note.write_text("working")
+    original_index = (workspace / ".git" / "index").read_bytes()
+    (workspace / CANDIDATE_FILE).write_text("def solve(size):\n    return -1\n")
+    candidates = workspace / ".oc_candidates"
+    candidates.mkdir()
+    program = candidates / "iter_001.py"
+    program.write_text('''from pathlib import Path
+import subprocess
+
+def solve(size):
+    assert not Path("image-only.txt").exists()
+    assert not Path(".oc_candidates").exists()
+    assert "archived_candidate" in Path("active_rates/../candidate.py").read_text()
+    version = subprocess.check_output(["git", "describe", "--tags", "--dirty"], text=True).strip()
+    target = Path("active_rates/value.txt")
+    value = int(target.read_text())
+    target.write_text("31")
+    assert Path("rates/alias.txt").read_text() == "31"
+    return [value, version, "x" * size]
+
+# archived_candidate
+''')
+    environment = FixtureDocker(image="fixture", workspace=str(container_workspace))
+    runner = DockerCandidateRunner(ShellEnvironment(), workspace, str(container_workspace), sys.executable)
+    evaluator = runner.for_reconstruction(CANDIDATE_FILE, lambda: environment)
+
+    assert await evaluator.run(program, "solve", [1_100_000]) == [
+        {"ok": True, "output": [17, "v1-dirty" if dirty else "v1", "x" * 1_100_000]},
+    ]
+    assert (workspace / CANDIDATE_FILE).read_text() == "def solve(size):\n    return -1\n"
+    assert (rates / "value.txt").read_text() == (rates / "alias.txt").read_text() == "17"
+    assert (workspace / ".git" / "index").read_bytes() == original_index
+    assert environment._container_id is None
+
+
+async def test_reconstruction_runner_keeps_live_path_for_unrelated_links(tmp_path) -> None:
+    program = tmp_path / CANDIDATE_FILE
+    program.write_text(CORRECT_PROGRAM)
+    (tmp_path / "unrelated").symlink_to(tmp_path.with_name(f"{tmp_path.name}-other"))
+
+    def new_environment():
+        pytest.fail("unrelated link selected the snapshot evaluator")
+
+    runner = DockerCandidateRunner(ShellEnvironment(), tmp_path, str(tmp_path), sys.executable)
+    evaluator = runner.for_reconstruction(CANDIDATE_FILE, new_environment)
+    assert await evaluator.run(program, "solve", [[1, -2]]) == [{"ok": True, "output": 3}]
+
+
+@pytest.mark.parametrize("mounted", [False, True], ids=["running", "live-workspace"])
+async def test_reconstruction_runner_rejects_a_borrowed_container_without_cleaning_it(tmp_path, mounted) -> None:
+    workspace = tmp_path / "source"
+    workspace.mkdir()
+    program = workspace / CANDIDATE_FILE
+    program.write_text(CORRECT_PROGRAM)
+    container_workspace = tmp_path / "container"
+    container_workspace.mkdir()
+    (workspace / "absolute").symlink_to(container_workspace / "rates")
+    borrowed = FixtureDocker(image="fixture", workspace=str(container_workspace))
+    initial_id = await borrowed.setup()
+    if mounted:
+        borrowed.host_workspace = str(workspace)
+    live = borrowed if mounted else ShellEnvironment()
+    runner = DockerCandidateRunner(live, workspace, str(container_workspace), sys.executable)
+    evaluator = runner.for_reconstruction(CANDIDATE_FILE, lambda: borrowed)
+
+    with pytest.raises(ValueError, match="owned Docker container"):
+        await evaluator.run(program, "solve", [[1]])
+    assert borrowed._container_id == initial_id
 
 
 def test_container_runner_registers_candidate_for_dataclass_annotations(tmp_path: Path) -> None:

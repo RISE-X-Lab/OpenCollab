@@ -83,6 +83,11 @@ of the paper's evolutionary DIO-Agent. `main.py` only supplies the binding: the
 oracle, the benchmark's input generator, candidate execution in the container,
 the tools, and the held-out scoring afterwards.
 
+When the checkout has absolute symlinks into `/workspace`, the archived
+evaluation and held-out scoring copy the checkout into a separate container
+at that same path. Git retains the original link contents and index, and
+the evaluated candidate's writes stay in its own container.
+
 ## Optional disciplines (the reconstruct workflow's arguments)
 
 | flag | rule |
