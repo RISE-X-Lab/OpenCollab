@@ -415,11 +415,15 @@ value.write_text("99")
     assert (workspace / ".git" / "index").read_bytes() == index
 
 
-@pytest.mark.parametrize("layout", ["worktree", "bare-origin-worktree", "shared-worktree", "shared-checkout"])
+@pytest.mark.parametrize(
+    "layout", ["worktree", "bare-origin-worktree", "shared-worktree", "shared-checkout",
+               "submodule", "linked-parent-submodule"],
+)
 async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, layout):
     def git(root, *args):
         return subprocess.check_output(["git", "--no-optional-locks", "-C", root, *args], text=True).strip()
 
+    is_submodule = layout in {"submodule", "linked-parent-submodule"}
     origin = tmp_path / "origin"
     origin.mkdir()
     git(origin, "init", "-q")
@@ -449,11 +453,28 @@ async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, 
         bare_origin = tmp_path / "bare"
         git(origin, "clone", "--bare", "-q", ".", str(bare_origin))
         origin = bare_origin
-    workspace = origin
-    if layout != "shared-checkout":
+    if is_submodule:
+        parent = tmp_path / "superproject"
+        parent.mkdir()
+        git(parent, "init", "-q")
+        module_path = "dependencies/inventory checkout"
+        git(parent, "-c", "protocol.file.allow=always", "submodule", "add",
+            "--name", "inventory", str(origin), module_path)
+        git(parent, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "Record the inventory submodule")
+        if layout == "linked-parent-submodule":
+            linked_parent = tmp_path / "superproject worktree"
+            git(parent, "worktree", "add", "-q", "--detach", str(linked_parent))
+            git(linked_parent, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+            parent = linked_parent
+        workspace = parent / module_path
+        assert Path(git(workspace, "rev-parse", "--show-superproject-working-tree")).samefile(parent)
+    elif layout == "shared-checkout":
+        workspace = origin
+    else:
         workspace = tmp_path / "linked"
         git(origin, "worktree", "add", "-q", "--detach", str(workspace))
-    if layout in {"bare-origin-worktree", "shared-checkout"}:
+    if is_submodule or layout in {"bare-origin-worktree", "shared-checkout"}:
         git(workspace, "config", "--local", "reports.format", "compact")
     else:
         git(workspace, "config", "extensions.worktreeConfig", "true")
@@ -505,6 +526,8 @@ async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, 
                 donor_admin.rename(hidden_donor)
             assert Path(git(guest, "rev-parse", "--show-toplevel")).samefile(guest)
             assert [git(guest, *command) for command in commands] == expected
+            if is_submodule:
+                assert not git(guest, "rev-parse", "--show-superproject-working-tree")
             if preserved_head is not None:
                 assert git(guest, "rev-parse", "ORIG_HEAD") == preserved_head
                 assert git(guest, "show", "ORIG_HEAD:notes.txt") == "recorded before reset"

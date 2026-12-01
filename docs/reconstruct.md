@@ -124,6 +124,8 @@ For a checkout with absolute links into its workspace, run the evaluator in a
 private container at that same path. This preserves both the link stored by Git
 and the archived candidate reached through it. A linked Git worktree carries its
 private index and the shared repository data into the evaluation container.
+An initialized Git submodule can serve as the workspace and carries its own
+repository metadata.
 For a local shared object store, the archive includes the objects used by
 the checkout's references and index.
 Use an image that contains the evaluator's tools and dependencies.
@@ -150,9 +152,9 @@ Set `execution_workspace` to the original absolute path written into the links
 when it differs from the resolved host path. For an owned Docker agent container
 with the host checkout bind-mounted, pass `source=agent_environment` in place of
 `image` to carry over the agent's installed dependencies. Keep its dependencies
-in the container or its workspace. The copy includes the checkout's files and Git
-metadata under the workspace root. An evaluation image can provide files outside
-that root.
+in the container or its workspace. The copy includes the checkout's files and
+repository metadata. An evaluation image can provide additional files outside
+the workspace.
 
 `kind` is one of `list`, `two_lists`, `int`, `pair`, `string`, `points` or
 `other`; `other` disables the coverage gate and the domain check.
