@@ -373,6 +373,73 @@ def test_reconstruct_preserves_sidecar_alias_equivalence(tmp_path: Path, monkeyp
             assert target.read_text(encoding="utf-8") == '{"runs": 0}'
 
 
+@pytest.mark.parametrize("layout", ["ordinary", "linked"])
+@pytest.mark.parametrize("metadata", ["split-index", "shallow"])
+async def test_reconstruct_holds_git_view_during_source_updates(tmp_path: Path, layout: str, metadata: str) -> None:
+    origin = make_repo(tmp_path / "origin")
+    (origin / "initial.txt").write_text("recent\n", encoding="utf-8")
+    git(origin, "add", "initial.txt")
+    git(origin, "-c", "commit.gpgsign=false", "commit", "-qm", "Update inventory")
+    repository = origin
+    if metadata == "shallow":
+        repository = tmp_path / "shallow"
+        git(tmp_path, "-c", "protocol.file.allow=always", "clone", "-q", "--depth=1",
+            origin.as_uri(), str(repository))
+    workspace = repository
+    if layout == "linked":
+        workspace = tmp_path / "linked checkout"
+        git(repository, "worktree", "add", "-q", "--detach", str(workspace))
+    if metadata == "split-index":
+        (workspace / "initial.txt").write_text("staged\n", encoding="utf-8")
+        git(workspace, "add", "initial.txt")
+        git(workspace, "update-index", "--split-index")
+        shared = Path(git(workspace, "rev-parse", "--path-format=absolute", "--shared-index-path").strip())
+        assert shared.is_file()
+
+    def state(root):
+        if metadata == "split-index":
+            return git(root, "show", ":initial.txt").strip(), "published.txt" in git(root, "ls-files").splitlines()
+        return (
+            git(root, "rev-list", "--count", "HEAD").strip(),
+            git(root, "rev-parse", "--is-shallow-repository").strip(),
+        )
+
+    observed = []
+
+    async def evaluate(candidate, inputs):
+        before = state(candidate.parent)
+        if not observed:
+            if metadata == "split-index":
+                git(workspace, "update-index", "--no-split-index")
+                os.utime(shared, (0, 0))
+                (workspace / "published.txt").write_text("new source entry\n", encoding="utf-8")
+                git(workspace, "add", "published.txt")
+                git(workspace, "-c", "splitIndex.sharedIndexExpire=now", "update-index", "--split-index")
+                assert not shared.exists()
+            else:
+                git(workspace, "-c", "protocol.file.allow=always", "fetch", "-q", "--unshallow")
+        observed.append((before, state(candidate.parent)))
+        return [{"ok": True, "output": output} for output in await execute(candidate, inputs, workspace)]
+
+    task = ReconstructionTask(
+        input_type="list of integers", input_constraints="Sum the integers.", function_name="solve",
+        workspace=workspace, oracle=sum, evaluate=evaluate, random_inputs=lambda *_: [[1, 2], [4, 5]],
+        tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(workspace, model="scripted-local-model").workflow(
+        "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
+        llm=Model(), budget=60_000, limit_mode="explicit", trace=False,
+    )
+    original, updated = (("staged", False), ("staged", True)) if metadata == "split-index" else (
+        ("1", "true"), ("2", "false"),
+    )
+    print(json.dumps({"layout": layout, "metadata": metadata, "observed": observed, "source": state(workspace)}))
+    assert result.ok, result.reason
+    assert observed == [(original, original), (updated, updated)]
+    assert state(workspace) == updated
+    assert result.output["promotions"] == 1
+
+
 @pytest.mark.parametrize(
     "case", ["large_int", "rounded_int", "declared_encoding", "invalid_encoding", "non_text_codec"],
 )

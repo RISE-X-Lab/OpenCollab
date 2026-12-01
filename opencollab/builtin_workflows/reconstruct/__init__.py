@@ -295,7 +295,7 @@ def _rebase_worktree_config_includes(source: Path, staged: Path) -> None:
 
 def _project_git_entries(gitdir: Path, staged: Path, projected: Path) -> None:
     private_files = {
-        "config", "config.worktree", "index", "packed-refs",
+        "config", "config.worktree", "index", "packed-refs", "shallow",
         "HEAD", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "REBASE_HEAD", "REVERT_HEAD",
         "CHERRY_PICK_HEAD", "BISECT_HEAD", "AUTO_MERGE",
     }
@@ -304,7 +304,10 @@ def _project_git_entries(gitdir: Path, staged: Path, projected: Path) -> None:
         target = projected / entry.name
         if entry.name == "commondir" or (entry.suffix == ".lock" and entry.stem in private_files):
             continue
-        if entry.name in private_files:
+        # A split index still needs its shared base after the source expires it.
+        if entry.name in private_files or (
+            entry.name.startswith("sharedindex.") and entry.suffix != ".lock" and entry.is_file()
+        ):
             shutil.copy2(entry, target, follow_symlinks=entry.name != "HEAD")
         elif entry.name in private_directories and entry.is_dir():
             shutil.copytree(entry, target, ignore=shutil.ignore_patterns("*.lock"))

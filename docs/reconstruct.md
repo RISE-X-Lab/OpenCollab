@@ -75,11 +75,11 @@ Relative same-stem links that stay in the staged tree retain their link chain
 and use an evaluation-local copy of the regular file target.
 The staged workspace preserves the package layout and linked resource destinations.
 It projects ordinary directories for recursive discovery and preserves regular
-file metadata for Git-tracked files and nested Git dependencies. Git references
-are copied for each evaluation, so a subsequent source commit or tag leaves
-the running evaluation's revision unchanged. Staging excludes other evaluations'
-temporary checkouts and uses the workspace root when writable, then the
-candidate's parent, then the archive directory.
+file metadata for Git-tracked files and nested Git dependencies. Each evaluation
+keeps its own Git references, index and shallow boundary. Source commits, tags,
+index rewrites and history fetches leave that staged view intact. Staging
+excludes other evaluations' temporary checkouts and uses the workspace root
+when writable, then the candidate's parent, then the archive directory.
 Run the copy in the agent's execution environment, never in the harness process.
 The staging directory is removed when the evaluation ends.
 
