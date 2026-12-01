@@ -431,12 +431,18 @@ async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, 
     git(origin, "-c", "tag.gpgsign=false", "tag", "v1")
     donor_admin = None
     unrelated = None
+    preserved_head = None
     if layout.startswith("shared-"):
         shared = tmp_path / "shared"
         git(origin, "clone", "--shared", "-q", ".", str(shared))
         unrelated_file = tmp_path / "unrelated.txt"
         unrelated_file.write_text("unreferenced in the shared checkout\n")
         unrelated = git(origin, "hash-object", "-w", str(unrelated_file))
+        (origin / "notes.txt").write_text("recorded before reset\n")
+        git(origin, "add", "notes.txt")
+        git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "Record the prior revision")
+        preserved_head = git(origin, "rev-parse", "HEAD")
         donor_admin = origin / ".git"
         origin = shared
     elif layout == "bare-origin-worktree":
@@ -452,6 +458,8 @@ async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, 
     else:
         git(workspace, "config", "extensions.worktreeConfig", "true")
         git(workspace, "config", "--worktree", "reports.format", "compact")
+    if preserved_head is not None:
+        git(workspace, "update-ref", "ORIG_HEAD", preserved_head)
     notes = workspace / "notes.txt"
     notes.write_text("staged\n")
     git(workspace, "add", "notes.txt")
@@ -497,6 +505,9 @@ async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, 
                 donor_admin.rename(hidden_donor)
             assert Path(git(guest, "rev-parse", "--show-toplevel")).samefile(guest)
             assert [git(guest, *command) for command in commands] == expected
+            if preserved_head is not None:
+                assert git(guest, "rev-parse", "ORIG_HEAD") == preserved_head
+                assert git(guest, "show", "ORIG_HEAD:notes.txt") == "recorded before reset"
             if unrelated is not None:
                 guest_common = Path(git(guest, "rev-parse", "--path-format=absolute", "--git-common-dir"))
                 assert not (guest_common / "objects" / "info" / "alternates").exists()

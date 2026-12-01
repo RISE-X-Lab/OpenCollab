@@ -268,9 +268,35 @@ async def _import_workspace_archive(target: DockerEnvironment, archive: _Evaluat
         await _set_docker_workspace_owner(target, container)
 
 
+def _worktree_root_objects(git: list[str], env: dict[str, str], gitdir: Path) -> bytes:
+    root_refs = subprocess.run(
+        [*git, "for-each-ref", "--include-root-refs", "--format=%(objectname)",
+         "HEAD", "*_HEAD", "AUTO_MERGE", "MERGE_AUTOSTASH", "BISECT_EXPECTED_REV"],
+        env=env, capture_output=True,
+    )
+    objects = set(root_refs.stdout.split()) if root_refs.returncode == 0 else set()
+    # Older Git versions expose loose roots only. FETCH_HEAD and MERGE_HEAD can list several objects.
+    for path in gitdir.iterdir():
+        name = path.name
+        if not (
+            (name.isupper() and name.endswith("_HEAD"))
+            or name in {"AUTO_MERGE", "MERGE_AUTOSTASH", "BISECT_EXPECTED_REV"}
+        ):
+            continue
+        if path.is_symlink() or not path.is_file():
+            continue
+        for line in path.read_bytes().splitlines():
+            fields = line.split(maxsplit=1)
+            if fields and len(fields[0]) in {40, 64} and all(byte in b"0123456789abcdefABCDEF" for byte in fields[0]):
+                objects.add(fields[0])
+    return b"".join(oid + b"\n" for oid in sorted(objects))
+
+
 @contextmanager
-def _worktree_object_pack(gitdir: Path, checkout: Path) -> Iterator[Path | None]:
-    if not (gitdir / "objects" / "info" / "alternates").is_file():
+def _worktree_object_pack(
+    gitdir: Path, checkout: Path, *, common: Path | None = None,
+) -> Iterator[Path | None]:
+    if not ((common or gitdir) / "objects" / "info" / "alternates").is_file():
         yield None
         return
     git_path = shutil.which("git")
@@ -288,8 +314,8 @@ def _worktree_object_pack(gitdir: Path, checkout: Path) -> Iterator[Path | None]
     with tempfile.TemporaryDirectory(prefix="opencollab-evaluation-git-") as directory, tempfile.TemporaryFile() as ids:
         revisions = subprocess.run(
             [*git, "rev-list", "--objects", "--no-object-names", "--all", "--reflog",
-             "--indexed-objects", "--single-worktree"],
-            env=env, stdout=ids, stderr=subprocess.PIPE,
+             "--indexed-objects", "--single-worktree", "--stdin"],
+            input=_worktree_root_objects(git, env, gitdir), env=env, stdout=ids, stderr=subprocess.PIPE,
         )
         if revisions.returncode:
             # The original object store may be supplied by the evaluation image.
@@ -375,7 +401,7 @@ def _add_linked_worktree_metadata(
     module_roots.update((gitdir / "modules", common / "modules"))
     common_name = f"oc-common-{uuid.uuid4().hex}"
     _add_git_admin_directory(archive, gitdir, name, common_name=common_name)
-    with _worktree_object_pack(common, marker.parent) as pack:
+    with _worktree_object_pack(gitdir, marker.parent, common=common) as pack:
         _add_git_admin_directory(archive, common, name / common_name, pack=pack)
     return True
 
