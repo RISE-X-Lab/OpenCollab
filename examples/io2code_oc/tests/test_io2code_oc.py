@@ -11,9 +11,10 @@ import shlex
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+import threading
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, BinaryIO
 
 import pytest
 from io2code_oc.tasks import Task, jsonable, kind_of, outputs_match
@@ -21,6 +22,7 @@ from io2code_oc.tools import CheckCandidateTool, DockerCandidateRunner, InProces
 from io2code_oc.workflow import CANDIDATE_FILE
 
 import opencollab.bootstrap.reconstruct as evaluation
+from opencollab.adapters import _docker_snapshot as snapshot
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters._env_process import ProcessResult
 from opencollab.builtin_workflows import ReconstructionTask, reconstruct
@@ -213,6 +215,7 @@ class FixtureDocker(DockerEnvironment):
         super().__init__(**kwargs)
         self.runtime_images: set[str] = set()
         self.snapshots: list[str] = []
+        self.archive_inputs: list[BinaryIO] = []
 
     async def setup(self, mount_dir: str | None = None) -> str:
         assert mount_dir is None
@@ -235,7 +238,9 @@ class FixtureDocker(DockerEnvironment):
         assert parent.is_relative_to(self.workspace)
         return str(parent / path.name)
 
-    async def _docker(self, *args: str, timeout: float = 120.0, input_bytes: bytes | None = None):
+    async def _docker(
+        self, *args: str, timeout: float = 120.0, input_bytes: bytes | None = None, input_file: BinaryIO | None = None,
+    ):
         if args[0] == "commit":
             assert args[-2] == self._container_id
             self.runtime_images.add(args[-1])
@@ -256,8 +261,11 @@ class FixtureDocker(DockerEnvironment):
                 shutil.copyfile(source.split(":", 1)[1], destination)
                 return ProcessResult(0, b"", b"")
             assert destination == f"{self._container_id}:{self.workspace}"
+            assert input_bytes is None
+            assert input_file is not None and input_file.tell() == 0
+            self.archive_inputs.append(input_file)
             command = ("tar", "-xf", "-", "-C", self.workspace)
-        result = subprocess.run(command, input=input_bytes, capture_output=True, timeout=timeout)
+        result = subprocess.run(command, input=input_bytes, stdin=input_file, capture_output=True, timeout=timeout)
         return ProcessResult(result.returncode, result.stdout, result.stderr)
 
     async def cleanup(self) -> None:
@@ -333,6 +341,8 @@ def solve(size):
     assert (workspace / ".git" / "index").read_bytes() == original_index
     assert [environment._image for environment in environments] == live.snapshots
     assert len(environments) == 1 and environments[0]._container_id is None
+    archive_input, = environments[0].archive_inputs
+    assert archive_input.closed
     assert not live.runtime_images and live._container_id == live_id
 
 
@@ -389,6 +399,8 @@ value.write_text("99")
 
     async with docker_evaluation_workspace(workspace, archived, "package/program.py", **options) as (env, program):
         assert program == str(guest / "package" / "program.py")
+        archive_input, = env.archive_inputs
+        assert archive_input.closed
         result = await env.exec_cmd(shlex.join((sys.executable, program)))
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "17 v1"
@@ -401,6 +413,51 @@ value.write_text("99")
     assert candidate.read_text() == "print(-1)\n"
     assert source_value.read_text() == "17"
     assert (workspace / ".git" / "index").read_bytes() == index
+
+
+async def test_cancelled_evaluation_waits_for_archive_writer(tmp_path, monkeypatch) -> None:
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    program = tmp_path / "archived.py"
+    program.write_text(CORRECT_PROGRAM)
+    target = FixtureDocker(image="fixture", workspace="/workspace")
+    reached_writer = threading.Event()
+    resume_writer = threading.Event()
+    files = []
+    build_archive = snapshot._evaluation_workspace_archive
+
+    def paused_archive(file, *args, **kwargs):
+        files.append(file)
+        reached_writer.set()
+        assert resume_writer.wait(5)
+        assert not file.closed
+        return build_archive(file, *args, **kwargs)
+
+    async def setup(*args, **kwargs):
+        pytest.fail("cancelled archive started a container")
+
+    monkeypatch.setattr(snapshot, "_evaluation_workspace_archive", paused_archive)
+    monkeypatch.setattr(target, "setup", setup)
+
+    async def evaluate():
+        async with snapshot._open_docker_workspace_archive(
+            target, workspace, program, PurePosixPath("candidate.py"), exclude=lambda _path: False,
+        ):
+            pytest.fail("cancelled archive reached evaluation")
+
+    task = asyncio.create_task(evaluate())
+    try:
+        assert await asyncio.to_thread(reached_writer.wait, 5)
+        task.cancel("archive cancelled")
+        await asyncio.sleep(0)
+        assert not files[0].closed
+    finally:
+        resume_writer.set()
+        if not reached_writer.is_set():
+            task.cancel()
+        outcome, = await asyncio.gather(task, return_exceptions=True)
+    assert isinstance(outcome, asyncio.CancelledError)
+    assert files[0].closed
 
 
 async def test_reconstruction_runner_keeps_live_path_for_unrelated_links(tmp_path) -> None:

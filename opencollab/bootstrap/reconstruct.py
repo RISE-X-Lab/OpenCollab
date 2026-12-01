@@ -1,15 +1,13 @@
 from __future__ import annotations
 
-import asyncio
 import os
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 
-from opencollab.adapters._docker_snapshot import _evaluation_workspace_archive, _open_docker_workspace_archive
+from opencollab.adapters._docker_snapshot import _open_docker_workspace_archive
 from opencollab.adapters.env import DockerEnvironment
-from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.ports import EnvironmentPort
 
 
@@ -64,9 +62,7 @@ async def docker_evaluation_workspace(
             or (".git" in relative.parts and path.suffix == ".lock")
         )
 
-    archive = await await_owned_operation(
-        asyncio.to_thread(_evaluation_workspace_archive, root, Path(archived_program), candidate, exclude=excluded),
-        propagate_cancellation=True,
-    )
-    async with _open_docker_workspace_archive(target, archive, source=docker_source) as environment:
+    async with _open_docker_workspace_archive(
+        target, root, Path(archived_program), candidate, exclude=excluded, source=docker_source,
+    ) as environment:
         yield environment, (PurePosixPath(guest) / candidate).as_posix()

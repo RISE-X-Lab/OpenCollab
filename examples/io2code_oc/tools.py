@@ -24,13 +24,10 @@ from typing import Any, Protocol
 
 from opencollab.adapters._docker_snapshot import (
     _copy_artifact_to_host,
-    _evaluation_workspace_archive,
-    _EvaluationWorkspaceArchive,
     _open_docker_workspace_archive,
 )
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters.tools.base import Tool
-from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.ports import EnvironmentPort
 from opencollab.builtin_workflows.reconstruct import CANDIDATES_DIR, _is_evaluation_artifact
 
@@ -181,7 +178,10 @@ class _ReconstructionCandidateRunner:
                     return True
         return False
 
-    def _archive(self, program: Path, inputs: list[Any]) -> _EvaluationWorkspaceArchive:
+    async def run(self, program: Path, function_name: str, inputs: list[Any]) -> list[dict[str, Any]]:
+        if not program.is_file() or not await asyncio.to_thread(self._needs_snapshot):
+            return await self._live.run(program, function_name, inputs)
+
         def add_runner(archive: tarfile.TarFile) -> None:
             directory = tarfile.TarInfo(RUNNER_DIR)
             directory.type = tarfile.DIRTYPE
@@ -194,17 +194,6 @@ class _ReconstructionCandidateRunner:
                 member.mode = 0o600
                 archive.addfile(member, io.BytesIO(payload))
 
-        return _evaluation_workspace_archive(
-            self._live._workspace, program, PurePosixPath(self._candidate_file),
-            exclude=self._excluded, add_files=add_runner,
-        )
-
-    async def run(self, program: Path, function_name: str, inputs: list[Any]) -> list[dict[str, Any]]:
-        if not program.is_file() or not await asyncio.to_thread(self._needs_snapshot):
-            return await self._live.run(program, function_name, inputs)
-        snapshot = await await_owned_operation(
-            asyncio.to_thread(self._archive, program, inputs), propagate_cancellation=True,
-        )
         source = self._live._env
         if not isinstance(source, DockerEnvironment):
             raise TypeError("Reconstruction requires a Docker agent container")
@@ -218,7 +207,10 @@ class _ReconstructionCandidateRunner:
             or environment._image != image
         ):
             raise ValueError("Reconstruction requires a new owned Docker container at the original workspace path")
-        async with _open_docker_workspace_archive(environment, snapshot, source=source):
+        async with _open_docker_workspace_archive(
+            environment, self._live._workspace, program, PurePosixPath(self._candidate_file),
+            exclude=self._excluded, add_files=add_runner, source=source,
+        ):
             return await self._run_private(environment, function_name, inputs)
 
     async def _run_private(

@@ -16,7 +16,7 @@ import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import NoReturn
+from typing import BinaryIO, NoReturn
 
 from opencollab.adapters._env_base import (
     ENV_FILE_WRITE_LIMIT_BYTES,
@@ -331,12 +331,14 @@ class DockerEnvironment(Environment):
         *args: str,
         timeout: float = DOCKER_CONTROL_TIMEOUT_SECONDS,
         input_bytes: bytes | None = None,
+        input_file: BinaryIO | None = None,
     ):
         return await run_process(
             ("docker", *args),
             shell=False,
             timeout=timeout,
             input_bytes=input_bytes,
+            input_file=input_file,
             output_limit=PROCESS_OUTPUT_CAPTURE_BYTES,
         )
 

@@ -8,7 +8,7 @@ import signal
 import sys
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, BinaryIO
 
 from opencollab.adapters._env_base import ExecResult
 from opencollab.application.async_timeout import await_owned_operation
@@ -456,6 +456,7 @@ async def run_process(
     timeout: float,
     registry: ProcessRegistry | None = None,
     input_bytes: bytes | None = None,
+    input_file: BinaryIO | None = None,
     output_limit: int = PROCESS_OUTPUT_CAPTURE_BYTES,
     env: dict[str, str] | None = None,
 ) -> ProcessResult:
@@ -464,12 +465,14 @@ async def run_process(
         raise ValueError("timeout must be a positive number")
     if not isinstance(output_limit, int) or isinstance(output_limit, bool) or output_limit < 0:
         raise ValueError("output_limit must be a non-negative integer")
+    if input_bytes is not None and input_file is not None:
+        raise ValueError("command input must use either bytes or a file")
     timeout_seconds = float(timeout)
     deadline = asyncio.get_running_loop().time() + timeout_seconds
     process_kwargs: dict[str, Any] = {
         "cwd": cwd,
         "env": env,
-        "stdin": asyncio.subprocess.PIPE if input_bytes is not None else None,
+        "stdin": asyncio.subprocess.PIPE if input_bytes is not None else input_file,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
     }
