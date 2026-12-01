@@ -134,15 +134,29 @@ async def test_reconstruct_callbacks_cannot_rewrite_observed_examples(tmp_path: 
 
 
 @pytest.mark.parametrize("tracked", [False, True], ids=["untracked", "tracked"])
-async def test_reconstruct_evaluation_has_private_candidate_sidecar(tmp_path: Path, tracked: bool) -> None:
+@pytest.mark.parametrize("linked", [False, True], ids=["direct", "relative-link"])
+async def test_reconstruct_evaluation_has_private_candidate_sidecar(
+    tmp_path: Path, tracked: bool, linked: bool,
+) -> None:
     git(tmp_path, "init", "-q")
     state_file = tmp_path / "candidate.state.json"
-    state_file.write_text('{"runs": 0}', encoding="utf-8")
-    state_file.chmod(0o640)
+    target = state_file
+    if linked:
+        folder = tmp_path / "state"
+        folder.mkdir()
+        target = folder / "runs.json"
+        (folder / "active.json").symlink_to(target.name)
+        state_file.symlink_to("state/active.json")
+    target.write_text('{"runs": 0}', encoding="utf-8")
+    target.chmod(0o640)
+    if linked:
+        os.link(target, target.with_name("alias.json"))
     reference = tmp_path / "reference.json"
     reference.write_text("{}", encoding="utf-8")
     if tracked:
         git(tmp_path, "add", state_file.name)
+        if linked:
+            git(tmp_path, "add", "state")
         git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
             "-c", "commit.gpgsign=false", "commit", "-qm", "Add initial batch state")
     program = '''import json
@@ -167,10 +181,17 @@ if __name__ == "__main__":
         staged_state = candidate.with_suffix(".state.json")
         assert stat.S_IMODE(staged_state.stat().st_mode) == 0o640
         assert candidate.with_name(reference.name).samefile(reference)
+        if linked:
+            assert staged_state.readlink() == Path("state/active.json")
+            assert (candidate.parent / "state" / "active.json").readlink() == Path("runs.json")
+            staged_alias = candidate.parent / "state" / "alias.json"
+            assert staged_state.samefile(staged_alias)
         values = await execute(candidate, inputs, tmp_path)
         outputs.append(values)
         sidecars.append(staged_state)
         assert json.loads(staged_state.read_text()) == {"runs": 1}
+        if linked:
+            assert json.loads(staged_alias.read_text()) == {"runs": 1}
         return [{"ok": True, "output": value} for value in values]
 
     task = ReconstructionTask(

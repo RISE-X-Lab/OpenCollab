@@ -71,6 +71,8 @@ task = ReconstructionTask(
 `evaluate` receives a temporary copy of the archived candidate with the same
 filename and permissions. Each evaluation also receives its own copies of
 regular files beside the candidate that share its stem, such as `candidate.state.json`.
+An in-workspace relative link from a same-stem file to a regular file uses
+an evaluation-local copy of the target and retains the link.
 The staged workspace preserves the package layout and linked resource destinations.
 It projects ordinary directories for recursive discovery and preserves regular
 file metadata for Git-tracked files and nested Git dependencies. Staging excludes

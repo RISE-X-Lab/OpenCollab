@@ -496,6 +496,24 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
         staged_root = staged
         excluded = {directory, owner, Path(os.path.abspath(archive.parent))}
         sidecar_prefix = f"{original.stem}."
+        linked_sidecars: dict[tuple[int, int], Path | None] = {}
+        try:
+            candidate_siblings = tuple(original.parent.iterdir())
+        except PermissionError:
+            candidate_siblings = ()
+        for sidecar in candidate_siblings:
+            if not sidecar.name.startswith(sidecar_prefix) or not sidecar.is_symlink():
+                continue
+            try:
+                if sidecar.readlink().is_absolute():
+                    continue
+                target = sidecar.resolve(strict=True)
+                if target.is_relative_to(physical_root):
+                    details = target.stat()
+                    if stat.S_ISREG(details.st_mode):
+                        linked_sidecars[details.st_dev, details.st_ino] = None
+            except (OSError, RuntimeError):
+                continue
         tracked = None if parent != workspace or staged == module_path.parent else _tracked_workspace_files(source_root)
         tracked_files = tracked or set()
         tracked_aliases: dict[str, list[Path]] = {}
@@ -574,13 +592,22 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             if sibling in excluded or _is_evaluation_artifact(sibling):
                 return
             try:
-                mode = sibling.lstat().st_mode
+                details = sibling.lstat()
             except FileNotFoundError:
                 return
+            mode = details.st_mode
             if sibling.name == ".git" and _stage_evaluation_git(sibling, destination, git_metadata):
                 return
             if stat.S_ISREG(mode):
-                if sibling.parent == original.parent and sibling.name.startswith(sidecar_prefix):
+                identity = details.st_dev, details.st_ino
+                if identity in linked_sidecars:
+                    private_copy = linked_sidecars[identity]
+                    if private_copy is None:
+                        shutil.copy2(sibling, destination)
+                        linked_sidecars[identity] = destination
+                    else:
+                        _materialize_evaluation_file(private_copy, destination)
+                elif sibling.parent == original.parent and sibling.name.startswith(sidecar_prefix):
                     shutil.copy2(sibling, destination)
                 elif materialize_files or is_tracked(sibling):
                     _materialize_evaluation_file(sibling, destination)
