@@ -122,8 +122,9 @@ package name, so relative and absolute imports share the same package.
 
 For a checkout with absolute links into its workspace, run the evaluator in a
 private container at that same path. This preserves both the link stored by Git
-and the archived candidate reached through it. Use an image that contains the
-evaluator's tools and dependencies.
+and the archived candidate reached through it. A linked Git worktree carries its
+private index and the shared repository data into the evaluation container.
+Use an image that contains the evaluator's tools and dependencies.
 
 ```python
 import json

@@ -12,6 +12,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
@@ -266,6 +267,75 @@ async def _import_workspace_archive(target: DockerEnvironment, archive: _Evaluat
         await _set_docker_workspace_owner(target, container)
 
 
+def _add_git_admin_directory(
+    archive: tarfile.TarFile, source: Path, name: PurePosixPath, *, common_name: str | None = None,
+) -> None:
+    def unlocked(entry: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        return None if entry.name.endswith(".lock") else entry
+
+    archive.add(source, arcname=name.as_posix(), recursive=False)
+    for entry in source.iterdir():
+        if entry.name in {"commondir", "gitdir", "worktrees"}:
+            continue
+        destination = (name / entry.name).as_posix()
+        if entry.name in {"config", "config.worktree"} and not entry.is_symlink() and entry.is_file():
+            # Git discovers this private checkout at its relocated .git directory.
+            contents = entry.read_bytes() + b"\n[core]\n\tbare = false\n\tworktree = ..\n"
+            member = archive.gettarinfo(os.fspath(entry), destination)
+            member.type = tarfile.REGTYPE
+            member.linkname = ""
+            member.size = len(contents)
+            archive.addfile(member, BytesIO(contents))
+        else:
+            archive.add(entry, arcname=destination, filter=unlocked)
+    if common_name is not None:
+        contents = os.fsencode(common_name) + b"\n"
+        member = tarfile.TarInfo((name / "commondir").as_posix())
+        member.size = len(contents)
+        archive.addfile(member, BytesIO(contents))
+
+
+def _add_linked_worktree_metadata(
+    archive: tarfile.TarFile, marker: Path, name: PurePosixPath, module_roots: set[Path],
+) -> bool:
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    prefix = b"gitdir: "
+    pointer = marker.read_bytes().rstrip(b"\r\n")
+    if not pointer.startswith(prefix) or pointer == prefix:
+        return False
+    try:
+        gitdir = (marker.parent / os.fsdecode(pointer[len(prefix):])).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if not (gitdir / "HEAD").is_file():
+        return False
+    common_pointer = gitdir / "commondir"
+    if not common_pointer.is_file():
+        if not any(gitdir.is_relative_to(root) for root in module_roots):
+            return False
+        _add_git_admin_directory(archive, gitdir, name)
+        return True
+    # External metadata belongs to the checkout recorded by the Git worktree registration.
+    registration = gitdir / "gitdir"
+    if not registration.is_file():
+        return False
+    registered_marker = gitdir / os.fsdecode(registration.read_bytes().rstrip(b"\r\n"))
+    try:
+        common = (gitdir / os.fsdecode(common_pointer.read_bytes().rstrip(b"\r\n"))).resolve()
+        if gitdir.parent != (common / "worktrees").resolve():
+            return False
+        if not registered_marker.samefile(marker):
+            return False
+    except (OSError, RuntimeError, ValueError):
+        return False
+    module_roots.update((gitdir / "modules", common / "modules"))
+    common_name = f"oc-common-{uuid.uuid4().hex}"
+    _add_git_admin_directory(archive, gitdir, name, common_name=common_name)
+    _add_git_admin_directory(archive, common, name / common_name)
+    return True
+
+
 def _evaluation_workspace_archive(
     file: BinaryIO,
     workspace: Path,
@@ -287,6 +357,7 @@ def _evaluation_workspace_archive(
     if any(workspace.joinpath(*prefix.parts).is_symlink() for prefix in candidate.parents):
         deferred = f".oc-evaluation-program-{uuid.uuid4().hex}"
     destination = deferred or candidate.as_posix()
+    module_roots: set[Path] = set()
     with tarfile.open(fileobj=file, mode="w") as archive:
         for directory, folders, files in os.walk(workspace):
             current = Path(directory)
@@ -294,8 +365,13 @@ def _evaluation_workspace_archive(
             for name in (*folders, *files):
                 source = current / name
                 relative = source.relative_to(workspace).as_posix()
-                if relative != destination and not exclude(source):
-                    archive.add(source, arcname=relative, recursive=False)
+                if relative == destination or exclude(source):
+                    continue
+                if name == ".git" and _add_linked_worktree_metadata(
+                    archive, source, PurePosixPath(relative), module_roots,
+                ):
+                    continue
+                archive.add(source, arcname=relative, recursive=False)
         archive.add(program, arcname=destination, recursive=False)
         if add_files is not None:
             add_files(archive)

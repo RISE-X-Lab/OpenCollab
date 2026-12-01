@@ -415,6 +415,81 @@ value.write_text("99")
     assert (workspace / ".git" / "index").read_bytes() == index
 
 
+@pytest.mark.parametrize("bare", [False, True], ids=["linked-worktree", "bare-origin-worktree"])
+async def test_sdk_evaluation_workspace_copies_linked_git_metadata(tmp_path, monkeypatch, bare):
+    def git(root, *args):
+        return subprocess.check_output(["git", "--no-optional-locks", "-C", root, *args], text=True).strip()
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git(origin, "init", "-q")
+    (origin / ".gitignore").write_text(".oc_candidates/\ncandidate.py\n")
+    (origin / "notes.txt").write_text("committed\n")
+    git(origin, "add", ".")
+    git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "Record the initial report")
+    git(origin, "-c", "tag.gpgsign=false", "tag", "v1")
+    if bare:
+        bare_origin = tmp_path / "bare"
+        git(origin, "clone", "--bare", "-q", ".", str(bare_origin))
+        origin = bare_origin
+    workspace = tmp_path / "linked"
+    git(origin, "worktree", "add", "-q", "--detach", str(workspace))
+    if bare:
+        git(workspace, "config", "--local", "reports.format", "compact")
+    else:
+        git(workspace, "config", "extensions.worktreeConfig", "true")
+        git(workspace, "config", "--worktree", "reports.format", "compact")
+    notes = workspace / "notes.txt"
+    notes.write_text("staged\n")
+    git(workspace, "add", "notes.txt")
+    notes.write_text("working\n")
+    candidate = workspace / "candidate.py"
+    candidate.write_text("print('live')\n")
+    archive = workspace / ".oc_candidates" / "iter_001.py"
+    archive.parent.mkdir()
+    archive.write_text("print('archived')\n")
+
+    marker = workspace / ".git"
+    original_marker = marker.read_bytes()
+    source_admin = Path(git(workspace, "rev-parse", "--absolute-git-dir"))
+    common = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    index = (source_admin / "index").read_bytes()
+    commands = (
+        ("rev-parse", "HEAD"),
+        ("describe", "--tags", "--dirty"),
+        ("status", "--porcelain"),
+        ("show", ":notes.txt"),
+        ("config", "--get", "reports.format"),
+    )
+    expected = [git(workspace, *command) for command in commands]
+    assert expected[1:] == ["v1-dirty", "MM notes.txt", "staged", "compact"]
+    guest = tmp_path / "guest"
+    guest.mkdir()
+    monkeypatch.setattr(evaluation, "DockerEnvironment", FixtureDocker)
+    async with docker_evaluation_workspace(
+        workspace, archive, candidate.name, image="fixture", execution_workspace=str(guest),
+    ) as (environment, program):
+        # The Docker guest has no access to the source repository's admin directory.
+        hidden = tmp_path / "offline-git"
+        common.rename(hidden)
+        try:
+            assert Path(git(guest, "rev-parse", "--show-toplevel")).samefile(guest)
+            assert [git(guest, *command) for command in commands] == expected
+            result = await environment.exec_cmd(shlex.join((sys.executable, program)))
+            assert result.returncode == 0 and result.stdout == "archived\n"
+            (guest / "notes.txt").write_text("new private revision\n")
+            git(guest, "add", "notes.txt")
+            assert git(guest, "show", ":notes.txt") == "new private revision"
+        finally:
+            hidden.rename(common)
+    assert marker.read_bytes() == original_marker
+    assert (source_admin / "index").read_bytes() == index
+    assert notes.read_text() == "working\n"
+    assert candidate.read_text() == "print('live')\n"
+    assert git(workspace, "show", ":notes.txt") == "staged"
+
+
 async def test_cancelled_evaluation_waits_for_archive_writer(tmp_path, monkeypatch) -> None:
     workspace = tmp_path / "checkout"
     workspace.mkdir()
