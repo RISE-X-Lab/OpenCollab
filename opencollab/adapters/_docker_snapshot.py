@@ -17,6 +17,7 @@ from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
+from opencollab._git_config import project_git_configurations
 from opencollab.adapters._candidate_physical import _initialized_submodule_paths
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters._env_local import LocalEnvironment
@@ -337,9 +338,12 @@ def _worktree_object_pack(
         yield Path(directory)
 
 
+_UNARCHIVED_GIT_ENTRIES = {"commondir", "gitdir", "worktrees"}
+
+
 def _add_git_admin_directory(
     archive: tarfile.TarFile, source: Path, name: PurePosixPath, *,
-    common_name: str | None = None, pack: Path | None = None,
+    configurations: Path, common_name: str | None = None, pack: Path | None = None,
 ) -> None:
     alternate_pointer = (name / "objects" / "info" / "alternates").as_posix()
 
@@ -348,12 +352,14 @@ def _add_git_admin_directory(
 
     archive.add(source, arcname=name.as_posix(), recursive=False)
     for entry in source.iterdir():
-        if entry.name in {"commondir", "gitdir", "worktrees"}:
+        if entry.name in _UNARCHIVED_GIT_ENTRIES:
             continue
         destination = (name / entry.name).as_posix()
         if entry.name in {"config", "config.worktree"} and not entry.is_symlink() and entry.is_file():
             # Git discovers this private checkout at its relocated .git directory.
-            contents = entry.read_bytes() + b"\n[core]\n\tbare = false\n\tworktree = ..\n"
+            projected = configurations / entry.name
+            contents = (projected if projected.is_file() else entry).read_bytes()
+            contents += b"\n[core]\n\tbare = false\n\tworktree = ..\n"
             member = archive.gettarinfo(os.fspath(entry), destination)
             member.type = tarfile.REGTYPE
             member.linkname = ""
@@ -369,6 +375,63 @@ def _add_git_admin_directory(
     if pack is not None:
         for path in sorted(pack.iterdir()):
             archive.add(path, arcname=(name / "objects" / "pack" / path.name).as_posix(), recursive=False)
+
+
+def _add_checkout_git(
+    archive: tarfile.TarFile, workspace: Path, checkout: Path, gitdir: Path, name: PurePosixPath, *,
+    exclude: Callable[[Path], bool], common: Path | None = None, pack: Path | None = None,
+) -> None:
+    common_name = f"oc-common-{uuid.uuid4().hex}" if common is not None else None
+    with tempfile.TemporaryDirectory(prefix="opencollab-evaluation-config-") as directory:
+        root = Path(directory)
+        configurations = root.joinpath(*name.parts)
+        admins = [(gitdir, configurations)]
+        if common is not None and common_name is not None:
+            admins.append((common, configurations / common_name))
+
+        def archive_address(path: Path) -> Path | None:
+            for source, target in admins:
+                if path.is_relative_to(source):
+                    relative = path.relative_to(source)
+                    if relative.parts and relative.parts[0] in _UNARCHIVED_GIT_ENTRIES:
+                        return None
+                    if any(part.endswith(".lock") for part in relative.parts):
+                        return None
+                    return target / relative
+            if path.is_relative_to(workspace):
+                relative = path.relative_to(workspace)
+                if not any(exclude(workspace.joinpath(*relative.parts[:count]))
+                           for count in range(1, len(relative.parts) + 1)):
+                    return root / relative
+            return None
+
+        def include_destination(path: Path) -> Path | None:
+            if archive_address(path) is None:
+                return None
+            try:
+                source = path.resolve(strict=True)
+                return archive_address(source) if source.is_file() else None
+            except (OSError, RuntimeError, ValueError):
+                return None
+
+        command = _evaluation_git()
+        included = []
+        if command is not None:
+            for _, target in admins:
+                target.mkdir(parents=True, exist_ok=True)
+            included = project_git_configurations(
+                admins, checkout, "..", include_destination=include_destination, command=command,
+            )
+        _add_git_admin_directory(
+            archive, gitdir, name, configurations=configurations,
+            common_name=common_name, pack=pack if common is None else None,
+        )
+        if common is not None and common_name is not None:
+            _add_git_admin_directory(
+                archive, common, name / common_name, configurations=configurations / common_name, pack=pack,
+            )
+        for path in included:
+            archive.add(path, arcname=path.relative_to(root).as_posix(), recursive=False)
 
 
 def _registered_submodule(checkout: Path, gitdir: Path) -> bool:
@@ -403,6 +466,7 @@ def _registered_submodule(checkout: Path, gitdir: Path) -> bool:
 
 def _add_worktree_metadata(
     archive: tarfile.TarFile, marker: Path, name: PurePosixPath, module_roots: set[Path],
+    workspace: Path, exclude: Callable[[Path], bool],
 ) -> bool:
     if marker.is_symlink() or not marker.is_file():
         return False
@@ -425,7 +489,7 @@ def _add_worktree_metadata(
             return False
         module_roots.add(gitdir / "modules")
         with _worktree_object_pack(gitdir, marker.parent) as pack:
-            _add_git_admin_directory(archive, gitdir, name, pack=pack)
+            _add_checkout_git(archive, workspace, marker.parent, gitdir, name, exclude=exclude, pack=pack)
         return True
     # External metadata belongs to the checkout recorded by the Git worktree registration.
     registration = gitdir / "gitdir"
@@ -441,10 +505,10 @@ def _add_worktree_metadata(
     except (OSError, RuntimeError, ValueError):
         return False
     module_roots.update((gitdir / "modules", common / "modules"))
-    common_name = f"oc-common-{uuid.uuid4().hex}"
-    _add_git_admin_directory(archive, gitdir, name, common_name=common_name)
     with _worktree_object_pack(gitdir, marker.parent, common=common) as pack:
-        _add_git_admin_directory(archive, common, name / common_name, pack=pack)
+        _add_checkout_git(
+            archive, workspace, marker.parent, gitdir, name, exclude=exclude, common=common, pack=pack,
+        )
     return True
 
 
@@ -469,15 +533,20 @@ def _evaluation_workspace_archive(
     if any(workspace.joinpath(*prefix.parts).is_symlink() for prefix in candidate.parents):
         deferred = f".oc-evaluation-program-{uuid.uuid4().hex}"
     destination = deferred or candidate.as_posix()
+    destination_path = workspace / destination
+
+    def omitted(path: Path) -> bool:
+        return path == destination_path or exclude(path)
+
     module_roots: set[Path] = set()
     with tarfile.open(fileobj=file, mode="w") as archive:
         for directory, folders, files in os.walk(workspace):
             current = Path(directory)
-            folders[:] = [name for name in folders if not exclude(current / name)]
+            folders[:] = [name for name in folders if not omitted(current / name)]
             for name in (*folders, *files):
                 source = current / name
                 relative = source.relative_to(workspace).as_posix()
-                if relative == destination or exclude(source):
+                if omitted(source):
                     continue
                 if name == ".git":
                     git_name = PurePosixPath(relative)
@@ -487,10 +556,12 @@ def _evaluation_workspace_archive(
                     ):
                         with _worktree_object_pack(source, current) as pack:
                             if pack is not None:
-                                _add_git_admin_directory(archive, source, git_name, pack=pack)
+                                _add_checkout_git(
+                                    archive, workspace, current, source, git_name, exclude=omitted, pack=pack,
+                                )
                                 folders.remove(name)
                                 continue
-                    if _add_worktree_metadata(archive, source, git_name, module_roots):
+                    if _add_worktree_metadata(archive, source, git_name, module_roots, workspace, omitted):
                         continue
                 archive.add(source, arcname=relative, recursive=False)
         archive.add(program, arcname=destination, recursive=False)

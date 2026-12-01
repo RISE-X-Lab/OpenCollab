@@ -495,6 +495,21 @@ async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, 
     original_marker = marker.read_bytes() if marker.is_file() else None
     source_admin = Path(git(workspace, "rev-parse", "--absolute-git-dir"))
     common = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    selection = common / "selection.inc"
+    profile = source_admin / "profile.inc"
+    profile.write_text("[reports]\n\tprofile = source checkout\n")
+    git(workspace, "config", "--file", str(selection), "--add", f"includeIf.gitdir:{source_admin}.path", str(profile))
+    git(workspace, "config", "--file", str(common / "config"), "--add", "include.path", "./selection.inc")
+    guest = tmp_path / "guest"
+    (common / "other.inc").write_text("[reports]\n\tprofile = staging location\n")
+    git(workspace, "config", "--file", str(common / "config"), "--add",
+        f"includeIf.gitdir:{guest.resolve()}/.git.path", "./other.inc")
+    outside = tmp_path / "image-dependency.inc"
+    outside.write_text(f'[core]\n\tworktree = "{workspace.resolve()}"\n[reports]\n\tvalue = external-only-fixture\n')
+    git(workspace, "config", "--file", str(common / "config"), "--add", "include.path", str(outside))
+    image_only = workspace.resolve() / "image-only.inc"
+    git(workspace, "config", "--file", str(common / "config"), "--add", "include.path", str(image_only))
+    original_config = (common / "config").read_bytes()
     index = (source_admin / "index").read_bytes()
     alternates = common / "objects" / "info" / "alternates"
     original_alternates = alternates.read_bytes() if alternates.exists() else None
@@ -504,10 +519,10 @@ async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, 
         ("status", "--porcelain"),
         ("show", ":notes.txt"),
         ("config", "--get", "reports.format"),
+        ("config", "--get", "reports.profile"),
     )
     expected = [git(workspace, *command) for command in commands]
-    assert expected[1:] == ["v1-dirty", "MM notes.txt", "staged", "compact"]
-    guest = tmp_path / "guest"
+    assert expected[1:] == ["v1-dirty", "MM notes.txt", "staged", "compact", "source checkout"]
     guest.mkdir()
     monkeypatch.setattr(evaluation, "DockerEnvironment", FixtureDocker)
     if donor_admin is not None:
@@ -526,6 +541,13 @@ async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, 
                 donor_admin.rename(hidden_donor)
             assert Path(git(guest, "rev-parse", "--show-toplevel")).samefile(guest)
             assert [git(guest, *command) for command in commands] == expected
+            include_paths = git(guest, "config", "--get-all", "include.path").splitlines()
+            assert str(outside) in include_paths
+            assert str(image_only) in include_paths
+            assert not any(
+                b"external-only-fixture" in path.read_bytes()
+                for path in guest.rglob("*") if not path.is_symlink() and path.is_file()
+            )
             if is_submodule:
                 assert not git(guest, "rev-parse", "--show-superproject-working-tree")
             if preserved_head is not None:
@@ -546,6 +568,7 @@ async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, 
             hidden.rename(common)
     assert (marker.read_bytes() if marker.is_file() else None) == original_marker
     assert (source_admin / "index").read_bytes() == index
+    assert (common / "config").read_bytes() == original_config
     assert (alternates.read_bytes() if alternates.exists() else None) == original_alternates
     assert notes.read_text() == "working\n"
     assert candidate.read_text() == "print('live')\n"

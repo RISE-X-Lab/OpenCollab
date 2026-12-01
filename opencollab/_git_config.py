@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import mkdtemp
 
@@ -28,17 +29,22 @@ def _include_key(key: str) -> bool:
 
 
 def project_git_configurations(
-    admins: list[tuple[Path, Path]], source_worktree: Path, staged_worktree: Path,
-) -> None:
+    admins: list[tuple[Path, Path]], source_worktree: Path, worktree_value: str, *,
+    include_destination: Callable[[Path], Path | None] | None = None,
+    command: tuple[list[str], dict[str, str]] | None = None,
+) -> list[Path]:
     staged_gitdir = admins[0][1]
-    git = ["git", "-C", str(source_worktree), "config"]
+    base, env = command if command is not None else (["git"], None)
+    git = [*base, "-C", str(source_worktree), "config"]
     targets = {
-        source / name: target / name
+        path: target / name
         for source, target in admins
-        for name in ("config", "config.worktree") if (source / name).is_file()
+        for name in ("config", "config.worktree")
+        if (path := source / name).is_file() and (include_destination is None or not path.is_symlink())
     }
     roots = tuple(targets)
     visited: set[Path] = set()
+    included_files: list[Path] = []
     scratch: Path | None = None
     matches: dict[str, bool] = {}
 
@@ -62,19 +68,21 @@ def project_git_configurations(
             probe.write_bytes(os.fsencode(_entry(condition, str(marker))))
             result = subprocess.run(
                 [*git, "--file", probe, "--includes", "--get", "projection.matches"],
-                capture_output=True,
+                env=env, capture_output=True,
             )
             if result.returncode not in (0, 1):
                 result.check_returncode()
             matches[condition] = result.returncode == 0
         return matches[condition]
 
-    def include_path(value: str, source: Path) -> str:
-        if value.startswith(("~", "%(")):
+    def include_path(value: str, source: Path, target: Path) -> str:
+        symbolic_path = value if value.startswith(("~", "%(")) else None
+        if symbolic_path is not None:
             probe = scratch_directory() / "path.config"
             probe.write_bytes(os.fsencode(_entry("projection.path", value)))
             expanded = subprocess.run(
-                [*git, "--file", probe, "--type=path", "--get", "projection.path"], capture_output=True,
+                [*git, "--file", probe, "--type=path", "--get", "projection.path"],
+                env=env, capture_output=True,
             )
             if expanded.returncode:
                 return value
@@ -84,14 +92,22 @@ def project_git_configurations(
             included = requested.parent.resolve() / requested.name
         except (OSError, RuntimeError, ValueError):
             return str(requested)
-        return str(project(included))
+        if include_destination is None:
+            return str(project(included))
+        destination = include_destination(included)
+        if destination is None:
+            return symbolic_path or str(requested)
+        projected = project(included)
+        return Path(os.path.relpath(destination if projected == included else projected, target.parent)).as_posix()
 
     def project(source: Path) -> Path:
         if source in visited or not source.is_file():
             return targets.get(source, source)
         visited.add(source)
         target = targets.get(source)
-        result = subprocess.run([*git, "--file", source, "--no-includes", "--null", "--list"], capture_output=True)
+        result = subprocess.run(
+            [*git, "--file", source, "--no-includes", "--null", "--list"], env=env, capture_output=True,
+        )
         if result.returncode:
             if target is not None:
                 result.check_returncode()
@@ -106,11 +122,11 @@ def project_git_configurations(
         if target is None:
             target = scratch_directory() / f"include-{len(targets)}.config"
             targets[source] = target
-        staged = str(staged_worktree.resolve())
+            included_files.append(target)
         rewritten = []
         for key, value in entries:
             if key == "core.worktree":
-                value = staged
+                value = worktree_value
             elif _include_key(key):
                 condition = key.removeprefix("includeif.").partition(":")[0]
                 if condition in _LOCATION_CONDITIONS:
@@ -118,7 +134,7 @@ def project_git_configurations(
                         continue
                     key = "include.path"
                 if value:
-                    value = include_path(value, source)
+                    value = include_path(value, source, target)
             rewritten.append(_entry(key, value))
         target.unlink(missing_ok=True)
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, source.stat().st_mode & 0o777)
@@ -128,3 +144,4 @@ def project_git_configurations(
 
     for source in roots:
         project(source)
+    return included_files

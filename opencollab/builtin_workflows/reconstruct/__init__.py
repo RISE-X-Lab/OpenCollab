@@ -33,13 +33,13 @@ from pathlib import Path
 from tempfile import mkdtemp, mkstemp
 from typing import Any, Awaitable, Callable, Sequence
 
+from opencollab._git_config import project_git_configurations
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.exception_notes import add_exception_note
 from opencollab.workflows import workflow
 
 from ._coverage import describe
 from ._coverage import missing as missing_categories
-from ._git_config import project_git_configurations
 from ._verification import (
     COMPLEXITY_THRESHOLD,
     MEMORISED_INPUTS_THRESHOLD,
@@ -311,7 +311,7 @@ def _project_worktree_gitdir(gitdir: Path, source: Path, staged: Path, projected
         _project_git_entries(source_common, staged, projected_common)
         (projected / common.name).write_bytes(os.fsencode(projected_common.name) + b"\n")
         admins.append((source_common, projected_common))
-    project_git_configurations(admins, source, staged)
+    project_git_configurations(admins, source, str(staged.resolve()))
 
 
 def _stage_evaluation_git(source: Path, destination: Path, metadata: Path) -> bool:

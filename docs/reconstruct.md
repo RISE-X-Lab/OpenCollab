@@ -127,7 +127,9 @@ private container at that same path. This preserves both the link stored by Git
 and the archived candidate reached through it. A linked Git worktree carries its
 private index and the shared repository data into the evaluation container.
 An initialized Git submodule can serve as the workspace and carries its own
-repository metadata.
+repository metadata. When Git metadata is relocated, location conditions retain
+their source checkout decisions. Included files in the archive use their copied
+paths.
 For a local shared object store, the archive includes the objects used by
 the checkout's references and index.
 Use an image that contains the evaluator's tools and dependencies.
