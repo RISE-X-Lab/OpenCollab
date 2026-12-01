@@ -428,6 +428,34 @@ def _path_alias_key(path: str) -> str:
     return unicodedata.normalize("NFC", path).casefold()
 
 
+def _resolve_relative_sidecar(path: Path, workspace: Path) -> Path | None:
+    active: set[Path] = set()
+
+    def resolve(parent: Path, parts: tuple[str, ...]) -> Path | None:
+        for part in parts:
+            if part == "..":
+                if parent == workspace:
+                    return None
+                parent = parent.parent
+                continue
+            entry = parent / part
+            if not entry.is_symlink():
+                parent = entry
+                continue
+            pointer = entry.readlink()
+            if pointer.is_absolute() or entry in active:
+                return None
+            active.add(entry)
+            target = resolve(parent, pointer.parts)
+            active.remove(entry)
+            if target is None:
+                return None
+            parent = target
+        return parent
+
+    return resolve(workspace, path.relative_to(workspace).parts)
+
+
 def _allocate_evaluation_directory(parent: Path) -> tuple[Path, Path]:
     while True:
         fd, filename = mkstemp(dir=parent, prefix=f".{_EVALUATION_PREFIX}", suffix=_EVALUATION_OWNER_SUFFIX)
@@ -497,19 +525,19 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
         excluded = {directory, owner, Path(os.path.abspath(archive.parent))}
         sidecar_prefix = f"{original.stem}."
         linked_sidecars: dict[tuple[int, int], Path | None] = {}
-        try:
-            candidate_siblings = tuple(original.parent.iterdir())
-        except PermissionError:
-            candidate_siblings = ()
+        candidate_siblings: tuple[Path, ...] = ()
+        if staged_root == dependency_root:
+            try:
+                candidate_siblings = tuple(original.parent.iterdir())
+            except PermissionError:
+                pass
         for sidecar in candidate_siblings:
             if not sidecar.name.startswith(sidecar_prefix) or not sidecar.is_symlink():
                 continue
             try:
-                if sidecar.readlink().is_absolute():
-                    continue
-                target = sidecar.resolve(strict=True)
-                if target.is_relative_to(physical_root):
-                    details = target.stat()
+                source_path = physical_root / sidecar.relative_to(source_root)
+                if _resolve_relative_sidecar(source_path, physical_root) is not None:
+                    details = sidecar.stat()
                     if stat.S_ISREG(details.st_mode):
                         linked_sidecars[details.st_dev, details.st_ino] = None
             except (OSError, RuntimeError):

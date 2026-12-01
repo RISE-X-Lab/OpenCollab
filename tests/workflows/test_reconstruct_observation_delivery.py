@@ -211,6 +211,36 @@ if __name__ == "__main__":
     assert len(set(sidecars)) == 2 and all(not sidecar.exists() for sidecar in sidecars)
 
 
+@pytest.mark.parametrize("fallback", [False, True], ids=["absolute-link", "module-alias-unavailable"])
+def test_reconstruct_preserves_borrowed_sidecar_alias_equivalence(tmp_path: Path, monkeypatch, fallback: bool) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    target = state / "runs.json"
+    target.write_text('{"runs": 0}', encoding="utf-8")
+    os.link(target, state / "alias.json")
+    (state / "active.json").symlink_to("runs.json" if fallback else target.resolve())
+    (tmp_path / "candidate.state.json").symlink_to("state/active.json")
+    program = tmp_path / "candidate.py"
+    program.write_text(SOURCE, encoding="utf-8")
+    candidates = tmp_path / ".oc_candidates"
+    candidates.mkdir()
+    archive = candidates / "iter_001.py"
+    archive.write_text(SOURCE, encoding="utf-8")
+    module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
+    if fallback:
+        symlink_to = Path.symlink_to
+
+        def limited_symlink_to(path, destination, **kwargs):
+            if path.name == "copy" and path.parent.name == "workspace":
+                raise OSError(errno.ENOTSUP, "temporary package alias unavailable")
+            symlink_to(path, destination, **kwargs)
+
+        monkeypatch.setattr(Path, "symlink_to", limited_symlink_to)
+
+    with module._evaluation_directory(archive, program, tmp_path) as staged:
+        assert staged.with_suffix(".state.json").samefile(staged.parent / "state" / "alias.json")
+
+
 @pytest.mark.parametrize(
     "case", ["large_int", "rounded_int", "declared_encoding", "invalid_encoding", "non_text_codec"],
 )
