@@ -531,6 +531,28 @@ async def test_reconstruct_holds_git_view_during_source_updates(tmp_path: Path, 
     assert result.output["promotions"] == 1
 
 
+def test_reconstruct_projects_a_chain_of_git_alternates_at_the_supported_depth(tmp_path: Path) -> None:
+    workspace = make_repo(tmp_path / 'Inventory "源"')
+    for depth in range(6):
+        previous = workspace
+        workspace = tmp_path / f"shared {depth}"
+        git(previous, "clone", "--quiet", "--shared", str(previous), str(workspace))
+        objects = workspace / ".git" / "objects"
+        (objects / "info" / "alternates").write_text(
+            os.path.relpath(previous / ".git" / "objects", objects) + "\n", encoding="utf-8",
+        )
+    assert git(workspace, "cat-file", "-t", "HEAD") == "commit\n"
+    archive = tmp_path / "archive.py"
+    archive.write_text(SOURCE, encoding="utf-8")
+    module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
+    with module._evaluation_directory(archive, workspace / "candidate.py", workspace) as candidate:
+        lookup = subprocess.run(
+            ["git", "-C", str(candidate.parent), "cat-file", "-t", "HEAD"], text=True, capture_output=True,
+        )
+        assert (lookup.returncode, lookup.stdout, lookup.stderr) == (0, "commit\n", "")
+        assert git(candidate.parent, "show", "HEAD:initial.txt") == "initial\n"
+
+
 @pytest.mark.parametrize(
     "case", ["large_int", "rounded_int", "declared_encoding", "invalid_encoding", "non_text_codec"],
 )
@@ -734,6 +756,72 @@ def test_reconstruct_keeps_distinct_git_case_entries(tmp_path: Path) -> None:
         assert stat.S_ISREG(staged_tracked.lstat().st_mode)
         assert staged_untracked.is_symlink()
         assert staged_untracked.read_bytes() == staged_tracked.read_bytes() == b"inventory\n"
+
+
+@pytest.mark.parametrize("layout", ["repository", "linked-worktree", "submodule", "shared-objects"])
+async def test_reconstruct_keeps_tracked_mutations_and_git_objects_in_evaluation(tmp_path: Path, layout: str) -> None:
+    origin = make_repo(tmp_path / "origin")
+    workspace = origin
+    if layout == "linked-worktree":
+        workspace = tmp_path / "linked"
+        git(origin, "worktree", "add", "-qb", "rates", str(workspace))
+    elif layout == "submodule":
+        parent = make_repo(tmp_path / "parent")
+        git(parent, "-c", "protocol.file.allow=always", "submodule", "add", str(origin), "inventory")
+        workspace = parent / "inventory"
+    elif layout == "shared-objects":
+        workspace = tmp_path / "shared"
+        git(origin, "clone", "--quiet", "--shared", str(origin), str(workspace))
+        objects = workspace / ".git" / "objects"
+        alternate = os.path.relpath(origin / ".git" / "objects", objects)
+        (objects / "info" / "alternates").write_text(alternate + "\n")
+
+    resource = workspace / "initial.txt"
+    alias = resource.with_name("rate-alias.txt")
+    os.link(resource, alias)
+    git(workspace, "add", "--", alias.name)
+    index = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
+    index_before = index.read_bytes()
+    staged_objects = []
+    observations = []
+    program = """import json
+import sys
+from pathlib import Path
+
+rate = Path(__file__).with_name("initial.txt").read_text().strip()
+print(json.dumps([f"{rate} {value}" for value in json.loads(sys.argv[1])]))
+"""
+
+    async def evaluate(candidate, inputs):
+        root = candidate.parent
+        temporary_rate = root / resource.name
+        observations.append(await execute(candidate, inputs, workspace))
+        temporary_rate.write_text(f"temporary rate {len(observations)}\n", encoding="utf-8")
+        assert temporary_rate.samefile(root / alias.name)
+        git(root, "add", "--", resource.name)
+        assert git(root, "show", f":{resource.name}") == temporary_rate.read_text()
+        staged_objects.append(git(root, "rev-parse", f":{resource.name}").strip())
+        return [{"ok": True, "output": value} for value in observations[-1]]
+
+    task = ReconstructionTask(
+        input_type="integer", input_constraints="Any integer.", function_name="solve",
+        workspace=workspace, oracle=lambda value: f"initial {value}", evaluate=evaluate,
+        random_inputs=lambda *_: [4, 8], tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(workspace, model="scripted-local-model").workflow(
+        "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
+        llm=Model(sources=[program]), budget=60_000, limit_mode="explicit", trace=False,
+    )
+
+    assert result.ok, result.reason
+    assert observations == [["initial 4", "initial 8"]] * 2
+    assert resource.read_text() == alias.read_text() == "initial\n"
+    assert index.read_bytes() == index_before
+    assert git(workspace, "show", f":{resource.name}") == "initial\n"
+    for object_id in staged_objects:
+        existing = subprocess.run(["git", "cat-file", "-e", object_id], cwd=workspace, capture_output=True)
+        assert existing.returncode != 0
+    assert result.output["promotions"] == 1
 
 
 @pytest.mark.parametrize(

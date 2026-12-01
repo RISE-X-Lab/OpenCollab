@@ -273,6 +273,26 @@ def _read_candidate_source(path: Path) -> str:
         return ""
 
 
+def _project_git_objects(source: Path, destination: Path) -> None:
+    info = destination / "info"
+    info.mkdir(parents=True)
+    (destination / "pack").mkdir()
+    (destination / ".source").symlink_to(source.resolve(), target_is_directory=True)
+    alternates: list[bytes] = []
+    if (source / "info" / "alternates").is_file():
+        try:
+            report = subprocess.check_output(
+                ["git", "--no-optional-locks", "--git-dir", str(source.parent), "count-objects", "-v"],
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            report = b""
+        prefix = b"alternate: "
+        alternates = [line[len(prefix):] for line in report.split(b"\n") if line.startswith(prefix)]
+    # Register the original dependencies before the source adds another nesting level.
+    (info / "alternates").write_bytes(b"\n".join([*alternates, b".source", b""]))
+
+
 def _project_git_entries(gitdir: Path, staged: Path, projected: Path) -> None:
     private_files = {
         "config", "config.worktree", "index", "packed-refs", "shallow",
@@ -291,6 +311,8 @@ def _project_git_entries(gitdir: Path, staged: Path, projected: Path) -> None:
             shutil.copy2(entry, target, follow_symlinks=entry.name != "HEAD")
         elif entry.name in private_directories and entry.is_dir():
             shutil.copytree(entry, target, ignore=shutil.ignore_patterns("*.lock"))
+        elif entry.name == "objects" and entry.is_dir():
+            _project_git_objects(entry, target)
         elif entry.name == "gitdir":
             target.write_bytes(os.fsencode(staged.resolve() / ".git") + b"\n")
         else:
@@ -382,7 +404,7 @@ def _is_evaluation_artifact(path: Path) -> bool:
     )
 
 
-def _materialize_evaluation_file(source: Path, destination: Path) -> None:
+def _link_evaluation_file(source: Path, destination: Path) -> None:
     try:
         os.link(source, destination)
     except OSError as exc:
@@ -560,7 +582,8 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
         staged_root = staged
         excluded = {directory, owner, Path(os.path.abspath(archive.parent))}
         sidecar_prefix = f"{candidate_source.stem}."
-        linked_sidecars: dict[tuple[int, int], Path | None] = {}
+        linked_sidecars: set[tuple[int, int]] = set()
+        private_copies: dict[tuple[int, int], Path] = {}
 
         def physical_entry(path: Path) -> Path:
             local = _relative_to_physical_workspace(path, physical_root)
@@ -588,7 +611,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                 if target is not None:
                     details = target.stat()
                     if stat.S_ISREG(details.st_mode):
-                        linked_sidecars[details.st_dev, details.st_ino] = None
+                        linked_sidecars.add((details.st_dev, details.st_ino))
             except (OSError, RuntimeError):
                 continue
         tracked = None if parent != workspace or staged == module_path.parent else _tracked_workspace_files(source_root)
@@ -684,17 +707,18 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                 return
             if stat.S_ISREG(mode):
                 identity = details.st_dev, details.st_ino
-                if identity in linked_sidecars:
-                    private_copy = linked_sidecars[identity]
+                if (
+                    identity in linked_sidecars
+                    or (sibling.parent == candidate_source.parent and sibling.name.startswith(sidecar_prefix))
+                    or materialize_files
+                    or is_tracked(sibling)
+                ):
+                    private_copy = private_copies.get(identity)
                     if private_copy is None:
                         shutil.copy2(sibling, destination)
-                        linked_sidecars[identity] = destination
+                        private_copies[identity] = destination
                     else:
-                        _materialize_evaluation_file(private_copy, destination)
-                elif sibling.parent == candidate_source.parent and sibling.name.startswith(sidecar_prefix):
-                    shutil.copy2(sibling, destination)
-                elif materialize_files or is_tracked(sibling):
-                    _materialize_evaluation_file(sibling, destination)
+                        _link_evaluation_file(private_copy, destination)
                 else:
                     destination.symlink_to(os.path.relpath(sibling, destination.parent))
             elif stat.S_ISLNK(mode):

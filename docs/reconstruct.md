@@ -74,10 +74,11 @@ regular files beside the candidate that share its stem, such as `candidate.state
 Relative same-stem links that stay in the staged tree retain their link chain
 and use an evaluation-local copy of the regular file target.
 The staged workspace preserves the package layout and linked resource destinations.
-It projects ordinary directories for recursive discovery and preserves regular
-file metadata for Git-tracked files and nested Git dependencies. Each evaluation
-keeps its own Git references, index and shallow boundary. Source commits, tags,
-index rewrites and history fetches leave that staged view intact. Git config
+It projects ordinary directories for recursive discovery and copies Git-tracked
+regular files with their metadata. Treat links into the source checkout as
+read-only during evaluation. Each evaluation keeps its own Git references, index, shallow
+boundary and newly written objects. Git reads existing objects from the source
+repository through an alternate. Git config
 includes preserve their order and Git directory selection. Branch conditions
 continue to follow the staged checkout's branch. Staging
 excludes other evaluations' temporary checkouts and uses the workspace root
@@ -122,10 +123,13 @@ Set `module_path = Path(candidate_file)` when the workspace root is the project'
 Python import root. The subprocess imports the staged file under its usual
 package name, so relative and absolute imports share the same package.
 
-For a checkout with absolute links into its workspace, run the evaluator in a
-private container at that same path. This preserves both the link stored by Git
-and the archived candidate reached through it. A linked Git worktree carries its
-private index and the shared repository data into the evaluation container.
+Native staging redirects absolute directory links that target the checkout
+into the staged copy. Git reports changes to tracked links whose targets
+were rewritten. Use a private container at the original path when evaluation
+depends on the literal links or the original Git status. This preserves the
+link bytes and resolves the archived candidate within that container. A linked
+Git worktree carries its private index and the shared repository data into the
+evaluation container.
 An initialized Git submodule can serve as the workspace and carries its own
 repository metadata. When Git metadata is relocated, location conditions retain
 their source checkout decisions. Included files in the archive use their copied
