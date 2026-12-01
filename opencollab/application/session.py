@@ -130,6 +130,7 @@ class Session:
         # cleanup, but callers can otherwise interleave a new message or a
         # second run with the same mutable FSM.
         self._turn_lock = asyncio.Lock()
+        self._checkpointing_turn = False
         self._owned_runtime_closers: list[Callable[[], Awaitable[None]]] = []
 
         self.state = runtime.state
@@ -532,6 +533,7 @@ class Session:
                 )
             raise
         finally:
+            runtimes_closed = False
             if self.state.phase.is_terminal() or primary_error is not None:
                 try:
                     await self._close_owned_runtimes()
@@ -539,7 +541,10 @@ class Session:
                     if primary_error is None:
                         raise
                     add_exception_note(primary_error, f"owned runtime cleanup also failed: {cleanup_error}")
+                else:
+                    runtimes_closed = True
             self.runner._record_run_terminal()
+            self._checkpointing_turn = runtimes_closed
             try:
                 await self._checkpoint_terminal_snapshot(defer_journal_reset=primary_error is None)
             except Exception as checkpoint_error:
@@ -550,6 +555,8 @@ class Session:
                     "terminal checkpoint also failed: "
                     f"{type(checkpoint_error).__name__}: {checkpoint_error}",
                 )
+            finally:
+                self._checkpointing_turn = False
 
     async def _checkpoint_terminal_snapshot(self, *, defer_journal_reset: bool = False) -> None:
         if not self.state.phase.is_terminal() and self.state.phase is not SessionPhase.AWAITING_EVENTS:

@@ -9,11 +9,8 @@ import math
 from enum import Enum
 from typing import Any
 
-from opencollab.application.async_timeout import (
-    await_owned_operation,
-    cancel_tasks_and_wait,
-    consume_task_result,
-)
+from opencollab.application.async_timeout import await_owned_operation, consume_task_result
+from opencollab.application.ports import RecoverableChangesPort
 from opencollab.application.session_lifecycle import close_session_resources
 from opencollab.domain.pending import PendingRowError, RowStatus
 from opencollab.domain.session import SessionPhase
@@ -37,7 +34,22 @@ def _unique_task_owners(*groups: Any) -> list[tuple[int, asyncio.Task[Any]]]:
 
 class SchedulerCleanupMixin:
     def request_shutdown(self) -> None:
+        if self._shutting_down:
+            return
         self._shutting_down = True
+        # A completed turn can own workspace changes even with no final text.
+        for aid, task in self._tasks.items():
+            if aid == 0 or task.done():
+                continue
+            scb = self.table.get(aid)
+            if (
+                scb is not None and scb.state.phase is SessionPhase.DONE
+                and scb.state.completed_turn_start_message_index is not None
+            ):
+                self._finishing_drivers[aid] = task
+
+    def _discard_shutdown_result(self, aid: int) -> bool:
+        return self._shutting_down and self._finishing_drivers.get(aid) is not asyncio.current_task()
 
     async def cleanup(
         self,
@@ -112,13 +124,18 @@ class SchedulerCleanupMixin:
         }
         # Cleanup retries still own tasks that outlived the previous cancellation wait.
         all_tasks = {task for _aid, task in tracked_tasks} | self._pending_shutdown_tasks
-        pending = await cancel_tasks_and_wait(all_tasks, timeout=timeout)
+        finishers = set(self._finishing_drivers.values())
+        pending = {task for task in all_tasks if not task.done()}
+        for task in pending - finishers:
+            task.cancel()
+        if pending:
+            _done, pending = await asyncio.wait(pending, timeout=timeout)
         for task in all_tasks - pending:
             consume_task_result(task)
         for task in pending:
             task.add_done_callback(consume_task_result)
 
-        pending_aids = {aid for aid, task in running_execution if task in pending}
+        pending_aids = {aid for aid, task in running_execution if task in pending and task not in finishers}
         environments_aborted = await self._abort_session_environments(
             pending_aids,
             timeout=timeout,
@@ -130,6 +147,12 @@ class SchedulerCleanupMixin:
         if patch_pending:
             # Repeated cleanup may cancel drivers, while patch publication owns its fallback.
             pending = pending | {publication}
+        abort_owner = self._shutdown_environment_abort
+        abort_pending = abort_owner is not None and not abort_owner.done()
+        if abort_pending:
+            pending = pending | {abort_owner}
+        elif abort_owner is not None:
+            environments_aborted = abort_owner.result()
         if pending:
             failures.append("execution tasks did not quiesce")
         if interrupted_deliveries:
@@ -159,6 +182,16 @@ class SchedulerCleanupMixin:
         ]
         for aid, _scb in suspended:
             self._finalize_cleanup_failure(aid, origin_override=origins.get(aid))
+        if pending & finishers:
+            # Leave the outstanding rows to the drivers that still own their replies.
+            for aid, _scb in suspended:
+                self._autosave_session(aid)
+            self._write_manifest()
+            if environments_aborted or abort_pending:
+                self._continue_cleanup_after_turns(pending, timeout=timeout)
+            raise RuntimeError("technical scheduler cleanup failed: " + "; ".join(failures))
+        self._finishing_drivers.clear()
+
         for _aid, scb in suspended:
             state = scb.state
             pending_events = state.pending_events
@@ -211,15 +244,20 @@ class SchedulerCleanupMixin:
         close_task = self._session_close_task
         if close_task is None or (
             close_task.done()
-            and (close_task.cancelled() or close_task.exception() is not None or not close_task.result())
+            and (close_task.cancelled() or close_task.exception() is not None or not close_task.result()[0])
         ):
-            close_task = asyncio.create_task(close_session_resources(
-                self._persistence_sessions(persistence_sessions), timeout=None,
-            ))
+            async def close_resources() -> tuple[bool, list[BaseException]]:
+                errors: list[BaseException] = []
+                closed = await close_session_resources(
+                    self._persistence_sessions(persistence_sessions), timeout=None, errors=errors,
+                )
+                return closed, errors
+
+            close_task = asyncio.create_task(close_resources())
             self._session_close_task = close_task
             close_task.add_done_callback(consume_task_result)
         closed, _ = await asyncio.wait({close_task}, timeout=timeout)
-        session_resources_closed = bool(closed) and close_task.result()
+        session_resources_closed, close_errors = close_task.result() if closed else (False, [])
         if not session_resources_closed:
             failures.append("session resource close failed or timed out")
 
@@ -248,15 +286,18 @@ class SchedulerCleanupMixin:
             entry_pending = self.preserve_entry_changes and any(
                 aid == 0 and task in pending for aid, task in running_execution
             )
-            if environments_aborted and (
+            continuing_turn = (
                 patch_pending or entry_pending or any(task in pending for _aid, task in running_public_turns)
-            ):
+            )
+            if abort_pending or (environments_aborted and continuing_turn):
                 self._continue_cleanup_after_turns(pending, timeout=timeout)
             failure = RuntimeError("technical scheduler cleanup failed: " + "; ".join(failures))
             if persistence_errors:
                 raise failure from persistence_errors[0]
             if lifecycle_errors:
                 raise failure from lifecycle_errors[0]
+            if close_errors:
+                raise failure from close_errors[0]
             raise failure
 
     def _continue_cleanup_after_turns(self, pending: set[asyncio.Future[object]], *, timeout: float) -> None:
@@ -290,13 +331,14 @@ class SchedulerCleanupMixin:
         return tuple(sessions)
 
     def _continue_worktree_release(
-        self, close_task: asyncio.Task[bool], sessions: tuple[Any, ...], *, timeout: float,
+        self, close_task: asyncio.Task[tuple[bool, list[BaseException]]], sessions: tuple[Any, ...], *, timeout: float,
     ) -> None:
         owner = self._deferred_worktree_release
         if owner is not None and not owner.done():
             return
         async def release_after_close() -> None:
-            if not await asyncio.shield(close_task):
+            closed, _ = await asyncio.shield(close_task)
+            if not closed:
                 return
             while True:
                 persistence = self._terminal_persistence_task
@@ -401,6 +443,9 @@ class SchedulerCleanupMixin:
         *,
         origin_override: tuple[int, str] | None = None,
     ) -> None:
+        finisher = self._finishing_drivers.get(aid)
+        if finisher is not None and not finisher.done():
+            return
         reason = _CLEANUP_CANCELLED_WORK
         self._release_leases(aid)
         if aid in self._delivery_committed:
@@ -424,7 +469,25 @@ class SchedulerCleanupMixin:
             self._record_agent_cancellation(scb, reason, reason=reason)
 
     async def _abort_session_environments(self, aids: set[int], *, timeout: float) -> bool:
+        owner = self._shutdown_environment_abort
+        if owner is None:
+            succeeded, tasks = self._request_environment_aborts(aids)
+            if not self._finishing_drivers or not tasks:
+                return await self._finish_environment_aborts(tasks, succeeded, timeout=timeout)
+            # A shared checkout still belongs to its finalizer. Let the actual
+            # abort owner finish and report its outcome after the bounded wait.
+            owner = asyncio.create_task(self._finish_environment_aborts(tasks, succeeded, timeout=None))
+            self._shutdown_environment_abort = owner
+            owner.add_done_callback(consume_task_result)
+        done, _ = await asyncio.wait({owner}, timeout=timeout)
+        return bool(done) and owner.result()
+
+    def _request_environment_aborts(self, aids: set[int]) -> tuple[bool, set[asyncio.Task[Any]]]:
         entry_environment = getattr(self._sessions.get(0), "env", None) if self.preserve_entry_changes else None
+        finishing_environments = {
+            id(getattr(self._sessions.get(aid), "env", None))
+            for aid, task in self._finishing_drivers.items() if not task.done()
+        }
         entry_shared = False
         environments: list[tuple[int, Any]] = []
         seen: set[int] = set()
@@ -441,6 +504,14 @@ class SchedulerCleanupMixin:
             for environment in candidates:
                 if environment is None:
                     continue
+                if (
+                    id(environment) in finishing_environments
+                    and aid not in self._startup_tasks
+                    and getattr(session, "_checkpointing_turn", False)
+                    and not session.pending_execution_tasks
+                ):
+                    # This sibling is only saving a snapshot of the shared workspace.
+                    continue
                 if aid != 0 and environment is entry_environment:
                     entry_shared = True
                 if id(environment) not in seen:
@@ -451,9 +522,16 @@ class SchedulerCleanupMixin:
         abort_tasks: set[asyncio.Task[Any]] = set()
         for aid, environment in environments:
             entry = environment is entry_environment
+            finishing = id(environment) in finishing_environments
             if entry and not entry_shared and self._entry_patch_capturing:
                 # The cancelled agent's tools have settled. The checkout now runs the diff reader.
                 continue
+            if finishing and isinstance(environment, RecoverableChangesPort):
+                try:
+                    environment.retain_changes()
+                except Exception as exc:
+                    succeeded = False
+                    logger.error("session environment retention failed for aid %s: %s", aid, exc)
             try:
                 revoke = getattr(environment, "revoke", None)
                 if callable(revoke):
@@ -463,6 +541,8 @@ class SchedulerCleanupMixin:
                 logger.error("session environment revoke failed for aid %s: %s", aid, exc)
             # An interrupted entry still needs its checkout to publish or retain changes.
             abort = getattr(environment, "abort_execution" if entry else "abort", None)
+            if finishing and not entry:
+                abort = getattr(environment, "abort_execution", abort)
             if not callable(abort):
                 continue
             try:
@@ -472,6 +552,12 @@ class SchedulerCleanupMixin:
             except BaseException as exc:
                 succeeded = False
                 logger.error("session environment abort failed for aid %s: %s", aid, exc)
+        return succeeded, abort_tasks
+
+    @staticmethod
+    async def _finish_environment_aborts(
+        abort_tasks: set[asyncio.Task[Any]], succeeded: bool, *, timeout: float | None,
+    ) -> bool:
         if abort_tasks:
             done, pending = await asyncio.wait(abort_tasks, timeout=timeout)
             for task in done:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 
 import pytest
 
@@ -257,6 +258,26 @@ def test_cleanup_surfaces_synchronous_worktree_release_failure():
         ) as caught:
             await scheduler.cleanup(cleanup_timeout=0.01)
         assert "worktree pool" in str(caught.value)
+
+    run(scenario())
+
+
+def test_cleanup_keeps_the_original_transport_close_error():
+    failure = OSError(errno.EIO, "reviewer transport close failed")
+
+    class Reviewer(ScriptedSession):
+        async def aclose(self):
+            raise failure
+
+    lead = ScriptedSession("lead", [])
+    scheduler, _ = build_scheduler(lead, [])
+    scheduler._sessions[1] = Reviewer("reviewer", [])
+
+    async def scenario():
+        with pytest.raises(RuntimeError, match="session resource close failed") as caught:
+            await scheduler.cleanup()
+        assert caught.value.__cause__ is failure
+        assert "worktree pool release skipped" in str(caught.value)
 
     run(scenario())
 

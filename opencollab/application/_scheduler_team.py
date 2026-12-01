@@ -600,6 +600,15 @@ class SchedulerTeamMixin:
     ) -> str:
         """Capture worktree changes once for the result and its trace."""
         preserve_entry = aid == 0 and self.preserve_entry_changes
+        if aid in self._finishing_drivers and isinstance(env, RecoverableChangesPort):
+            pending = {
+                task for session in self._sessions.values() if getattr(session, "env", None) is env
+                for task in getattr(session, "pending_execution_tasks", ())
+            }
+            if pending:
+                await asyncio.wait(pending)
+            if env.revoked:
+                env.retain_changes()
         diff = await self._capture_entry_patch(env) if preserve_entry else await self._read_worktree_diff(env)
         scb = self.table.get(aid) if aid is not None else None
         if (

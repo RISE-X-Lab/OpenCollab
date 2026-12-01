@@ -513,7 +513,7 @@ class LifecycleMixin:
         # bounded teardown. Cleanup has already revoked its environment and
         # assigned a failure terminal; discard any late return before it can
         # overwrite that state or publish a successful completion.
-        if self._shutting_down:
+        if self._discard_shutdown_result(aid):
             self._finalize_cleanup_failure(aid)
             await self._recover_interrupted_entry_changes(aid, session)
             return
@@ -584,7 +584,7 @@ class LifecycleMixin:
                 await self._drain_own_inbox_late(aid)
                 return
 
-        if self._shutting_down:
+        if self._discard_shutdown_result(aid):
             self._finalize_cleanup_failure(aid)
             return
 
@@ -614,7 +614,7 @@ class LifecycleMixin:
         except Exception as exc:
             logger.error("agent_completed event failed for aid %s: %s", aid, exc)
 
-        if self._shutting_down:
+        if self._discard_shutdown_result(aid):
             self._finalize_cleanup_failure(aid)
             return
 
@@ -796,7 +796,7 @@ class LifecycleMixin:
             fill_error = error
             if child_aid is not None:
                 child_scb = self.table.get(child_aid)
-                cleanup_forced = self._shutting_down
+                cleanup_forced = self._discard_shutdown_result(child_aid)
                 if cleanup_forced:
                     result = "Error: scheduler cleanup cancelled delegated work"
                     status = RowStatus.FAILED
