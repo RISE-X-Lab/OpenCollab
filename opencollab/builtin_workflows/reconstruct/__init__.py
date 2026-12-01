@@ -26,12 +26,14 @@ import tokenize
 import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import mkdtemp, mkstemp
 from typing import Any, Awaitable, Callable, Sequence
+
+from filelock import AsyncFileLock
 
 from opencollab._git_config import project_git_configurations
 from opencollab.application.async_timeout import await_owned_operation
@@ -69,6 +71,7 @@ COMPLEXITY_PATIENCE = 3
 # Below this many remaining budget tokens another coder round cannot do useful work.
 MIN_TOKENS_FOR_ANOTHER_ROUND = 30_000
 CANDIDATES_DIR = ".oc_candidates"
+_OUTPUT_LOCK_ROOT = Path("/tmp") / f"opencollab-reconstruct-output-locks-{os.getuid()}"
 
 INPUTS_SCHEMA = {
     "type": "object",
@@ -851,6 +854,34 @@ async def _open_evaluation_directory(archive: Path, program: Path, workspace: Pa
             )
 
 
+@asynccontextmanager
+async def _own_reconstruct_output(ctx: Any, program: Path) -> AsyncIterator[None]:
+    _OUTPUT_LOCK_ROOT.mkdir(mode=0o700, exist_ok=True)
+    root_info = _OUTPUT_LOCK_ROOT.lstat()
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != os.getuid() or root_info.st_mode & 0o077:
+        raise PermissionError(f"Reconstruct needs a user-owned private lock directory at {_OUTPUT_LOCK_ROOT}")
+    lock_path = _OUTPUT_LOCK_ROOT.joinpath(*program.resolve().parts[1:], "owner.lock")
+    lock = AsyncFileLock(lock_path, mode=0o600, run_in_executor=False)
+    await lock.acquire()
+    try:
+        yield
+    finally:
+        if getattr(ctx, "pending_cleanup_tasks", ()):
+            async def release_after_execution() -> None:
+                while True:
+                    try:
+                        await ctx.wait_for_pending_cleanup()
+                        break
+                    except asyncio.CancelledError:
+                        # Teardown can cancel work while a writer still owns the output.
+                        continue
+                await lock.release()
+
+            ctx._track_pending_cleanup(asyncio.create_task(release_after_execution()))
+        else:
+            await lock.release()
+
+
 @workflow(
     name="reconstruct",
     description="Reconstruct a hidden program from input/output observations with batched active exploration",
@@ -867,6 +898,11 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     early_stop, propose_attempts, examples_shown and random_share. The coverage_gate,
     memorisation_gate, complexity_gate and domain_check flags default to false.
     """
+    async with AsyncExitStack() as resources:
+        return await _run_reconstruction(ctx, args, resources)
+
+
+async def _run_reconstruction(ctx: Any, args: dict[str, Any], resources: AsyncExitStack) -> dict[str, Any]:
     task = resolve_task(args)
     initial_batch = _positive_int(args, "initial_batch", INITIAL_BATCH)
     batch_step = _positive_int(args, "batch_step", BATCH_STEP)
@@ -885,6 +921,7 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     workspace = Path(task.workspace)
     program = workspace / task.candidate_file
     candidates_dir = workspace / CANDIDATES_DIR
+    await resources.enter_async_context(_own_reconstruct_output(ctx, program))
     candidates_dir.mkdir(parents=True, exist_ok=True)
     examples: list[tuple[Any, Any]] = []
     sources: list[str] = []

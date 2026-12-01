@@ -29,6 +29,10 @@ Section 4.6) and adds optional verification disciplines borrowed from
    hard-coding penalties). Files left in that directory by an earlier run are
    ignored.
 
+Runs on the same host and user account that target the same candidate path take
+turns writing and selecting it. Choose distinct candidate paths for parallel
+runs. The archive returned by each run retains its selected version.
+
 The workflow queries the hidden program; the agent never does. One coding
 session replaces one DIO-Agent evolution iteration of the paper.
 
