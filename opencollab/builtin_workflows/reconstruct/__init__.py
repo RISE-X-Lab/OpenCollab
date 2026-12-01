@@ -442,6 +442,44 @@ def _path_alias_key(path: str) -> str:
     return unicodedata.normalize("NFC", path).casefold()
 
 
+def _relative_to_physical_workspace(path: Path, workspace: Path) -> Path | None:
+    if path.is_relative_to(workspace):
+        return path.relative_to(workspace)
+    ancestor = Path(*path.parts[:len(workspace.parts)])
+    if _path_alias_key(os.fspath(ancestor)) != _path_alias_key(os.fspath(workspace)):
+        return None
+    try:
+        if ancestor.samefile(workspace):
+            return path.relative_to(ancestor)
+    except OSError:
+        pass
+    return None
+
+
+def _source_entry_path(workspace: Path, relative: Path, source_entries: dict[Path, list[Path]]) -> Path:
+    parent = workspace
+    for name in relative.parts:
+        requested = parent / name
+        try:
+            entries = list(parent.iterdir())
+        except (FileNotFoundError, PermissionError):
+            entries = []
+        source_entries[parent] = entries
+        if requested not in entries:
+            key = _path_alias_key(name)
+            for entry in entries:
+                if _path_alias_key(entry.name) != key:
+                    continue
+                try:
+                    if os.path.samestat(entry.lstat(), requested.lstat()):
+                        requested = entry
+                        break
+                except OSError:
+                    continue
+        parent = requested
+    return parent.relative_to(workspace)
+
+
 def _resolve_relative_path_in_workspace(path: Path, workspace: Path) -> Path | None:
     active: set[Path] = set()
 
@@ -513,11 +551,12 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
     try:
         source_root = source
         physical_root = source_root.resolve()
-        physical_parent = original.parent.resolve()
+        parent_relative = _relative_to_physical_workspace(original.parent.resolve(), physical_root)
         placement = relative
-        if physical_parent.is_relative_to(physical_root):
+        source_entries: dict[Path, list[Path]] = {}
+        if parent_relative is not None:
             # Install the archive once so every directory alias reaches it.
-            placement = physical_parent.relative_to(physical_root) / original.name
+            placement = _source_entry_path(source_root, parent_relative / original.name, source_entries)
         candidate_source = source_root / placement
         dependency_base = directory / ".projected" / "dependencies"
         git_metadata = dependency_base.with_name("gitdirs")
@@ -543,7 +582,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             visible.symlink_to(staged.relative_to(directory), target_is_directory=True)
         staged_root = staged
         excluded = {directory, owner, Path(os.path.abspath(archive.parent))}
-        sidecar_prefix = f"{original.stem}."
+        sidecar_prefix = f"{candidate_source.stem}."
         linked_sidecars: dict[tuple[int, int], Path | None] = {}
         candidate_siblings: tuple[Path, ...] = ()
         if staged_root == dependency_root:
@@ -621,7 +660,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                     except (OSError, RuntimeError):
                         return True
                     # An absolute external link already continues on the source filesystem.
-                    if external_absolute and not cursor.is_relative_to(physical_root):
+                    if external_absolute and _relative_to_physical_workspace(cursor, physical_root) is None:
                         references[alias] = (cursor, cursor.is_dir())
                         break
                     references[alias] = (dependency_path(cursor), cursor.is_dir())
@@ -629,10 +668,8 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                     parents.add(dependency_path(cursor))
             else:
                 if cursor.exists():
-                    target = (
-                        staged_root / cursor.relative_to(physical_root)
-                        if cursor.is_relative_to(physical_root) else cursor
-                    )
+                    relative_target = _relative_to_physical_workspace(cursor, physical_root)
+                    target = staged_root / relative_target if relative_target is not None else cursor
                     references[dependency_path(cursor)] = (target, cursor.is_dir())
 
             dependency_directories.update(parents)
@@ -670,9 +707,11 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                 pointer = Path(pointer_text)
                 absolute = pointer.is_absolute()
                 if absolute or not preserve_relative_pointer(sibling, destination, pointer, is_directory):
-                    target = sibling.resolve() if is_directory else sibling
-                    if is_directory and target.is_relative_to(physical_root):
-                        project_target = staged_root / target.relative_to(physical_root)
+                    relative_target = (
+                        _relative_to_physical_workspace(sibling.resolve(), physical_root) if is_directory else None
+                    )
+                    if relative_target is not None:
+                        project_target = staged_root / relative_target
                         pointer_text = os.path.relpath(project_target, destination.parent)
                     elif not absolute:
                         pointer_text = os.path.relpath(sibling, destination.parent)
@@ -697,10 +736,12 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
         materialize_files = tracked is None
         for part in placement.parts:
             target = source / part
-            try:
-                siblings = list(source.iterdir())
-            except PermissionError:
-                siblings = []
+            siblings = source_entries.pop(source, None)
+            if siblings is None:
+                try:
+                    siblings = list(source.iterdir())
+                except PermissionError:
+                    siblings = []
             if source != source_root:
                 materialize_files = materialize_files or any(sibling.name == ".git" for sibling in siblings)
             for sibling in siblings:

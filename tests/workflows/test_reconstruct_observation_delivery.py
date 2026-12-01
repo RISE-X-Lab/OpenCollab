@@ -265,6 +265,76 @@ def test_reconstruct_stages_one_archived_candidate_through_directory_aliases(
     assert state.read_text(encoding="utf-8") == '{"runs": 0}'
 
 
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative-chain", "absolute-ancestor-alias"])
+def test_reconstruct_stages_alias_chain_using_actual_directory_spelling(tmp_path: Path, absolute: bool) -> None:
+    workspace = tmp_path / "Checkout"
+    workspace.mkdir()
+    lower = workspace / "rates"
+    lower.mkdir()
+    upper = workspace / "RATES"
+    if not upper.exists():
+        upper.mkdir()
+        (lower / "candidate.py").write_text("other package", encoding="utf-8")
+    physical = lower if upper.samefile(lower) else upper
+    source = physical / "candidate.py"
+    source.write_text("editable candidate", encoding="utf-8")
+    other_spelling = workspace.with_name("CHECKOUT")
+    link_root = other_spelling if other_spelling.is_dir() else workspace
+    (workspace / "chosen").symlink_to(link_root / upper.name if absolute else upper.name, target_is_directory=True)
+    (workspace / "active").symlink_to("chosen", target_is_directory=True)
+    candidates = workspace / ".oc_candidates"
+    candidates.mkdir()
+    archive = candidates / "iter_001.py"
+    archive.write_text("archived candidate", encoding="utf-8")
+    module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
+
+    with module._evaluation_directory(archive, workspace / "active" / source.name, workspace) as staged:
+        root = staged.parents[1]
+        canonical = root / physical.name / source.name
+        assert staged.samefile(canonical)
+        assert canonical.read_text(encoding="utf-8") == "archived candidate"
+        assert os.readlink(root / "active") == "chosen"
+        if not absolute:
+            assert os.readlink(root / "chosen") == upper.name
+        assert not canonical.samefile(source)
+        if physical == upper:
+            assert (root / lower.name / source.name).read_text(encoding="utf-8") == "other package"
+    assert source.read_text(encoding="utf-8") == "editable candidate"
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["ordinary-candidate", "candidate-link"])
+def test_reconstruct_stages_case_aliases_without_replacing_the_editable_file(tmp_path: Path, linked: bool) -> None:
+    package = tmp_path / "rates"
+    package.mkdir()
+    candidate = package / "candidate.py"
+    editable = package / "implementation.py" if linked else candidate
+    editable.write_text("editable candidate", encoding="utf-8")
+    if linked:
+        candidate.symlink_to(editable.name)
+    state = package / "candidate.state.json"
+    state.write_text('{"runs": 0}', encoding="utf-8")
+    requested = tmp_path / "RATES" / "CANDIDATE.py"
+    if not requested.is_file():
+        pytest.skip("candidate spelling aliases require a case-insensitive filesystem")
+    candidates = tmp_path / ".oc_candidates"
+    candidates.mkdir()
+    archive = candidates / "iter_001.py"
+    archive.write_text("archived candidate", encoding="utf-8")
+    module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
+
+    with module._evaluation_directory(archive, requested, tmp_path) as staged:
+        assert staged.name == requested.name
+        canonical = staged.parents[1] / package.name / candidate.name
+        assert candidate.name in os.listdir(canonical.parent)
+        assert staged.samefile(canonical)
+        assert staged.read_text(encoding="utf-8") == "archived candidate"
+        assert not staged.samefile(candidate)
+        staged_state = staged.with_suffix(".state.json")
+        assert not staged_state.samefile(state)
+    assert editable.read_text(encoding="utf-8") == "editable candidate"
+    assert candidate.is_symlink() == linked
+
+
 @pytest.mark.parametrize("fallback", [False, True], ids=["absolute-link", "module-alias-unavailable"])
 def test_reconstruct_preserves_borrowed_sidecar_alias_equivalence(tmp_path: Path, monkeypatch, fallback: bool) -> None:
     state = tmp_path / "state"
