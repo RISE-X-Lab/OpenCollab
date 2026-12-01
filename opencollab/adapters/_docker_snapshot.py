@@ -263,6 +263,8 @@ async def _import_workspace_archive(target: DockerEnvironment, archive: _Evaluat
             f"rm -f -- {filename} && mv -- {program} {filename}",
         )
         _complete(staged.to_exec_result(), "Docker candidate placement")
+        # Placement can create parents after the initial ownership pass.
+        await _set_docker_workspace_owner(target, container)
 
 
 def _evaluation_workspace_archive(
