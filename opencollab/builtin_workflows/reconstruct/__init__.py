@@ -39,6 +39,7 @@ from opencollab.workflows import workflow
 
 from ._coverage import describe
 from ._coverage import missing as missing_categories
+from ._git_config import project_git_configurations
 from ._verification import (
     COMPLEXITY_THRESHOLD,
     MEMORISED_INPUTS_THRESHOLD,
@@ -272,27 +273,6 @@ def _read_candidate_source(path: Path) -> str:
         return ""
 
 
-def _rebase_worktree_config_includes(source: Path, staged: Path) -> None:
-    includes = subprocess.run(
-        ["git", "config", "--file", source, "--null", "--get-regexp", r"^include(if\..*)?\.path$"],
-        capture_output=True,
-    )
-    if includes.returncode == 1:
-        return
-    includes.check_returncode()
-    source_parent = os.path.relpath(source.parent, staged.parent)
-    for entry in includes.stdout.rstrip(b"\x00").split(b"\x00"):
-        key, _, value = os.fsdecode(entry).partition("\n")
-        if value and not os.path.isabs(value) and not value.startswith(("~", "%(")):
-            subprocess.run(
-                [
-                    "git", "config", "--file", staged, "--fixed-value", "--replace-all",
-                    key, os.path.join(source_parent, value), value,
-                ],
-                check=True,
-            )
-
-
 def _project_git_entries(gitdir: Path, staged: Path, projected: Path) -> None:
     private_files = {
         "config", "config.worktree", "index", "packed-refs", "shallow",
@@ -317,38 +297,21 @@ def _project_git_entries(gitdir: Path, staged: Path, projected: Path) -> None:
             target.symlink_to(
                 os.path.relpath(entry, projected), target_is_directory=entry.is_dir(),
             )
-    for name in ("config", "config.worktree"):
-        config = gitdir / name
-        if not config.is_file():
-            continue
-        staged_config = projected / name
-        _rebase_worktree_config_includes(config, staged_config)
-        try:
-            subprocess.check_output(
-                ["git", "config", "--includes", "--file", config, "--get", "core.worktree"],
-                stderr=subprocess.DEVNULL,
-            )
-        except (OSError, subprocess.CalledProcessError):
-            continue
-        subprocess.run(
-            [
-                "git", "config", "--file", staged_config, "--replace-all",
-                "core.worktree", os.path.relpath(staged.resolve(), projected),
-            ],
-            check=True,
-        )
 
 
-def _project_worktree_gitdir(gitdir: Path, staged: Path, projected: Path) -> None:
+def _project_worktree_gitdir(gitdir: Path, source: Path, staged: Path, projected: Path) -> None:
     projected.mkdir(parents=True, exist_ok=True)
     projected = projected.resolve()
     _project_git_entries(gitdir, staged, projected)
+    admins = [(gitdir, projected)]
     common = gitdir / "commondir"
     if common.is_file():
         source_common = (gitdir / os.fsdecode(common.read_bytes().rstrip(b"\r\n"))).resolve()
         projected_common = Path(mkdtemp(dir=projected, prefix="common-"))
         _project_git_entries(source_common, staged, projected_common)
         (projected / common.name).write_bytes(os.fsencode(projected_common.name) + b"\n")
+        admins.append((source_common, projected_common))
+    project_git_configurations(admins, source, staged)
 
 
 def _stage_evaluation_git(source: Path, destination: Path, metadata: Path) -> bool:
@@ -374,11 +337,11 @@ def _stage_evaluation_git(source: Path, destination: Path, metadata: Path) -> bo
         return False
     staged = destination.parent
     if is_directory and not source.is_symlink():
-        _project_worktree_gitdir(gitdir, staged, destination)
+        _project_worktree_gitdir(gitdir, source.parent, staged, destination)
         return True
     metadata.mkdir(parents=True, exist_ok=True)
     projected = Path(mkdtemp(dir=metadata.resolve(), prefix="gitdir-"))
-    _project_worktree_gitdir(gitdir, staged, projected)
+    _project_worktree_gitdir(gitdir, source.parent, staged, projected)
     relative = os.path.relpath(projected, start=staged.resolve())
     if is_directory:
         destination.symlink_to(relative, target_is_directory=True)

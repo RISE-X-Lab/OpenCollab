@@ -77,7 +77,9 @@ The staged workspace preserves the package layout and linked resource destinatio
 It projects ordinary directories for recursive discovery and preserves regular
 file metadata for Git-tracked files and nested Git dependencies. Each evaluation
 keeps its own Git references, index and shallow boundary. Source commits, tags,
-index rewrites and history fetches leave that staged view intact. Staging
+index rewrites and history fetches leave that staged view intact. Git config
+includes preserve their order and Git directory selection. Branch conditions
+continue to follow the staged checkout's branch. Staging
 excludes other evaluations' temporary checkouts and uses the workspace root
 when writable, then the candidate's parent, then the archive directory.
 Run the copy in the agent's execution environment, never in the harness process.

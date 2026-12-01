@@ -373,6 +373,97 @@ def test_reconstruct_preserves_sidecar_alias_equivalence(tmp_path: Path, monkeyp
             assert target.read_text(encoding="utf-8") == '{"runs": 0}'
 
 
+@pytest.mark.parametrize("layout", ["ordinary", "linked", "gitdir-alias"])
+async def test_reconstruct_preserves_git_configuration_semantics(tmp_path: Path, layout: str) -> None:
+    origin = make_repo(tmp_path / "origin")
+    workspace = origin
+    if layout == "linked":
+        workspace = tmp_path / "linked checkout"
+        git(origin, "worktree", "add", "-q", "-b", "review", str(workspace))
+    if layout == "gitdir-alias":
+        relocated = tmp_path / "administrative data"
+        (workspace / ".git").rename(relocated)
+        (workspace / ".git").symlink_to(relocated, target_is_directory=True)
+    git(workspace, "branch", "alternate")
+    branch = git(workspace, "symbolic-ref", "--short", "HEAD").strip()
+    admin = Path(git(workspace, "rev-parse", "--absolute-git-dir").strip())
+    common = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    config = common / "config"
+    (common / "defaults.inc").write_text("[reports]\n\ttier = included\n", encoding="utf-8")
+    (common / "rate.inc").write_text("[reports]\n\trate = 3\n", encoding="utf-8")
+    (common / "current.inc").write_text("[reports]\n\tbranch = current\n", encoding="utf-8")
+    (common / "alternate.inc").write_text("[reports]\n\tbranch = alternate\n", encoding="utf-8")
+    (common / "unused.inc").write_text("[reports]\n\trate = 99\n", encoding="utf-8")
+    directory = workspace / ".git" if layout == "gitdir-alias" else admin
+    git(workspace, "config", "--file", str(common / "selection.inc"), "--add",
+        f"includeIf.gitdir:{directory}.path", "./rate.inc")
+    with config.open("a", encoding="utf-8") as stream:
+        stream.write(f'''
+[include]
+    path = ./defaults.inc
+[reports]
+    tier = local middle
+[include]
+    path = ./defaults.inc
+    path = ./selection.inc
+[includeIf "onbranch:{branch}"]
+    path = ./current.inc
+[includeIf "onbranch:alternate"]
+    path = ./alternate.inc
+[includeIf "gitdir:**/_oc_evaluate_*/"]
+    path = ./unused.inc
+''')
+    source_metadata = config.read_bytes()
+    source_config = git(workspace, "config", "--get-all", "reports.tier").splitlines()
+    assert source_config == ["included", "local middle", "included"]
+    assert git(workspace, "config", "--get", "reports.rate").strip() == "3"
+
+    program = """
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+def solve(value):
+    rate = subprocess.check_output(
+        ["git", "config", "--get", "reports.rate"], cwd=Path(__file__).parent, text=True,
+    )
+    return value + int(rate)
+
+if __name__ == "__main__":
+    print(json.dumps([solve(value) for value in json.loads(sys.argv[1])]))
+"""
+    observed = []
+
+    async def evaluate(candidate, inputs):
+        root = candidate.parent
+        head = git(root, "symbolic-ref", "HEAD").strip()
+        order = git(root, "config", "--get-all", "reports.tier").splitlines()
+        original = git(root, "config", "--get", "reports.branch").strip()
+        git(root, "symbolic-ref", "HEAD", "refs/heads/alternate")
+        try:
+            alternate = git(root, "config", "--get", "reports.branch").strip()
+        finally:
+            git(root, "symbolic-ref", "HEAD", head)
+        observed.append((order, original, alternate))
+        return [{"ok": True, "output": output} for output in await execute(candidate, inputs, workspace)]
+
+    task = ReconstructionTask(
+        input_type="integer", input_constraints="Add the configured rate.", function_name="solve",
+        workspace=workspace, oracle=lambda value: value + 3, evaluate=evaluate, random_inputs=lambda *_: [1, 2],
+        tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(workspace, model="scripted-local-model").workflow(
+        "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
+        llm=Model(sources=[program]), budget=60_000, limit_mode="explicit", trace=False,
+    )
+    assert result.ok, result.reason
+    assert observed == [(source_config, "current", "alternate")] * 2
+    assert result.output["promotions"] == 1
+    assert config.read_bytes() == source_metadata
+    assert git(workspace, "symbolic-ref", "--short", "HEAD").strip() == branch
+
+
 @pytest.mark.parametrize("layout", ["ordinary", "linked"])
 @pytest.mark.parametrize("metadata", ["split-index", "shallow"])
 async def test_reconstruct_holds_git_view_during_source_updates(tmp_path: Path, layout: str, metadata: str) -> None:
