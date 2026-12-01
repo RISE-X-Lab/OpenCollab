@@ -76,8 +76,8 @@ def project_git_configurations(
         return matches[condition]
 
     def include_path(value: str, source: Path, target: Path) -> str:
-        symbolic_path = value if value.startswith(("~", "%(")) else None
-        if symbolic_path is not None:
+        original = value
+        if value.startswith(("~", "%(")):
             probe = scratch_directory() / "path.config"
             probe.write_bytes(os.fsencode(_entry("projection.path", value)))
             expanded = subprocess.run(
@@ -91,12 +91,12 @@ def project_git_configurations(
         try:
             included = requested.parent.resolve() / requested.name
         except (OSError, RuntimeError, ValueError):
-            return str(requested)
+            return str(requested) if include_destination is None else original
         if include_destination is None:
             return str(project(included))
         destination = include_destination(included)
         if destination is None:
-            return symbolic_path or str(requested)
+            return original
         projected = project(included)
         return Path(os.path.relpath(destination if projected == included else projected, target.parent)).as_posix()
 

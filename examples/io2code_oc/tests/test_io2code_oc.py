@@ -509,6 +509,7 @@ async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, 
     git(workspace, "config", "--file", str(common / "config"), "--add", "include.path", str(outside))
     image_only = workspace.resolve() / "image-only.inc"
     git(workspace, "config", "--file", str(common / "config"), "--add", "include.path", str(image_only))
+    git(workspace, "config", "--file", str(common / "config"), "--add", "include.path", "./late-session.inc")
     original_config = (common / "config").read_bytes()
     index = (source_admin / "index").read_bytes()
     alternates = common / "objects" / "info" / "alternates"
@@ -544,6 +545,9 @@ async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, 
             include_paths = git(guest, "config", "--get-all", "include.path").splitlines()
             assert str(outside) in include_paths
             assert str(image_only) in include_paths
+            guest_common = Path(git(guest, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+            (guest_common / "late-session.inc").write_text("[reports]\n\tlate = private session\n")
+            assert git(guest, "config", "--get", "reports.late") == "private session"
             assert not any(
                 b"external-only-fixture" in path.read_bytes()
                 for path in guest.rglob("*") if not path.is_symlink() and path.is_file()
@@ -554,7 +558,6 @@ async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, 
                 assert git(guest, "rev-parse", "ORIG_HEAD") == preserved_head
                 assert git(guest, "show", "ORIG_HEAD:notes.txt") == "recorded before reset"
             if unrelated is not None:
-                guest_common = Path(git(guest, "rev-parse", "--path-format=absolute", "--git-common-dir"))
                 assert not (guest_common / "objects" / "info" / "alternates").exists()
                 assert (await environment.exec_cmd(f"git cat-file -e {shlex.quote(unrelated)}")).returncode != 0
             result = await environment.exec_cmd(shlex.join((sys.executable, program)))
