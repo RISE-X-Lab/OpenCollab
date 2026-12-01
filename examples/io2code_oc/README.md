@@ -65,6 +65,8 @@ every `result.json` in the run directory, keeps the full task count.
 retries crashed or skipped ones. Failed provider calls that produce neither a candidate nor
 successful output are recorded as `infrastructure_error` with `agent_failures` and retried by
 `--resume`, including older empty initial-proposal failures saved as completed.
+Each held-out case requires one result. Evaluation launch and result delivery
+errors retain the run's usage and are retried by `--resume`.
 
 ## Modes
 

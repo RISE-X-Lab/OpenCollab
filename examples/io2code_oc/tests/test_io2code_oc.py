@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import importlib.util
 import json
 import os
@@ -208,6 +209,158 @@ class ShellEnvironment:
         return SimpleNamespace(
             returncode=result.returncode, stdout=result.stdout, stderr=result.stderr, timed_out=False
         )
+
+
+async def test_overlapping_candidate_checks_use_independent_command_files(tmp_path: Path) -> None:
+    program = tmp_path / CANDIDATE_FILE
+    program.write_text(CORRECT_PROGRAM, encoding="utf-8")
+    waiting, release = asyncio.Event(), asyncio.Event()
+    actual_batches = []
+
+    class InterleavedEnvironment(ShellEnvironment):
+        calls = 0
+
+        async def exec_cmd(self, command: str, timeout: int) -> SimpleNamespace:
+            self.calls += 1
+            if self.calls == 1:
+                waiting.set()
+                await asyncio.wait_for(release.wait(), 5)
+            input_file = Path(shlex.split(command)[-2])
+            actual_batches.append(json.loads(input_file.read_text(encoding="utf-8")))
+            return await super().exec_cmd(command, timeout)
+
+    runner = DockerCandidateRunner(InterleavedEnvironment(), tmp_path, str(tmp_path), sys.executable)
+    score_task = asyncio.create_task(_load_main().score_held_out(fake_task(), program, runner))
+    try:
+        await asyncio.wait_for(waiting.wait(), 5)
+        assert await runner.run(program, "solve", [[1, -2]]) == [{"ok": True, "output": 3}]
+        release.set()
+        assert await score_task == {"passed": 2, "total": 2, "solved": True, "failures": []}
+        assert actual_batches == [[[1, -2]], [[1, -2], []]]
+        assert not list((tmp_path / ".oc_runner").iterdir())
+    finally:
+        release.set()
+        if not score_task.done():
+            score_task.cancel()
+        await asyncio.gather(score_task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("row_count", [0, 1, 3])
+async def test_candidate_checks_reject_incomplete_or_extra_results(tmp_path: Path, row_count: int) -> None:
+    program = tmp_path / CANDIDATE_FILE
+    program.write_text(CORRECT_PROGRAM, encoding="utf-8")
+    task = fake_task()
+
+    class MiscountedRunner:
+        async def run(self, program, function_name, inputs):
+            return [{"ok": True, "output": 3}] * row_count
+
+    runner = MiscountedRunner()
+    log = QueryLog(entries=[{"input": inputs, "output": expected} for inputs, expected in task.held_out])
+    tool = CheckCandidateTool(task, log, tmp_path, runner)
+    with pytest.raises(RuntimeError, match=rf"returned {row_count} results for 2 inputs"):
+        await _load_main().score_held_out(task, program, runner)
+    with pytest.raises(RuntimeError, match=rf"returned {row_count} results for 2 inputs"):
+        await tool.execute_with_runtime({"path": CANDIDATE_FILE}, runtime=None)
+
+
+@pytest.mark.parametrize(
+    "stage", ["selection", "short-result", "missing-result", "invalid-result", "transport", "launch"],
+)
+async def test_paper_active_keeps_run_evidence_on_evaluation_failure(tmp_path, monkeypatch, stage):
+    from opencollab import OpenCollab
+    from opencollab.adapters._env_local import LocalEnvironment
+    from tests.workflows.test_reconstruct_observation_delivery import Model
+
+    main = _load_main()
+    held_out_runs = []
+
+    class OfflineClient(OpenCollab):
+        async def workflow(self, *args, **kwargs):
+            return await super().workflow(
+                *args, **kwargs, llm=Model(CANDIDATE_FILE, [CORRECT_PROGRAM]), limit_mode="explicit",
+            )
+
+    class TestEnvironment:
+        async def setup(self, mount_dir: str):
+            self.environment = LocalEnvironment(mount_dir)
+            return self.environment.workspace
+
+        def __getattr__(self, name):
+            return getattr(self.environment, name)
+
+    class ScoringRunner:
+        def __init__(self, _environment, workspace):
+            self.workspace = workspace
+
+            class ResultEnvironment(ShellEnvironment):
+                async def exec_cmd(self, command, timeout):
+                    argv = shlex.split(command)
+                    if Path(argv[-4]).resolve() != workspace.resolve() / CANDIDATE_FILE:
+                        return await super().exec_cmd(command, timeout)
+                    if stage == "launch":
+                        missing = workspace / "absent-interpreter"
+                        command = f"cd {shlex.quote(argv[1])} && {shlex.join([str(missing), *argv[4:]])}"
+                    result = await super().exec_cmd(command, timeout)
+                    output = Path(argv[-1])
+                    if stage == "missing-result":
+                        output.unlink()
+                    elif stage == "invalid-result":
+                        output.write_text("{", encoding="utf-8")
+                    elif stage == "transport":
+                        raise OSError(errno.EIO, "Could not retrieve held-out results")
+                    return result
+
+            self.native = DockerCandidateRunner(ResultEnvironment(), workspace, str(workspace), sys.executable)
+
+        def for_reconstruction(self, *_args):
+            return self
+
+        async def run(self, program, function_name, inputs):
+            if program.resolve() == (self.workspace / CANDIDATE_FILE).resolve():
+                held_out_runs.append(program)
+                rows = await self.native.run(program, function_name, inputs)
+                return rows[:1] if stage == "short-result" else rows
+            if stage == "selection":
+                raise OSError(errno.EIO, "Could not evaluate archived candidate")
+            return await self.native.run(program, function_name, inputs)
+
+    monkeypatch.setattr(main, "OpenCollab", OfflineClient)
+    monkeypatch.setattr(main, "load_task", lambda _name: fake_task())
+    monkeypatch.setattr(main, "docker_environment", lambda _image: TestEnvironment())
+    monkeypatch.setattr(main, "DockerCandidateRunner", ScoringRunner)
+    record = await main.run_task(
+        "Sum_Abs", tmp_path, mode="paper-active", docker_image="fixture", budget=60_000, max_steps=10,
+        max_queries=2, max_rounds=1, protocol={"random_share": 1, "early_stop": 1, "max_iterations": 1},
+    )
+
+    assert record["status"] == "crashed" and not record["solved"] and not main.is_finished(record)
+    assert record["held_out_passed"] == "-" and record["tokens"] == 12
+    program = tmp_path / "Sum_Abs" / "ws" / CANDIDATE_FILE
+    assert program.read_text(encoding="utf-8") == CORRECT_PROGRAM
+    if stage == "selection":
+        assert not held_out_runs
+        assert record["candidate"] is None and "Could not evaluate archived candidate" in record["reason"]
+    else:
+        assert held_out_runs == [program]
+        assert record["candidate"] == CORRECT_PROGRAM
+        expected = {
+            "short-result": "candidate evaluator returned 1 results for 2 inputs",
+            "missing-result": "candidate evaluator did not produce a result file",
+            "invalid-result": "candidate evaluator produced invalid JSON results",
+            "transport": "Could not retrieve held-out results",
+            "launch": "candidate evaluator did not start",
+        }
+        assert expected[stage] in record["reason"]
+
+
+async def test_container_runner_scores_a_crash_in_candidate_code(tmp_path: Path) -> None:
+    program = tmp_path / CANDIDATE_FILE
+    program.write_text("raise ValueError('candidate could not load')\n", encoding="utf-8")
+    runner = DockerCandidateRunner(ShellEnvironment(), tmp_path, str(tmp_path), sys.executable)
+    assert await runner.run(program, "solve", [1, 2]) == [
+        {"ok": False, "error": "ValueError: candidate could not load"},
+    ] * 2
 
 
 class FixtureDocker(DockerEnvironment):

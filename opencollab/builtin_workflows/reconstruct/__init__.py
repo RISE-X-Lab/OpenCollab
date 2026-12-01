@@ -38,6 +38,7 @@ from filelock import AsyncFileLock
 from opencollab._git_config import project_git_configurations
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.exception_notes import add_exception_note
+from opencollab.application.tool_execution import _TOOL_ERROR_PREFIXES, _WRITE_TOOLS, _bash_likely_mutates
 from opencollab.workflows import workflow
 
 from ._coverage import describe
@@ -51,6 +52,7 @@ from ._verification import (
     memorised_inputs,
     outputs_match,
     stage_score,
+    validate_evaluation_results,
 )
 
 # Defaults of the paper's run_active_dio_agent.py.
@@ -274,6 +276,52 @@ def _read_candidate_source(path: Path) -> str:
     except (LookupError, SyntaxError, UnicodeError):
         # The evaluator supplies decoding errors as candidate feedback.
         return ""
+
+
+def _read_candidate_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _coding_write_call(function: dict[str, Any]) -> bool:
+    name = function.get("name")
+    if name in _WRITE_TOOLS:
+        return True
+    if name != "bash":
+        return False
+    try:
+        arguments = json.loads(function.get("arguments") or "{}")
+    except (TypeError, ValueError):
+        return True
+    return isinstance(arguments, dict) and _bash_likely_mutates(arguments)
+
+
+def _coder_handed_off_existing_candidate(session: Any, reply: Any) -> bool:
+    state = getattr(session, "state", None)
+    if getattr(getattr(state, "turn", None), "has_landed_write", False):
+        return True
+    if reply is None or getattr(getattr(state, "phase", None), "value", None) in {"stopped", "error"}:
+        return False
+    messages = getattr(session, "messages", ())
+    write_calls = {
+        call.get("id"): call["function"]["name"] for message in messages if message.get("role") == "assistant"
+        for call in message.get("tool_calls") or ()
+        if _coding_write_call(call.get("function", {}))
+    }
+    for message in reversed(messages):
+        name = write_calls.get(message.get("tool_call_id"))
+        content = message.get("content")
+        if message.get("role") != "tool" or name is None or not isinstance(content, str):
+            continue
+        if content.startswith(_TOOL_ERROR_PREFIXES):
+            return False
+        first_line = content.partition("\n")[0]
+        if name == "bash" and first_line.startswith("Exit code: "):
+            return first_line == "Exit code: 0"
+        return True
+    return True
 
 
 def _project_git_objects(source: Path, destination: Path) -> None:
@@ -970,16 +1018,13 @@ async def _run_reconstruction(ctx: Any, args: dict[str, Any], resources: AsyncEx
             return [f"{task.candidate_file} is missing"]
         async with _open_evaluation_directory(path, program, workspace) as evaluation_path:
             results = await task.evaluate(evaluation_path, deepcopy([inp for inp, _ in examples]))
-            if len(results) != len(examples):
-                raise RuntimeError(
-                    f"candidate evaluator returned {len(results)} results for {len(examples)} inputs"
-                )
+            validate_evaluation_results(results, len(examples))
             out = []
             for (inp, expected), res in zip(examples, results):
                 if not res.get("ok"):
                     out.append(f"{inp!r}: expected {expected!r}, got {res.get('error')}")
-                elif not task.outputs_match(res.get("output"), jsonable(expected)):
-                    out.append(f"{inp!r}: expected {expected!r}, got {res.get('output')!r}")
+                elif not task.outputs_match(res["output"], jsonable(expected)):
+                    out.append(f"{inp!r}: expected {expected!r}, got {res['output']!r}")
             return out
 
     async def request_examples(n: int, round_no: int) -> bool:
@@ -1093,12 +1138,27 @@ async def _run_reconstruction(ctx: Any, args: dict[str, Any], resources: AsyncEx
             function_name=task.function_name,
             next_batch=next_batch,
         )
-        await call_agent(prompt=prompt, label=f"code:{iteration}", tools=list(task.tools))
+        had_candidate = program.is_file()
+        prior_contents = _read_candidate_bytes(program) if had_candidate else None
+        session_count = len(getattr(ctx, "sessions", ()))
+        reply = await call_agent(prompt=prompt, label=f"code:{iteration}", tools=list(task.tools))
         if stop_reason:
             break
-        archive = _archive_candidate(program, candidates_dir, iteration) if program.is_file() else None
+        sessions = getattr(ctx, "sessions", ())
+        coder = sessions[session_count] if len(sessions) > session_count else None
+        candidate_present = program.is_file()
+        handoff = candidate_present and (
+            not had_candidate or _coder_handed_off_existing_candidate(coder, reply)
+        )
+        if candidate_present and not handoff and prior_contents is not None:
+            current_contents = _read_candidate_bytes(program)
+            handoff = current_contents is not None and current_contents != prior_contents
+        archive = _archive_candidate(program, candidates_dir, iteration) if handoff else None
         try:
-            fails = await failures(archive)
+            if candidate_present and not handoff:
+                fails = ["The coding session did not hand off a candidate."]
+            else:
+                fails = await failures(archive)
         except BaseException as error:
             if archive is not None:
                 _remove_candidate_file(archive, "archive", error)

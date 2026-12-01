@@ -94,6 +94,20 @@ def test_candidate_evaluator_must_cover_every_observed_input(
     assert not list((tmp_path / ".oc_candidates").iterdir())
 
 
+@pytest.mark.parametrize("row", [{}, {"ok": "true"}, {"ok": True}, {"ok": True, "output": None}],
+                         ids=["missing-ok", "non-boolean-ok", "missing-output", "null-output"])
+def test_candidate_evaluator_reports_a_real_null_output(tmp_path: Path, row: dict) -> None:
+    async def evaluate(_program, inputs):
+        return [row for _ in inputs]
+
+    task = make_task(tmp_path, oracle=lambda _: None, evaluate=evaluate)
+    ctx = ScriptedContext(tmp_path, programs=["def solve(xs):\n    return None\n"])
+    if "output" in row:
+        assert _run(task, ctx, max_iterations=1, early_stop=1)["promotions"] == 1
+    else:
+        with pytest.raises(RuntimeError, match="candidate evaluator result 1"):
+            _run(task, ctx, max_iterations=1, early_stop=1)
+
 def test_missing_candidate_reports_no_examples_passed(tmp_path: Path) -> None:
     class NoCandidateContext(ScriptedContext):
         async def agent(self, prompt: str, *, schema=None, **kwargs):
