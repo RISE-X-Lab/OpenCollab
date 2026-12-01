@@ -442,7 +442,7 @@ def _path_alias_key(path: str) -> str:
     return unicodedata.normalize("NFC", path).casefold()
 
 
-def _resolve_relative_sidecar(path: Path, workspace: Path) -> Path | None:
+def _resolve_relative_path_in_workspace(path: Path, workspace: Path) -> Path | None:
     active: set[Path] = set()
 
     def resolve(parent: Path, parts: tuple[str, ...]) -> Path | None:
@@ -513,6 +513,12 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
     try:
         source_root = source
         physical_root = source_root.resolve()
+        physical_parent = original.parent.resolve()
+        placement = relative
+        if physical_parent.is_relative_to(physical_root):
+            # Install the archive once so every directory alias reaches it.
+            placement = physical_parent.relative_to(physical_root) / original.name
+        candidate_source = source_root / placement
         dependency_base = directory / ".projected" / "dependencies"
         git_metadata = dependency_base.with_name("gitdirs")
 
@@ -542,7 +548,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
         candidate_siblings: tuple[Path, ...] = ()
         if staged_root == dependency_root:
             try:
-                candidate_siblings = tuple(original.parent.iterdir())
+                candidate_siblings = tuple(candidate_source.parent.iterdir())
             except PermissionError:
                 pass
         for sidecar in candidate_siblings:
@@ -550,7 +556,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                 continue
             try:
                 source_path = physical_root / sidecar.relative_to(source_root)
-                if _resolve_relative_sidecar(source_path, physical_root) is not None:
+                if _resolve_relative_path_in_workspace(source_path, physical_root) is not None:
                     details = sidecar.stat()
                     if stat.S_ISREG(details.st_mode):
                         linked_sidecars[details.st_dev, details.st_ino] = None
@@ -590,10 +596,13 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                     continue
             return False
 
-        def preserve_relative_pointer(sibling: Path, destination: Path, pointer: Path) -> bool:
+        def preserve_relative_pointer(sibling: Path, destination: Path, pointer: Path, is_directory: bool) -> bool:
             cursor = physical_root / sibling.parent.relative_to(source_root)
             if dependency_path(cursor) != destination.parent:
-                return False
+                return (
+                    is_directory
+                    and _resolve_relative_path_in_workspace(cursor / sibling.name, physical_root) is not None
+                )
 
             parents: set[Path] = set()
             references: dict[Path, tuple[Path, bool]] = {}
@@ -649,7 +658,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                         linked_sidecars[identity] = destination
                     else:
                         _materialize_evaluation_file(private_copy, destination)
-                elif sibling.parent == original.parent and sibling.name.startswith(sidecar_prefix):
+                elif sibling.parent == candidate_source.parent and sibling.name.startswith(sidecar_prefix):
                     shutil.copy2(sibling, destination)
                 elif materialize_files or is_tracked(sibling):
                     _materialize_evaluation_file(sibling, destination)
@@ -659,13 +668,14 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                 is_directory = sibling.is_dir()
                 pointer_text = os.readlink(sibling)
                 pointer = Path(pointer_text)
-                if pointer.is_absolute():
-                    target = pointer.resolve() if is_directory else pointer
+                absolute = pointer.is_absolute()
+                if absolute or not preserve_relative_pointer(sibling, destination, pointer, is_directory):
+                    target = sibling.resolve() if is_directory else sibling
                     if is_directory and target.is_relative_to(physical_root):
                         project_target = staged_root / target.relative_to(physical_root)
                         pointer_text = os.path.relpath(project_target, destination.parent)
-                elif not preserve_relative_pointer(sibling, destination, pointer):
-                    pointer_text = os.path.relpath(sibling, destination.parent)
+                    elif not absolute:
+                        pointer_text = os.path.relpath(sibling, destination.parent)
                 destination.symlink_to(pointer_text, target_is_directory=is_directory)
             elif stat.S_ISDIR(mode):
                 if sibling.name != ".git":
@@ -685,7 +695,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                 destination.symlink_to(os.path.relpath(sibling, destination.parent), target_is_directory=True)
 
         materialize_files = tracked is None
-        for part in relative.parts:
+        for part in placement.parts:
             target = source / part
             try:
                 siblings = list(source.iterdir())
@@ -698,7 +708,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                     stage_dependency(sibling, staged / sibling.name, materialize_files=materialize_files)
             source = target
             staged /= part
-            if source != original:
+            if source != candidate_source:
                 staged.mkdir()
         shutil.copy(archive, staged)
         if dependency_references or dependency_directories:

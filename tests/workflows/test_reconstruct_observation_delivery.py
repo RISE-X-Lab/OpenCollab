@@ -220,6 +220,51 @@ if __name__ == "__main__":
     assert len(set(sidecars)) == 2 and all(not sidecar.exists() for sidecar in sidecars)
 
 
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative-directory", "absolute-directory"])
+@pytest.mark.parametrize("fallback", [False, True], ids=["projected-layout", "without-module-alias"])
+def test_reconstruct_stages_one_archived_candidate_through_directory_aliases(
+    tmp_path: Path, monkeypatch, absolute: bool, fallback: bool,
+) -> None:
+    package = tmp_path / "package"
+    package.mkdir()
+    candidate = package / "candidate.py"
+    candidate.write_text("print('editable candidate')\n", encoding="utf-8")
+    state = package / "candidate.state.json"
+    state.write_text('{"runs": 0}', encoding="utf-8")
+    alias = tmp_path / "active"
+    alias.symlink_to(package.resolve() if absolute else f"./{package.name}", target_is_directory=True)
+    candidates = tmp_path / ".oc_candidates"
+    candidates.mkdir()
+    archived = candidates / "iter_001.py"
+    archived.write_text("print('archived candidate')\n", encoding="utf-8")
+    module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
+    if fallback:
+        symlink_to = Path.symlink_to
+
+        def limited_symlink_to(path, destination, **kwargs):
+            if path.name == "copy" and path.parent.name == "workspace":
+                raise OSError(errno.ENOTSUP, "temporary package alias unavailable")
+            return symlink_to(path, destination, **kwargs)
+
+        monkeypatch.setattr(Path, "symlink_to", limited_symlink_to)
+
+    with module._evaluation_directory(archived, alias / candidate.name, tmp_path) as staged:
+        canonical = staged.parents[1] / package.name / candidate.name
+        assert staged.parent.name == alias.name
+        if not absolute:
+            assert os.readlink(staged.parent) == f"./{package.name}"
+        assert canonical.read_text(encoding="utf-8") == archived.read_text(encoding="utf-8")
+        assert staged.samefile(canonical)
+        staged_state = staged.with_suffix(".state.json")
+        assert staged_state.samefile(canonical.with_suffix(".state.json"))
+        assert not staged_state.samefile(state)
+        staged_state.write_text('{"runs": 1}', encoding="utf-8")
+        assert canonical.with_suffix(".state.json").read_text(encoding="utf-8") == '{"runs": 1}'
+
+    assert candidate.read_text(encoding="utf-8") == "print('editable candidate')\n"
+    assert state.read_text(encoding="utf-8") == '{"runs": 0}'
+
+
 @pytest.mark.parametrize("fallback", [False, True], ids=["absolute-link", "module-alias-unavailable"])
 def test_reconstruct_preserves_borrowed_sidecar_alias_equivalence(tmp_path: Path, monkeypatch, fallback: bool) -> None:
     state = tmp_path / "state"
