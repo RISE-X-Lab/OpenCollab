@@ -336,7 +336,7 @@ def test_reconstruct_stages_case_aliases_without_replacing_the_editable_file(tmp
 
 
 @pytest.mark.parametrize("fallback", [False, True], ids=["absolute-link", "module-alias-unavailable"])
-def test_reconstruct_preserves_borrowed_sidecar_alias_equivalence(tmp_path: Path, monkeypatch, fallback: bool) -> None:
+def test_reconstruct_preserves_sidecar_alias_equivalence(tmp_path: Path, monkeypatch, fallback: bool) -> None:
     state = tmp_path / "state"
     state.mkdir()
     target = state / "runs.json"
@@ -362,7 +362,15 @@ def test_reconstruct_preserves_borrowed_sidecar_alias_equivalence(tmp_path: Path
         monkeypatch.setattr(Path, "symlink_to", limited_symlink_to)
 
     with module._evaluation_directory(archive, program, tmp_path) as staged:
-        assert staged.with_suffix(".state.json").samefile(staged.parent / "state" / "alias.json")
+        staged_state = staged.with_suffix(".state.json")
+        staged_alias = staged.parent / "state" / "alias.json"
+        assert staged_state.samefile(staged_alias)
+        if fallback:
+            assert staged_state.readlink() == Path("state/active.json")
+            assert not staged_state.samefile(target)
+            staged_alias.write_text('{"runs": 1}', encoding="utf-8")
+            assert staged_state.read_text(encoding="utf-8") == '{"runs": 1}'
+            assert target.read_text(encoding="utf-8") == '{"runs": 0}'
 
 
 @pytest.mark.parametrize(
