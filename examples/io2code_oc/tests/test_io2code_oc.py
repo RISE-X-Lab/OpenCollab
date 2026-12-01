@@ -415,8 +415,8 @@ value.write_text("99")
     assert (workspace / ".git" / "index").read_bytes() == index
 
 
-@pytest.mark.parametrize("bare", [False, True], ids=["linked-worktree", "bare-origin-worktree"])
-async def test_sdk_evaluation_workspace_copies_linked_git_metadata(tmp_path, monkeypatch, bare):
+@pytest.mark.parametrize("layout", ["worktree", "bare-origin-worktree", "shared-worktree", "shared-checkout"])
+async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, layout):
     def git(root, *args):
         return subprocess.check_output(["git", "--no-optional-locks", "-C", root, *args], text=True).strip()
 
@@ -429,13 +429,25 @@ async def test_sdk_evaluation_workspace_copies_linked_git_metadata(tmp_path, mon
     git(origin, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
         "-c", "commit.gpgsign=false", "commit", "-qm", "Record the initial report")
     git(origin, "-c", "tag.gpgsign=false", "tag", "v1")
-    if bare:
+    donor_admin = None
+    unrelated = None
+    if layout.startswith("shared-"):
+        shared = tmp_path / "shared"
+        git(origin, "clone", "--shared", "-q", ".", str(shared))
+        unrelated_file = tmp_path / "unrelated.txt"
+        unrelated_file.write_text("unreferenced in the shared checkout\n")
+        unrelated = git(origin, "hash-object", "-w", str(unrelated_file))
+        donor_admin = origin / ".git"
+        origin = shared
+    elif layout == "bare-origin-worktree":
         bare_origin = tmp_path / "bare"
         git(origin, "clone", "--bare", "-q", ".", str(bare_origin))
         origin = bare_origin
-    workspace = tmp_path / "linked"
-    git(origin, "worktree", "add", "-q", "--detach", str(workspace))
-    if bare:
+    workspace = origin
+    if layout != "shared-checkout":
+        workspace = tmp_path / "linked"
+        git(origin, "worktree", "add", "-q", "--detach", str(workspace))
+    if layout in {"bare-origin-worktree", "shared-checkout"}:
         git(workspace, "config", "--local", "reports.format", "compact")
     else:
         git(workspace, "config", "extensions.worktreeConfig", "true")
@@ -451,10 +463,12 @@ async def test_sdk_evaluation_workspace_copies_linked_git_metadata(tmp_path, mon
     archive.write_text("print('archived')\n")
 
     marker = workspace / ".git"
-    original_marker = marker.read_bytes()
+    original_marker = marker.read_bytes() if marker.is_file() else None
     source_admin = Path(git(workspace, "rev-parse", "--absolute-git-dir"))
     common = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir"))
     index = (source_admin / "index").read_bytes()
+    alternates = common / "objects" / "info" / "alternates"
+    original_alternates = alternates.read_bytes() if alternates.exists() else None
     commands = (
         ("rev-parse", "HEAD"),
         ("describe", "--tags", "--dirty"),
@@ -467,24 +481,38 @@ async def test_sdk_evaluation_workspace_copies_linked_git_metadata(tmp_path, mon
     guest = tmp_path / "guest"
     guest.mkdir()
     monkeypatch.setattr(evaluation, "DockerEnvironment", FixtureDocker)
+    if donor_admin is not None:
+        monkeypatch.setenv("GIT_DIR", str(donor_admin))
     async with docker_evaluation_workspace(
         workspace, archive, candidate.name, image="fixture", execution_workspace=str(guest),
     ) as (environment, program):
+        if donor_admin is not None:
+            monkeypatch.delenv("GIT_DIR")
         # The Docker guest has no access to the source repository's admin directory.
         hidden = tmp_path / "offline-git"
+        hidden_donor = tmp_path / "offline-donor"
         common.rename(hidden)
         try:
+            if donor_admin is not None:
+                donor_admin.rename(hidden_donor)
             assert Path(git(guest, "rev-parse", "--show-toplevel")).samefile(guest)
             assert [git(guest, *command) for command in commands] == expected
+            if unrelated is not None:
+                guest_common = Path(git(guest, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+                assert not (guest_common / "objects" / "info" / "alternates").exists()
+                assert (await environment.exec_cmd(f"git cat-file -e {shlex.quote(unrelated)}")).returncode != 0
             result = await environment.exec_cmd(shlex.join((sys.executable, program)))
             assert result.returncode == 0 and result.stdout == "archived\n"
             (guest / "notes.txt").write_text("new private revision\n")
             git(guest, "add", "notes.txt")
             assert git(guest, "show", ":notes.txt") == "new private revision"
         finally:
+            if donor_admin is not None and hidden_donor.exists():
+                hidden_donor.rename(donor_admin)
             hidden.rename(common)
-    assert marker.read_bytes() == original_marker
+    assert (marker.read_bytes() if marker.is_file() else None) == original_marker
     assert (source_admin / "index").read_bytes() == index
+    assert (alternates.read_bytes() if alternates.exists() else None) == original_alternates
     assert notes.read_text() == "working\n"
     assert candidate.read_text() == "print('live')\n"
     assert git(workspace, "show", ":notes.txt") == "staged"

@@ -124,6 +124,8 @@ For a checkout with absolute links into its workspace, run the evaluator in a
 private container at that same path. This preserves both the link stored by Git
 and the archived candidate reached through it. A linked Git worktree carries its
 private index and the shared repository data into the evaluation container.
+For a local shared object store, the archive includes the objects used by
+the checkout's references and index.
 Use an image that contains the evaluator's tools and dependencies.
 
 ```python

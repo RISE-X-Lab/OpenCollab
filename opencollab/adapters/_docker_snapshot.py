@@ -6,11 +6,12 @@ import posixpath
 import shlex
 import shutil
 import stat
+import subprocess
 import tarfile
 import tempfile
 import uuid
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager, nullcontext
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -267,11 +268,49 @@ async def _import_workspace_archive(target: DockerEnvironment, archive: _Evaluat
         await _set_docker_workspace_owner(target, container)
 
 
+@contextmanager
+def _worktree_object_pack(gitdir: Path, checkout: Path) -> Iterator[Path | None]:
+    if not (gitdir / "objects" / "info" / "alternates").is_file():
+        yield None
+        return
+    git_path = shutil.which("git")
+    if git_path is None:
+        yield None
+        return
+    git = [git_path, "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", os.fspath(checkout)]
+    env = os.environ.copy()
+    for key in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        env.pop(key, None)
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
+    with tempfile.TemporaryDirectory(prefix="opencollab-evaluation-git-") as directory, tempfile.TemporaryFile() as ids:
+        revisions = subprocess.run(
+            [*git, "rev-list", "--objects", "--no-object-names", "--all", "--reflog",
+             "--indexed-objects", "--single-worktree"],
+            env=env, stdout=ids, stderr=subprocess.PIPE,
+        )
+        if revisions.returncode:
+            # The original object store may be supplied by the evaluation image.
+            yield None
+            return
+        ids.seek(0)
+        subprocess.run(
+            [*git, "pack-objects", "--quiet", os.path.join(directory, "pack")],
+            env=env, check=True, stdin=ids, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        yield Path(directory)
+
+
 def _add_git_admin_directory(
-    archive: tarfile.TarFile, source: Path, name: PurePosixPath, *, common_name: str | None = None,
+    archive: tarfile.TarFile, source: Path, name: PurePosixPath, *,
+    common_name: str | None = None, pack: Path | None = None,
 ) -> None:
+    alternate_pointer = (name / "objects" / "info" / "alternates").as_posix()
+
     def unlocked(entry: tarfile.TarInfo) -> tarfile.TarInfo | None:
-        return None if entry.name.endswith(".lock") else entry
+        return None if entry.name.endswith(".lock") or (pack is not None and entry.name == alternate_pointer) else entry
 
     archive.add(source, arcname=name.as_posix(), recursive=False)
     for entry in source.iterdir():
@@ -293,6 +332,9 @@ def _add_git_admin_directory(
         member = tarfile.TarInfo((name / "commondir").as_posix())
         member.size = len(contents)
         archive.addfile(member, BytesIO(contents))
+    if pack is not None:
+        for path in sorted(pack.iterdir()):
+            archive.add(path, arcname=(name / "objects" / "pack" / path.name).as_posix(), recursive=False)
 
 
 def _add_linked_worktree_metadata(
@@ -314,7 +356,8 @@ def _add_linked_worktree_metadata(
     if not common_pointer.is_file():
         if not any(gitdir.is_relative_to(root) for root in module_roots):
             return False
-        _add_git_admin_directory(archive, gitdir, name)
+        with _worktree_object_pack(gitdir, marker.parent) as pack:
+            _add_git_admin_directory(archive, gitdir, name, pack=pack)
         return True
     # External metadata belongs to the checkout recorded by the Git worktree registration.
     registration = gitdir / "gitdir"
@@ -332,7 +375,8 @@ def _add_linked_worktree_metadata(
     module_roots.update((gitdir / "modules", common / "modules"))
     common_name = f"oc-common-{uuid.uuid4().hex}"
     _add_git_admin_directory(archive, gitdir, name, common_name=common_name)
-    _add_git_admin_directory(archive, common, name / common_name)
+    with _worktree_object_pack(common, marker.parent) as pack:
+        _add_git_admin_directory(archive, common, name / common_name, pack=pack)
     return True
 
 
@@ -367,10 +411,19 @@ def _evaluation_workspace_archive(
                 relative = source.relative_to(workspace).as_posix()
                 if relative == destination or exclude(source):
                     continue
-                if name == ".git" and _add_linked_worktree_metadata(
-                    archive, source, PurePosixPath(relative), module_roots,
-                ):
-                    continue
+                if name == ".git":
+                    git_name = PurePosixPath(relative)
+                    if (
+                        name in folders and not source.is_symlink()
+                        and (source / "objects" / "info" / "alternates").is_file()
+                    ):
+                        with _worktree_object_pack(source, current) as pack:
+                            if pack is not None:
+                                _add_git_admin_directory(archive, source, git_name, pack=pack)
+                                folders.remove(name)
+                                continue
+                    if _add_linked_worktree_metadata(archive, source, git_name, module_roots):
+                        continue
                 archive.add(source, arcname=relative, recursive=False)
         archive.add(program, arcname=destination, recursive=False)
         if add_files is not None:
