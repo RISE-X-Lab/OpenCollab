@@ -135,6 +135,7 @@ class ModelRoute(BaseModel):
     context_window: int | None = Field(default=None, ge=1)
     request_pool: str | None = None
     request_capacity: int | None = Field(default=None, ge=1)
+    fold_startup_system_messages: bool = False
 
     @field_validator("model", "provider", "wire_protocol", mode="before")
     @classmethod
@@ -171,6 +172,12 @@ class ModelRoute(BaseModel):
             raise ValueError("request_pool must be an absolute local directory path")
         if is_anthropic(self.provider) and self.wire_protocol == "responses":
             raise ValueError("Responses wire protocol requires an OpenAI-compatible provider")
+        if self.fold_startup_system_messages and (
+            is_anthropic(self.provider) or self.wire_protocol != "chat_completions"
+        ):
+            raise ValueError(
+                "fold_startup_system_messages requires an OpenAI-compatible Chat Completions route"
+            )
         return self
 
 
@@ -183,6 +190,7 @@ class OpenCollabConfig(BaseModel):
     logical_model: str | None = None
     provider: str = Field(default="openai", min_length=1)
     wire_protocol: str = Field(default="chat_completions", min_length=1)
+    fold_startup_system_messages: bool = False
     api_key: str | None = Field(default=None, repr=False)
     auth_token: str | None = Field(default=None, repr=False)
     base_url: str | None = None

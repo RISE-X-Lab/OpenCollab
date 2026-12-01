@@ -155,7 +155,8 @@ class AuthoredWorkflowBridge:
                        "llm_connect_timeout": "connect_timeout", "llm_first_event_timeout": "first_event_timeout",
                        "llm_stream_idle_timeout": "stream_idle_timeout", "llm_stream_chat": "stream_chat"}
             allowed = {"model", "provider", "api_key", "auth_token", "base_url", "wire_protocol", "context_window",
-                       "provider_error_time_budget", "request_pool", "request_capacity", *aliases}
+                       "provider_error_time_budget", "request_pool", "request_capacity",
+                       "fold_startup_system_messages", *aliases}
             self._llm = LLMClient(**{aliases.get(key, key): value for key, value in self._config.items()
                                     if key in allowed and (value is not None or key == "context_window")})
         return self._llm

@@ -34,6 +34,7 @@ from opencollab.adapters.llm.types import (
     model_capabilities,
     responses_sampling_supported,
 )
+from opencollab.domain.context import ContextLayer
 
 # ``extra_body`` is merged into the OpenAI SDK's request payload after the
 # explicit keyword arguments. Provider-native thinking settings must therefore
@@ -52,6 +53,7 @@ _FRAMEWORK_CONTROLLED_THINKING_FIELDS = frozenset({
     "top_p",
 })
 _OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:o(?:1|3|4)|gpt-5)(?:$|[-.])")
+_CONTEXT_SOURCE_LAYERS = frozenset(layer.value for layer in ContextLayer)
 
 def _validated_thinking_params(
     thinking_params: dict | None,
@@ -133,6 +135,7 @@ def _build_request_kwargs(
     max_output_tokens: int | None = None,
     reasoning_effort: str | None = None,
     keep_reasoning_content: bool | None = None,
+    fold_startup_system_messages: bool = False,
 ) -> dict[str, Any]:
     params = _thinking_request_params(model, thinking, thinking_params)
     reasoning_model = _uses_reasoning_request_fields(model)
@@ -145,7 +148,9 @@ def _build_request_kwargs(
     kwargs: dict[str, Any] = {
         "model": model,
         "messages": _normalize_request_messages(
-            messages, keep_reasoning_content=keep_reasoning_content
+            messages,
+            keep_reasoning_content=keep_reasoning_content,
+            fold_startup_system_messages=fold_startup_system_messages,
         ),
     }
     if sampling_supported:
@@ -188,8 +193,22 @@ _REQUEST_MESSAGE_FIELDS = frozenset({
     "name",
 })
 
+def _has_context_source_provenance(message: dict) -> bool:
+    context = message.get("_ctx")
+    return (
+        isinstance(context, dict)
+        and context.keys() == {"name", "layer", "priority"}
+        and isinstance(context.get("name"), str)
+        and bool(context["name"])
+        and context.get("layer") in _CONTEXT_SOURCE_LAYERS
+        and type(context.get("priority")) is int
+    )
+
 def _normalize_request_messages(
-    messages: list[dict], *, keep_reasoning_content: bool = True
+    messages: list[dict],
+    *,
+    keep_reasoning_content: bool = True,
+    fold_startup_system_messages: bool = False,
 ) -> list[dict]:
     """Make message payloads acceptable to stricter OpenAI-compatible gateways.
 
@@ -210,6 +229,22 @@ def _normalize_request_messages(
         if item.get("role") == "assistant" and item.get("tool_calls") and item.get("content") == "":
             item["content"] = " "
         normalized.append(item)
+    # Combine only framework-authored plain startup fragments on this wire path.
+    leading_system_count = 0
+    for item in normalized:
+        if item.get("role") != "system":
+            break
+        leading_system_count += 1
+    if fold_startup_system_messages and leading_system_count > 1 and all(
+        _has_context_source_provenance(source)
+        and isinstance(source.get("content"), str)
+        and projected.keys() == {"role", "content"}
+        for source, projected in zip(messages[:leading_system_count], normalized[:leading_system_count])
+    ):
+        content = "\n\n".join(
+            item["content"] for item in normalized[:leading_system_count]
+        )
+        return [{"role": "system", "content": content}, *normalized[leading_system_count:]]
     return normalized
 
 async def complete_openai(
@@ -231,6 +266,7 @@ async def complete_openai(
     stream_idle_timeout: float | None = 180.0,
     before_attempt: Callable[[], int | None] | None = None,
     on_attempt_usage: Callable[[Usage], None] | None = None,
+    fold_startup_system_messages: bool = False,
 ) -> LLMResponse:
     """Single-shot completion against an OpenAI-compatible endpoint.
 
@@ -249,6 +285,7 @@ async def complete_openai(
         top_p,
         max_output_tokens,
         reasoning_effort,
+        fold_startup_system_messages=fold_startup_system_messages,
     )
     if stream:
         kwargs.update(_STREAM_REQUEST_FIELDS)

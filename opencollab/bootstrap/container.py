@@ -123,6 +123,7 @@ def _resolve_llm(
         base_url=agent.base_url,
         provider=agent.provider,
         wire_protocol=getattr(agent, "wire_protocol", "chat_completions"),
+        fold_startup_system_messages=getattr(agent, "fold_startup_system_messages", False),
         max_retries=getattr(agent, "llm_max_retries", 3),
         request_timeout=llm_timeout,
         connect_timeout=getattr(agent, "llm_connect_timeout", 30.0),

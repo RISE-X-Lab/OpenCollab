@@ -169,6 +169,7 @@ def build_scheduler(
             request_pool=cfg.get("request_pool"),
             request_capacity=cfg.get("request_capacity"),
             wire_protocol=cfg.get("wire_protocol", "chat_completions"),
+            fold_startup_system_messages=cfg.get("fold_startup_system_messages", False),
             api_key=cfg["api_key"],
             auth_token=cfg.get("auth_token"),
             base_url=cfg["base_url"],
