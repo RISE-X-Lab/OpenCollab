@@ -856,7 +856,10 @@ def test_reconstruct_preserves_the_git_revision_during_evaluation(tmp_path: Path
         revision = git(staged.parent, "rev-parse", "HEAD")
         assert git(staged.parent, "reflog", "-1", "--format=%H", "HEAD") == revision
         assert git(staged.parent, "rev-parse", "ORIG_HEAD") == revision
-        git(workspace, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Release regional inventory")
+        git(
+            workspace, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Release regional inventory",
+        )
         git(workspace, "-c", "tag.gpgsign=false", "tag", "v2")
         git(workspace, "reset", "--soft", "HEAD")
         assert git(workspace, "describe", "--tags").strip() == "v2"
