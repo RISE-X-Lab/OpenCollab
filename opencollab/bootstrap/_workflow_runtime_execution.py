@@ -22,6 +22,7 @@ from opencollab.bootstrap._workflow_runtime_cleanup import (
     _persist_workflow_manifest,
     _positive_cleanup_timeout,
     _quiesce_and_finalize_workflow_context,
+    _session_persistence_errors,
     _sticky_tracer_failure,
 )
 from opencollab.bootstrap._workflow_runtime_manifest import _snapshot_workflow_args
@@ -315,6 +316,11 @@ async def run_workflow(
         "session or workspace teardown exceeded its cleanup deadline"
         if lingering else "final snapshot or environment abort failed"
     )
+    if cleanup_failure is None and not cleanup_succeeded:
+        persistence_error = next(_session_persistence_errors(ctx), None)
+        if persistence_error is not None:
+            cleanup_failure = RuntimeError(f"{cleanup_detail}: {persistence_error}")
+            cleanup_failure.__cause__ = persistence_error
     if cancellation is not None:
         _note_failure(cancellation, "workflow cleanup also failed", cleanup_failure)
         if cleanup_failure is None and not cleanup_succeeded and not startup_cleanup_deferred:

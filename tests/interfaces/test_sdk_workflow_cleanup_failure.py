@@ -31,13 +31,22 @@ def _causes(error):
     return found
 
 
-@pytest.mark.parametrize("fail_checkpoint", [False, True], ids=["saved", "disk-full"])
-@pytest.mark.parametrize("fail_body", [False, True], ids=["body-return", "body-error"])
-async def test_workflow_keeps_the_terminal_checkpoint_error(tmp_path, monkeypatch, fail_checkpoint, fail_body):
+@pytest.mark.parametrize(("fail_checkpoint", "fail_body", "hold_close"), [
+    pytest.param(False, False, False, id="saved"),
+    pytest.param(False, True, False, id="saved-body-error"),
+    pytest.param(True, False, False, id="disk-full"),
+    pytest.param(True, True, False, id="disk-full-body-error"),
+    pytest.param(True, False, True, id="disk-full-close-pending"),
+])
+async def test_workflow_keeps_the_terminal_checkpoint_error(
+    tmp_path, monkeypatch, fail_checkpoint, fail_body, hold_close,
+):
     artifacts = tmp_path / "artifacts"
     failure = OSError(errno.ENOSPC, "terminal snapshot disk full")
     body_error = ValueError("inventory formatting failed")
     save = Session.save
+    close = LLMClient.close
+    closing, release, closed = (asyncio.Event() for _ in range(3))
     failed_paths = []
     requests = []
     agent_results = []
@@ -52,6 +61,16 @@ async def test_workflow_keeps_the_terminal_checkpoint_error(tmp_path, monkeypatc
         requests.append(request)
         return completion_http_response(request, text="Inventory verified.", output_tokens=5)
 
+    async def close_client(client):
+        closing.set()
+        await release.wait()
+        try:
+            await close(client)
+        finally:
+            closed.set()
+
+    if hold_close:
+        monkeypatch.setattr(LLMClient, "close", close_client)
     monkeypatch.setattr(Session, "save", save_snapshot)
     install_sdk_transport(monkeypatch, "openai", respond)
     monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", "")
@@ -59,40 +78,44 @@ async def test_workflow_keeps_the_terminal_checkpoint_error(tmp_path, monkeypatc
     monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
 
     async def flow(ctx, _inputs):
-        result = await ctx.agent_run("Verify inventory.", tools=[])
-        agent_results.append(result)
+        result = await ctx.agent("Verify inventory.", tools=[])
+        session, = ctx.sessions
+        agent_results.append((session.used_tokens, session.persistence_errors))
         if fail_body:
             raise body_error
-        return result.output
+        return result
 
     client = OpenCollab(
         tmp_path, model="offline-verifier", provider="openai", api_key=tmp_path.name,
         base_url="https://fixture.invalid/v1",
         config={"wire_protocol": "chat_completions", "llm_stream_chat": False},
     )
-    run = client.workflow(flow, artifacts=artifacts, budget=20_000)
+    run = client.workflow(flow, artifacts=artifacts, budget=20_000, cleanup_timeout=0.5 if hold_close else 5)
     manifest = artifacts / "workflow.json"
     if fail_checkpoint:
-        with pytest.raises(RunError) as caught:
-            await run
+        try:
+            with pytest.raises(RunError) as caught:
+                await run
+            if hold_close:
+                assert closing.is_set() and not closed.is_set()
+        finally:
+            release.set()
+            if closing.is_set():
+                await asyncio.wait_for(closed.wait(), 5)
         [failed_path] = failed_paths
-        [agent_result] = agent_results
         assert failed_path.parent == artifacts
-        assert agent_result.status == "failed" and agent_result.reason == "session persistence failed"
-        assert len(requests) == 1 and agent_result.tokens == 7
+        assert len(requests) == 1 and agent_results == [(7, (failure,))]
         assert not manifest.exists()
         causes = _causes(caught.value)
         assert failure in causes
         assert (body_error in causes) is fail_body
     else:
         result = await run
-        [agent_result] = agent_results
-        assert agent_result.output == "Inventory verified."
         if fail_body:
             assert result.status == "failed" and result.error is body_error and result.output is None
         else:
             assert result.ok and result.output == "Inventory verified."
-        assert len(requests) == 1 and agent_result.tokens == result.tokens == 7
+        assert len(requests) == 1 and agent_results == [(7, ())] and result.tokens == 7
         assert json.loads(manifest.read_text())["evidence_complete"] is True
 
 

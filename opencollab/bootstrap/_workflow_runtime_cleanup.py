@@ -123,8 +123,12 @@ def _session_environments(ctx: WorkflowContext) -> tuple[Any, ...]:
             environments.append(environment)
     return tuple(environments)
 
+def _session_persistence_errors(ctx: WorkflowContext) -> Iterator[Exception]:
+    for session in ctx.sessions:
+        yield from getattr(session, "persistence_errors", ())
+
 def _session_persistence_succeeded(ctx: WorkflowContext) -> bool:
-    return all(not getattr(session, "persistence_errors", ()) for session in ctx.sessions)
+    return next(_session_persistence_errors(ctx), None) is None
 
 async def _abort_session_environments(ctx: WorkflowContext, *, timeout: float) -> bool:
     for task in set(ctx.pending_cleanup_tasks) - ctx._deferred_candidate_cleanups:
@@ -164,11 +168,7 @@ async def _close_workflow_sessions(ctx: WorkflowContext) -> tuple[bool, list[Bas
     closed = await close_session_resources(_workflow_owned_sessions(ctx), timeout=None, errors=errors)
     deferred = await asyncio.gather(*ctx._deferred_candidate_cleanups, return_exceptions=True)
     errors.extend(result for result in deferred if isinstance(result, BaseException))
-    persistence_errors = [
-        error
-        for session in ctx.sessions
-        for error in getattr(session, "persistence_errors", ())
-    ]
+    persistence_errors = list(_session_persistence_errors(ctx))
     if persistence_errors:
         errors = list({id(error): error for error in (*errors, *persistence_errors)}.values())
     return (
