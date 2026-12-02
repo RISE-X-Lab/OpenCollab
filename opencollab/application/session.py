@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from opencollab.application._session_run_shared import _FILTERED_OUTPUT_REASON, _TRUNCATED_OUTPUT_REASON
 from opencollab.application.async_timeout import await_owned_operation, consume_task_result
-from opencollab.application.autosave import AutoSaveSubscriber
+from opencollab.application.autosave import AutoSaveSubscriber, SaveOperation
 from opencollab.application.event_bus import EventBus
 from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.ports import (
@@ -1307,7 +1307,7 @@ class Session:
             copy.deepcopy(meta),
         )
 
-    def _prepare_auto_save(self) -> Callable[[], None] | None:
+    def _prepare_auto_save(self) -> SaveOperation | None:
         if not self._auto_save_path:
             return None
         path = self._auto_save_path
@@ -1330,7 +1330,7 @@ class Session:
         ) + 1
         return self._auto_save_reserved_sequence
 
-    def _prepare_journal_auto_save(self, path: str) -> Callable[[], None]:
+    def _prepare_journal_auto_save(self, path: str) -> SaveOperation:
         if self._auto_save_conflict is not None:
             raise SnapshotSequenceConflict(self._auto_save_conflict)
         preceding_write_pending = self._auto_save_reserved_sequence > self._auto_save_sequence
@@ -1394,13 +1394,20 @@ class Session:
                 self._auto_save_rewrite_from = None
             self._auto_save_seen_result_hashes = current_seen_hashes
 
-        def write_checkpoint(full_messages: list[dict]) -> bool:
+        def write_checkpoint(full_messages: list[dict]) -> tuple[bool, Exception | None]:
+            publication = _CheckpointPublication(path)
             try:
-                self.store.checkpoint_snapshot(path, full_messages, meta=meta, sequence=sequence)
+                token = _checkpoint_publication.set(publication)
+                try:
+                    self.store.checkpoint_snapshot(path, full_messages, meta=meta, sequence=sequence)
+                finally:
+                    _checkpoint_publication.reset(token)
             except (OSError, SnapshotCapacityError) as checkpoint_error:
                 if replacement_store is None:
                     logger.warning("session checkpoint deferred after durable autosave: %s", checkpoint_error)
-                    return False
+                    return False, None
+                if publication.synced:
+                    return False, checkpoint_error
                 try:
                     saved = replacement_store.append_snapshot_replacement(
                         path,
@@ -1415,10 +1422,10 @@ class Session:
                     raise checkpoint_error from journal_error
                 if not saved:
                     raise
-                return False
-            return True
+                return False, None
+            return True, None
 
-        def persist() -> None:
+        def persist() -> Exception | None:
             if replacement_store is None:
                 self.store.append_snapshot_delta(
                     path,
@@ -1440,7 +1447,7 @@ class Session:
                         if sequence < self._auto_save_sequence:
                             return
                     try:
-                        compacted = write_checkpoint(checkpoint_messages)
+                        compacted, compaction_error = write_checkpoint(checkpoint_messages)
                     except SnapshotSequenceConflict as conflict:
                         if replacement_store is not None:
                             # A later cursor from this stale session still refers to the same old base.
@@ -1452,8 +1459,10 @@ class Session:
                             advance_cursor()
                         if compacted:
                             self._next_auto_save_checkpoint = 1 << sequence.bit_length()
+                    return compaction_error
+            return None
 
-        def persist_incrementally() -> None:
+        def persist_incrementally() -> Exception | None:
             with self._auto_save_lock:
                 preceding_checkpoint_pending = any(
                     pending < sequence for pending in self._auto_save_pending_checkpoints
@@ -1463,9 +1472,8 @@ class Session:
                 # already-running append remains free to finish behind the
                 # newer manual checkpoint and will be skipped on replay.
                 with self._auto_save_checkpoint_lock:
-                    persist()
-            else:
-                persist()
+                    return persist()
+            return persist()
 
         return persist_incrementally
 

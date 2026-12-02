@@ -10,7 +10,9 @@ from typing import Callable
 from opencollab.application.ports import EventPublisherPort
 from opencollab.domain.events import SessionRuntimeEvent as SessionEvent
 
-SaveOperation = Callable[[], None]
+# A returned diagnostic belongs to an already durable save. A raised error
+# means the save has not been confirmed.
+SaveOperation = Callable[[], Exception | None]
 PrepareSave = Callable[[], SaveOperation | None]
 
 SAVE_TRIGGERS = frozenset(
@@ -19,16 +21,16 @@ SAVE_TRIGGERS = frozenset(
 
 logger = logging.getLogger(__name__)
 
-def _run_save(operation: SaveOperation) -> Exception | None:
+def _run_save(operation: SaveOperation) -> tuple[bool, Exception | None]:
     try:
-        operation()
+        diagnostic = operation()
     except BaseException as exc:
         if isinstance(exc, Exception):
-            return exc
+            return False, exc
         error = RuntimeError(f"auto-save raised {type(exc).__name__}: {exc}")
         error.__cause__ = exc
-        return error
-    return None
+        return False, error
+    return True, diagnostic if isinstance(diagnostic, Exception) else None
 
 class AutoSaveSubscriber(EventPublisherPort):
     """Persist consistent snapshots through one owned background worker.
@@ -147,6 +149,7 @@ class AutoSaveSubscriber(EventPublisherPort):
                     admission.result()
                 operation = self._save if self._prepare is None else self._prepare()
             except Exception as exc:
+                saved = False
                 error = exc
             else:
                 if operation is None:
@@ -155,12 +158,13 @@ class AutoSaveSubscriber(EventPublisherPort):
                 loop = asyncio.get_running_loop()
                 write = loop.run_in_executor(None, copy_context().run, _run_save, operation)
                 cancelled = await self._wait_owned(write) or cancelled
-                error = write.result()
+                saved, error = write.result()
             if error is not None:
-                if waiting:
-                    latest_failure = error
                 self._record_failure(error)
-                continue
+                if not saved:
+                    if waiting:
+                        latest_failure = error
+                    continue
             for result in waiting:
                 if not result.done():
                     result.set_result(True)

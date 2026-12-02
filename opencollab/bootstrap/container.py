@@ -22,7 +22,7 @@ from opencollab.adapters.llm.retry import RetryTimeBudget, is_retryable_error
 from opencollab.adapters.skills.file_skill_store import FileSkillStore
 from opencollab.adapters.skills.null_skill_store import NullSkillStore
 from opencollab.adapters.storage import SessionStore
-from opencollab.application.autosave import AutoSaveSubscriber
+from opencollab.application.autosave import AutoSaveSubscriber, PrepareSave
 from opencollab.application.compaction_summary import ReadTimeSummarizer
 from opencollab.application.event_bus import EventBus
 from opencollab.application.exception_notes import add_exception_note
@@ -437,9 +437,7 @@ def build_session_runtime(
     provider_retry_budget: Any | None = None,
     store: SessionStorePort | None = None,
     auto_save_callback: Callable[[], None] | None = None,
-    auto_save_prepare_callback: Callable[
-        [], Callable[[], None] | None
-    ] | None = None,
+    auto_save_prepare_callback: PrepareSave | None = None,
     aid: int = -1,
     seed_user_messages: list[dict[str, Any]] | None = None,
     seed_system_messages: list[dict[str, Any]] | None = None,
