@@ -65,7 +65,7 @@ async def test_weave_solver_respects_the_remaining_wall_time(tmp_path, monkeypat
                 "expected_output": "INVENTORY CHECK PASSED",
             }],
             "config": {
-                "wall_seconds": wall_seconds, "minimum_session_seconds": 2.5, "cleanup_seconds": 0.25,
+                "wall_seconds": wall_seconds, "minimum_session_seconds": 2.5,
                 "main_wall_time_reserve": wall_seconds if stage == "repair" else 0,
             },
         },
@@ -74,6 +74,7 @@ async def test_weave_solver_respects_the_remaining_wall_time(tmp_path, monkeypat
     )
     details = result.output
     assert result.ok
+    assert result.metrics["cleanup_quiesced"]
     if wall_seconds == 1:
         assert request_records == ["start"]
         assert result.tokens == 0
