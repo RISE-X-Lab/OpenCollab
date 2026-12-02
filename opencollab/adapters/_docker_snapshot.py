@@ -18,7 +18,7 @@ from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
-from opencollab._git_config import project_git_configurations
+from opencollab._git_config import _evaluation_git_environment, project_git_configurations
 from opencollab.adapters._candidate_physical import _initialized_submodule_paths
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters._env_local import LocalEnvironment
@@ -294,14 +294,7 @@ def _evaluation_git() -> tuple[list[str], dict[str, str]] | None:
     git_path = shutil.which("git")
     if git_path is None:
         return None
-    env = os.environ.copy()
-    for key in (
-        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    ):
-        env.pop(key, None)
-    env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
-    return [git_path, "--no-optional-locks", "-c", "core.fsmonitor=false"], env
+    return [git_path, "--no-optional-locks", "-c", "core.fsmonitor=false"], _evaluation_git_environment()
 
 
 def _evaluation_index_paths(

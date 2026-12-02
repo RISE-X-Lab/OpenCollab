@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import py_compile
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -1408,6 +1409,77 @@ async def test_reconstruct_evaluation_isolates_sparse_checkout(tmp_path: Path, l
         assert sparse_view(workspace) == expanded
     if linked:
         assert git(repository, "sparse-checkout", "list").strip() == "spare"
+
+
+@pytest.mark.parametrize("layout", ["checkout", "split-worktree", "nested-submodule"])
+def test_reconstruct_refreshes_private_sparse_checkout_stats(tmp_path, monkeypatch, layout) -> None:
+    repository = make_repo(tmp_path / "repository")
+    (repository / ".gitattributes").write_text("hidden/filtered.txt filter=fixture\nhidden/unset.txt -filter\n")
+    for name, content in (
+        ("visible/value.txt", "17"), ("hidden/clean.txt", "31"), ("hidden/edited.txt", "41"),
+        ("hidden/filtered.txt", "61"), ("hidden/unset.txt", "71"),
+    ):
+        path = repository / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(content)
+    git(repository, "add", ".")
+    git(repository, "commit", "-qm", "Record rates")
+    workspace = checkout = repository
+    shared_index = None
+    if layout == "split-worktree":
+        workspace = checkout = tmp_path / "linked"
+        git(repository, "worktree", "add", "--detach", str(checkout))
+        git(checkout, "update-index", "--split-index")
+        shared_index = checkout / git(checkout, "rev-parse", "--shared-index-path").strip()
+    elif layout == "nested-submodule":
+        workspace = make_repo(tmp_path / "parent")
+        git(workspace, "-c", "protocol.file.allow=always", "submodule", "add", str(repository), "nested")
+        checkout = workspace / "nested"
+    index = Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
+    edited = checkout / "hidden/edited.txt"
+    os.utime(edited, (1000, 1000))
+    visible = checkout / "visible/value.txt"
+    visible.write_text("18")
+    git(checkout, "add", "visible/value.txt")
+    git(checkout, "update-index", "--refresh")
+    visible.write_text("17")
+    before = edited.stat()
+    edited.write_text("51")
+    os.utime(edited, ns=(before.st_atime_ns, before.st_mtime_ns))
+    original_index = index.read_bytes()
+    if shared_index is not None:
+        os.utime(shared_index, (1000, 1000))
+        shared_before = shared_index.stat()
+
+    log = tmp_path / "git-programs.log"
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    for name, body in (("fsmonitor", ""), ("clean", "cat\n"), ("post-index-change", "")):
+        program = hooks / name
+        program.write_text(f"#!/bin/sh\nprintf '%s\\n' {name} >> {shlex.quote(str(log))}\n" + body)
+        program.chmod(0o755)
+    git(checkout, "config", "filter.fixture.clean", shlex.quote(str(hooks / "clean")))
+    git(checkout, "config", "core.hooksPath", str(hooks))
+    git(checkout, "config", "core.fsmonitor", str(hooks / "fsmonitor"))
+    monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "0")
+    archive = tmp_path / "archive.py"
+    archive.write_text(SOURCE)
+    module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
+    with module._evaluation_directory(archive, workspace / "candidate.py", workspace) as candidate:
+        staged = candidate.parent / checkout.relative_to(workspace)
+        assert not log.exists()
+        assert git(staged, "show", ":visible/value.txt").strip() == "18"
+        git(staged, "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
+            "sparse-checkout", "set", "--cone", "visible")
+        assert (staged / "visible/value.txt").read_text() == "17"
+        assert not (staged / "hidden/clean.txt").exists()
+        assert not (staged / "hidden/unset.txt").exists()
+        assert (staged / "hidden/edited.txt").read_text() == "51"
+    assert index.read_bytes() == original_index
+    assert (checkout / "hidden/clean.txt").read_text() == "31"
+    assert edited.read_text() == "51"
+    if shared_index is not None:
+        assert shared_index.stat().st_mtime_ns == shared_before.st_mtime_ns
 
 
 @pytest.mark.parametrize("linked", [False, True], ids=["ordinary", "linked"])

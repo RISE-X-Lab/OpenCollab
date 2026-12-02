@@ -34,7 +34,7 @@ from typing import Any, Awaitable, Callable, Sequence
 
 from filelock import AsyncFileLock
 
-from opencollab._git_config import project_git_configurations
+from opencollab._git_config import _evaluation_git_environment, _evaluation_git_refresh, project_git_configurations
 from opencollab._path_spelling import _directory_entry, _path_alias_key
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.exception_notes import add_exception_note
@@ -416,7 +416,7 @@ def _project_worktree_gitdir(gitdir: Path, source: Path, staged: Path, projected
     project_git_configurations(admins, source, str(staged.resolve()))
 
 
-def _stage_evaluation_git(source: Path, destination: Path, metadata: Path) -> bool:
+def _stage_evaluation_git(source: Path, destination: Path, metadata: Path) -> Path | None:
     prefix = b"gitdir: "
     is_directory = source.is_dir()
     try:
@@ -424,23 +424,23 @@ def _stage_evaluation_git(source: Path, destination: Path, metadata: Path) -> bo
             gitdir = source.resolve()
         else:
             if not source.is_file():
-                return False
+                return None
             contents = source.read_bytes()
             if not contents.startswith(prefix):
-                return False
+                return None
             pointer = os.fsdecode(contents[len(prefix):].rstrip(b"\r\n"))
             if not pointer:
-                return False
+                return None
             gitdir = (source.parent / pointer).resolve()
     except (OSError, RuntimeError, ValueError):
-        return False
+        return None
     head = gitdir / "HEAD"
     if not (head.is_file() or head.is_symlink()):
-        return False
+        return None
     staged = destination.parent
     if is_directory and not source.is_symlink():
         _project_worktree_gitdir(gitdir, source.parent, staged, destination)
-        return True
+        return destination
     metadata.mkdir(parents=True, exist_ok=True)
     projected = Path(mkdtemp(dir=metadata.resolve(), prefix="gitdir-"))
     _project_worktree_gitdir(gitdir, source.parent, staged, projected)
@@ -449,7 +449,7 @@ def _stage_evaluation_git(source: Path, destination: Path, metadata: Path) -> bo
         destination.symlink_to(relative, target_is_directory=True)
     else:
         destination.write_bytes(prefix + os.fsencode(relative) + b"\n")
-    return True
+    return projected
 
 
 _EVALUATION_PREFIX = "_oc_evaluate_"
@@ -493,17 +493,30 @@ def _link_evaluation_file(source: Path, destination: Path) -> None:
         shutil.copy2(source, destination)
 
 
-def _tracked_workspace_files(workspace: Path) -> set[str] | None:
-    if not (workspace / ".git").exists():
-        return set()
+def _tracked_workspace_files(gitdir: Path, staged: Path, source: Path) -> set[str] | None:
     try:
         names = subprocess.check_output(
-            ["git", "--no-optional-locks", "ls-files", "--cached", "-z"],
-            cwd=workspace, stderr=subprocess.DEVNULL,
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+             "--git-dir", str(gitdir), "--work-tree", str(staged), "ls-files", "--cached", "-z"],
+            cwd=staged, env=_evaluation_git_environment(), stderr=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    return {os.fspath(workspace / os.fsdecode(name)) for name in names.split(b"\x00") if name}
+    return {os.fspath(source / os.fsdecode(name)) for name in names.split(b"\x00") if name}
+
+
+def _refresh_evaluation_index(worktree: Path, gitdir: Path) -> None:
+    if not (gitdir / "index").is_file():
+        return
+    env = _evaluation_git_environment()
+    env.update(GIT_OPTIONAL_LOCKS="1", GIT_ALLOW_PROTOCOL="")
+    try:
+        subprocess.run(
+            _evaluation_git_refresh(str(gitdir), str(worktree), os.devnull),
+            cwd=worktree, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    except OSError:
+        pass
 
 
 def _relative_to_physical_workspace(path: Path, workspace: Path) -> Path | None:
@@ -675,7 +688,24 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                         linked_sidecars.add((details.st_dev, details.st_ino))
             except (OSError, RuntimeError):
                 continue
-        tracked = None if parent != workspace or staged == module_path.parent else _tracked_workspace_files(source_root)
+        worktrees: dict[Path, Path] = {}
+
+        def stage_git(marker: Path, destination: Path) -> bool:
+            if destination.parent in worktrees:
+                return True
+            gitdir = _stage_evaluation_git(marker, destination, git_metadata)
+            if gitdir is None:
+                return False
+            worktrees[destination.parent] = gitdir
+            return True
+
+        tracked = None
+        if parent == workspace and staged != module_path.parent:
+            marker = _directory_entry(source_root / ".git", source_entries)
+            if not marker.exists():
+                tracked = set()
+            elif marker.name == ".git" and stage_git(marker, staged_root / ".git"):
+                tracked = _tracked_workspace_files(worktrees[staged_root], staged_root, source_root)
         tracked_files = tracked or set()
         tracked_aliases: dict[str, list[Path]] = {}
         for name in tracked_files:
@@ -764,7 +794,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             except FileNotFoundError:
                 return
             mode = details.st_mode
-            if sibling.name == ".git" and _stage_evaluation_git(sibling, destination, git_metadata):
+            if sibling.name == ".git" and stage_git(sibling, destination):
                 return
             if stat.S_ISREG(mode):
                 identity = details.st_dev, details.st_ino
@@ -869,6 +899,8 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                         alias.parent.mkdir(parents=True, exist_ok=True)
                         pointer = os.path.relpath(target, start=alias_parent)
                         alias.symlink_to(pointer, target_is_directory=is_directory)
+        for worktree, gitdir in worktrees.items():
+            _refresh_evaluation_index(worktree, gitdir)
         directory.chmod((parent.stat().st_mode & 0o777) | 0o700)
         yield parent / visible.relative_to(directory.parent) / relative
     except BaseException as exc:

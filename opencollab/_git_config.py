@@ -7,6 +7,27 @@ from pathlib import Path
 from tempfile import mkdtemp
 
 _LOCATION_CONDITIONS = {"gitdir", "gitdir/i", "worktree", "worktree/i"}
+_GIT_LOCATION_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
+
+def _evaluation_git_environment() -> dict[str, str]:
+    env = os.environ.copy()
+    for key in _GIT_LOCATION_ENV:
+        env.pop(key, None)
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
+    return env
+
+
+def _evaluation_git_refresh(gitdir: str, worktree: str, devnull: str) -> tuple[str, ...]:
+    return (
+        "git", "--git-dir", gitdir, "--work-tree", worktree,
+        "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={devnull}",
+        "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all", "--no-renames",
+        "--", ":(attr:!filter)**", ":(attr:-filter)**",
+    )
 
 
 def _quote(value: str) -> str:
