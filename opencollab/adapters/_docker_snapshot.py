@@ -391,12 +391,19 @@ def _worktree_object_pack(
     base, env = command
     git = [*base, "-C", os.fspath(checkout)]
     with tempfile.TemporaryDirectory(prefix="opencollab-evaluation-git-") as directory, tempfile.TemporaryFile() as ids:
-        revisions = subprocess.run(
-            [*git, "rev-list", "--objects", "--no-object-names", "--all", "--reflog",
-             "--indexed-objects", "--single-worktree", "--stdin"],
-            input=_worktree_root_objects(git, env, gitdir), env=env, stdout=ids, stderr=subprocess.PIPE,
-        )
-        if revisions.returncode:
+        roots = _worktree_root_objects(git, env, gitdir)
+        for missing_options in ((), ("--missing=allow-promisor",)):
+            if missing_options:
+                ids.seek(0)
+                ids.truncate()
+            revisions = subprocess.run(
+                [*git, "rev-list", "--objects", "--no-object-names", "--all", "--reflog",
+                 "--indexed-objects", "--single-worktree", *missing_options, "--stdin"],
+                input=roots, env=env, stdout=ids, stderr=subprocess.PIPE,
+            )
+            if not revisions.returncode:
+                break
+        else:
             # The original object store may be supplied by the evaluation image.
             yield None
             return
@@ -405,6 +412,9 @@ def _worktree_object_pack(
             [*git, "pack-objects", "--quiet", os.path.join(directory, "pack")],
             env=env, check=True, stdin=ids, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
+        if missing_options:
+            for packfile in Path(directory).glob("*.pack"):
+                packfile.with_suffix(".promisor").touch()
         yield Path(directory)
 
 

@@ -966,6 +966,70 @@ async def test_sdk_evaluation_workspace_carries_git_data(tmp_path, monkeypatch, 
     assert git(workspace, "show", ":notes.txt") == "staged"
 
 
+@pytest.mark.parametrize("linked", [False, True], ids=["checkout", "linked-worktree"])
+async def test_sdk_evaluation_workspace_carries_partial_clone_objects(tmp_path, monkeypatch, linked) -> None:
+    from tests.support.worktree_delivery_support import git, make_repo
+
+    source = make_repo(tmp_path / "project")
+    for name, value in (("visible/rate.txt", "17"), ("hidden/rate.txt", "31")):
+        path = source / name
+        path.parent.mkdir()
+        path.write_text(value)
+    git(source, "add", ".")
+    git(source, "-c", "commit.gpgsign=false", "commit", "-qm", "Record rates")
+    git(source, "-c", "tag.gpgsign=false", "tag", "v1")
+    head = git(source, "rev-parse", "HEAD").strip()
+    off_cone = git(source, "rev-parse", "HEAD:hidden/rate.txt").strip()
+    origin = tmp_path / "origin.git"
+    reference = tmp_path / "partial reference"
+    workspace = tmp_path / "checkout"
+    git(source, "clone", "--bare", "-q", ".", str(origin))
+    git(origin, "config", "uploadpack.allowFilter", "true")
+    git(source, "clone", "--no-local", "--no-checkout", "--filter=blob:none", "-q", origin.as_uri(), str(reference))
+    git(source, "clone", "--no-local", "--sparse", "--filter=blob:none", "--reference", str(reference),
+        "-q", origin.as_uri(), str(workspace))
+    git(workspace, "sparse-checkout", "set", "--cone", "--sparse-index", "visible")
+    if linked:
+        linked_workspace = tmp_path / "linked checkout"
+        git(workspace, "worktree", "add", "-q", "--detach", "--no-checkout", str(linked_workspace), "HEAD")
+        git(linked_workspace, "sparse-checkout", "set", "--cone", "--sparse-index", "visible")
+        git(linked_workspace, "reset", "--hard", "HEAD")
+        workspace = linked_workspace
+    monkeypatch.setenv("GIT_NO_LAZY_FETCH", "1")
+    assert git(workspace, "describe", "--tags", "--dirty").strip() == "v1"
+    missing = ("rev-list", "--objects", "--no-object-names", "--all", "--missing=print")
+    assert f"?{off_cone}" in git(workspace, *missing).splitlines()
+    common = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+    alternate = common / "objects/info/alternates"
+    original_pointer = alternate.read_bytes()
+    candidate = tmp_path / "archived.py"
+    candidate.write_text('from pathlib import Path\nprint(Path("visible/rate.txt").read_text())\n')
+    guest = tmp_path / "evaluation"
+    guest.mkdir()
+    monkeypatch.setattr(evaluation, "DockerEnvironment", FixtureDocker)
+    async with docker_evaluation_workspace(
+        workspace, candidate, "candidate.py", image="fixture", execution_workspace=str(guest),
+    ) as (environment, path):
+        offline_reference = reference.rename(tmp_path / "offline reference")
+        offline_origin = origin.rename(tmp_path / "offline origin")
+        try:
+            assert git(guest, "describe", "--tags", "--dirty").strip() == "v1"
+            present = git(
+                guest, "rev-list", "--objects", "--no-object-names", "--all", "--missing=allow-promisor",
+            ).splitlines()
+            assert head in present and off_cone not in present
+            assert f"?{off_cone}" in git(guest, *missing).splitlines()
+            assert not list((guest / ".git").rglob("alternates"))
+            result = await environment.exec_cmd(shlex.join((sys.executable, path)))
+            assert result.returncode == 0 and result.stdout.strip() == "17"
+            assert not (guest / "hidden").exists()
+        finally:
+            offline_origin.rename(origin)
+            offline_reference.rename(reference)
+    assert alternate.read_bytes() == original_pointer
+    assert f"?{off_cone}" in git(workspace, *missing).splitlines()
+
+
 async def test_cancelled_evaluation_waits_for_archive_writer(tmp_path, monkeypatch) -> None:
     workspace = tmp_path / "checkout"
     workspace.mkdir()

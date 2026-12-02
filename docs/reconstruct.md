@@ -141,8 +141,9 @@ An initialized Git submodule can serve as the workspace and carries its own
 repository metadata. When Git metadata is relocated, location conditions retain
 their source checkout decisions. Included files in the archive use their copied
 paths.
-For a local shared object store, the archive includes the objects used by
-the checkout's references and index.
+For a local shared object store, the archive includes the locally available
+objects used by the checkout's references and index. Partial clones retain
+their Git metadata for objects promised by their remotes.
 Use an image that contains the evaluator's tools and dependencies.
 
 ```python
