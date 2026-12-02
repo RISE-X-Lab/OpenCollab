@@ -126,6 +126,7 @@ async def _finalize_session(
     *,
     timeout: float,
     cleanup_environment: Callable[[], Awaitable[bool]] | None,
+    errors: list[BaseException],
 ) -> bool:
     quiesced = await _wait_session_tasks(session, timeout)
     if not quiesced and getattr(session, "_autosave_acquisition", None) is not None:
@@ -133,13 +134,13 @@ async def _finalize_session(
     persistence_ready = False
     try:
         save_owner = session.enqueue_auto_save()
-    except Exception:
-        save_owner = None
+    except Exception as exc:
+        errors.append(exc)
     else:
         persistence_ready = session.auto_save_path is None or save_owner is not None
     persistence_quiesced = await _wait_session_tasks(session, timeout)
     cleanup_quiesced = cleanup_environment is None or await cleanup_environment()
-    llm_quiesced = await close_session_resources((session,), timeout=timeout)
+    llm_quiesced = await close_session_resources((session,), timeout=timeout, errors=errors)
     if quiesced and persistence_quiesced and cleanup_quiesced and llm_quiesced:
         finish = getattr(session, "_finish_run_control", None)
         if finish is not None:
@@ -235,6 +236,7 @@ async def run_agent(
         session.runner._defer_run_control_cleanup(True)
     owner = asyncio.create_task(_run_session(session, prompt))
     finalization_task: asyncio.Task[bool] | None = None
+    finalization_errors: list[BaseException] = []
     finalization_succeeded = False
     finalization_attempts = 0
     max_finalization_attempts = 2
@@ -255,11 +257,32 @@ async def run_agent(
         if environment_cleaned and run_control is not None:
             session.runner._defer_run_control_cleanup(False)
 
+    def lifecycle_failure(
+        message: str,
+        *,
+        primary: BaseException | None = None,
+        abort_failure: BaseException | None = None,
+    ) -> AgentRuntimeLifecycleError:
+        failure = AgentRuntimeLifecycleError(message)
+        environment_error = environment_cleanup_failure or abort_failure
+        diagnostics = {id(error): error for error in (*finalization_errors, *session.persistence_errors)}
+        cause = primary or environment_error or next(iter(diagnostics.values()), None)
+        failure.__cause__ = cause
+        if primary is not None:
+            _note_environment_failure(primary, environment_error)
+        for error in diagnostics.values():
+            if error is not cause and error is not environment_error:
+                add_exception_note(
+                    primary or failure, f"agent session cleanup also failed: {type(error).__name__}: {error}",
+                )
+        return failure
+
     def record_finalization_result(task: asyncio.Task[bool]) -> bool:
         nonlocal finalization_task, finalization_succeeded
         try:
             succeeded = task.result()
-        except BaseException:
+        except BaseException as exc:
+            finalization_errors.append(exc)
             succeeded = False
         if succeeded:
             finalization_succeeded = True
@@ -275,11 +298,13 @@ async def run_agent(
             if finalization_attempts >= max_finalization_attempts:
                 return False
             finalization_attempts += 1
+            finalization_errors.clear()
             finalization_task = asyncio.create_task(
                 _finalize_session(
                     session,
                     timeout=cleanup_timeout_seconds,
                     cleanup_environment=cleanup_owned_environment if cleanup_environment else None,
+                    errors=finalization_errors,
                 )
             )
         task = finalization_task
@@ -363,9 +388,10 @@ async def run_agent(
                 propagate_cancellation=True
             )
             if abort_failure is not None or not terminated or not finalized:
-                raise AgentRuntimeLifecycleError(
-                    "timed-out agent did not reach a quiescent terminal state"
-                ) from (environment_cleanup_failure or abort_failure)
+                raise lifecycle_failure(
+                    "timed-out agent did not reach a quiescent terminal state",
+                    abort_failure=abort_failure,
+                )
             return _result(
                 session,
                 output=_completed_session_output_before(session, deadline),
@@ -380,10 +406,7 @@ async def run_agent(
             finalized = await finalize_with_retry()
             finish_environment_observation()
             if not finalized:
-                _note_environment_failure(exc, environment_cleanup_failure)
-                raise AgentRuntimeLifecycleError(
-                    "failed agent cleanup or persistence did not quiesce"
-                ) from exc
+                raise lifecycle_failure("failed agent cleanup or persistence did not quiesce", primary=exc)
             return _result(
                 session,
                 output=None,
@@ -395,9 +418,7 @@ async def run_agent(
         finalized = await finalize_with_retry()
         finish_environment_observation()
         if not finalized:
-            raise AgentRuntimeLifecycleError(
-                "agent cleanup or persistence did not quiesce"
-            ) from environment_cleanup_failure
+            raise lifecycle_failure("agent cleanup or persistence did not quiesce")
         return _result(
             session,
             output=output,
@@ -411,10 +432,11 @@ async def run_agent(
             propagate_cancellation=False
         )
         if abort_failure is not None or not terminated or not finalized:
-            _note_environment_failure(cancellation, environment_cleanup_failure or abort_failure)
-            raise AgentRuntimeLifecycleError(
-                "cancelled agent did not reach a quiescent terminal state"
-            ) from cancellation
+            raise lifecycle_failure(
+                "cancelled agent did not reach a quiescent terminal state",
+                primary=cancellation,
+                abort_failure=abort_failure,
+            )
         raise
     except Exception:
         if not owner.done():

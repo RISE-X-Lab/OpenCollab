@@ -10,8 +10,19 @@ import pytest
 
 from opencollab import OpenCollab, RunControl, RunError
 from opencollab.adapters import _env_local
-from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
+from tests.support.provider_sdk_http import (
+    completion_http_response,
+    http_response,
+    install_sdk_transport,
+    provider_http,
+)
 from tests.support.session_characterization_test_support import FakeTool
+
+
+def _causes(error):
+    while error is not None:
+        yield error
+        error = error.__cause__
 
 
 @pytest.mark.parametrize("outcome", ["retry", "permanent"])
@@ -120,11 +131,7 @@ async def test_run_control_waits_for_owned_environment_cleanup(tmp_path, monkeyp
             message = "quiescent terminal state" if interrupted else "cleanup or persistence"
             with pytest.raises(RunError, match=message) as failure:
                 await asyncio.wait_for(asyncio.shield(task), 10)
-            error = failure.value
-            chain = []
-            while error is not None:
-                chain.append(error)
-                error = error.__cause__
+            chain = list(_causes(failure.value))
             if ending == "caller":
                 cancellation = chain[-1]
                 assert isinstance(cancellation, asyncio.CancelledError)
@@ -152,3 +159,91 @@ async def test_run_control_waits_for_owned_environment_cleanup(tmp_path, monkeyp
             scoped.setattr(_env_local, "unlink_regular_file_durable_at", unlink)
             for environment in environments:
                 await environment.cleanup()
+
+
+@pytest.mark.parametrize("ending", ["completed", "deadline", "caller", "provider-error"])
+@pytest.mark.parametrize("close_fails", [False, True], ids=["closed", "close-error"])
+async def test_agent_preserves_provider_close_failure(tmp_path, monkeypatch, ending, close_fails):
+    artifacts = tmp_path / "artifacts"
+    io_failure = OSError(errno.EIO, "model transport close I/O failed")
+    transport = provider_http("openai").MockTransport
+    original_close = transport.aclose
+    requests, closes, events, cancellations = [], [], [], []
+    provider_started = asyncio.Event()
+
+    async def respond(request):
+        requests.append(json.loads(request.content)["model"])
+        provider_started.set()
+        if ending in {"deadline", "caller"}:
+            await asyncio.Future()
+        if ending == "provider-error":
+            return http_response(request, 503, json={"error": {"message": "fixture provider unavailable"}})
+        return completion_http_response(request, text="Inventory verified.", output_tokens=5)
+
+    async def close_native(owner):
+        await original_close(owner)
+        closes.append(owner)
+        if close_fails:
+            raise io_failure
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    monkeypatch.setattr(transport, "aclose", close_native)
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", "")
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    app = OpenCollab(
+        tmp_path, provider="openai", model="gpt-4o", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+    stop_message = "stop processing inventory"
+
+    async def run():
+        try:
+            return await app.agent(
+                "Verify inventory.", tools=[], budget=20_000, artifacts=artifacts, trace=False,
+                timeout=1 if ending == "deadline" else None, cleanup_timeout=2,
+                run_control=RunControl(on_event=lambda event: events.append(event.type)),
+            )
+        except asyncio.CancelledError as error:
+            cancellations.append(error.args)
+            raise
+
+    task = asyncio.create_task(run())
+    try:
+        if ending == "caller":
+            await asyncio.wait_for(provider_started.wait(), 5)
+            task.cancel(stop_message)
+        if close_fails:
+            with pytest.raises(RunError) as caught:
+                await asyncio.wait_for(asyncio.shield(task), 8)
+            chain = list(_causes(caught.value))
+            if ending in {"caller", "provider-error"}:
+                primary = chain[-1]
+                if ending == "caller":
+                    assert isinstance(primary, asyncio.CancelledError) and primary.args == (stop_message,)
+                else:
+                    assert primary.status_code == 503
+                assert any(str(io_failure) in note for note in getattr(primary, "__notes__", ()))
+            else:
+                assert chain[-1] is io_failure
+        elif ending == "caller":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), 8)
+            assert cancellations == [(stop_message,)]
+        else:
+            result = await asyncio.wait_for(asyncio.shield(task), 8)
+            if ending == "completed":
+                assert (result.status, result.output, result.tokens) == ("completed", "Inventory verified.", 7)
+            elif ending == "deadline":
+                assert (result.status, result.reason, result.tokens) == ("stopped", "timeout", 0)
+            else:
+                assert result.status == "failed" and result.error.status_code == 503
+        assert requests == ["gpt-4o"] and len(closes) == 1
+        assert events.count("cleanup_completed") == (0 if close_fails else 1)
+        snapshot = app.read_session_snapshot(artifacts / "agent.json")
+        assert snapshot["session_state"]["used_tokens"] == (7 if ending == "completed" else 0)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
