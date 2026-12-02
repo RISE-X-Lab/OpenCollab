@@ -131,7 +131,8 @@ def _session_persistence_succeeded(ctx: WorkflowContext) -> bool:
     return next(_session_persistence_errors(ctx), None) is None
 
 async def _abort_session_environments(ctx: WorkflowContext, *, timeout: float) -> bool:
-    for task in set(ctx.pending_cleanup_tasks) - ctx._deferred_candidate_cleanups:
+    release_tasks = ctx._deferred_candidate_cleanups | ctx._task_slot_release_tasks
+    for task in set(ctx.pending_cleanup_tasks) - release_tasks:
         task.cancel()
     if not getattr(ctx, "_cleanup_environment", True):
         return True

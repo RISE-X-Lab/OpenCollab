@@ -221,6 +221,7 @@ class WorkflowContext(
             _TaskConcurrencyPermit | None
         ] = contextvars.ContextVar("workflow_task_concurrency_permit", default=None)
         self._pending_cleanup_tasks: set[asyncio.Task[Any]] = set()
+        self._task_slot_release_tasks: set[asyncio.Task[Any]] = set()
         self._workspace_release_lock = asyncio.Lock()
         self._workflow_imports: ExitStack | None = None
         self._workflow_body_task: asyncio.Task[Any] | None = None
@@ -510,9 +511,9 @@ class WorkflowContext(
             | self._deferred_candidate_cleanups
             | subscriber_tasks
         )
-        # A unit's deferred cleanup may release a resource its peer worker needs.
+        # A collection can be among the workers a slot release waits for.
         if self._active_collection_budget.get() is None:
-            owned |= self._active_collection_calls.keys()
+            owned |= self._active_collection_calls.keys() | self._task_slot_release_tasks
         return tuple(
             task
             for task in owned

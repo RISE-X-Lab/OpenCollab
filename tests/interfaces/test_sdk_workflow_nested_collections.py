@@ -11,6 +11,7 @@ from opencollab.adapters.candidate_workspace import EnvCandidateWorkspace
 from opencollab.adapters.env import LocalEnvironment
 from opencollab.adapters.llm.types import LLMResponse, Usage
 from opencollab.tools import builtin_tools
+from tests.support.provider_sdk_http import completion_http_response, install_sdk_transport
 from tests.support.worktree_delivery_support import make_repo
 
 
@@ -309,6 +310,92 @@ async def test_collection_worker_can_wait_for_pending_cleanup(tmp_path, kind):
     )
     assert result.status == "completed", result.reason
     assert result.output == [["ready"]]
+
+
+@pytest.mark.parametrize("stop", ["complete", "cancel"])
+async def test_workflow_owns_detached_nested_worker_on_one_slot(tmp_path, monkeypatch, stop):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    summary = workspace / "summary.txt"
+    cleanup_receipt = workspace / "writer-stopped.txt"
+    artifacts = tmp_path / "artifacts"
+    worker_started = asyncio.Event()
+    coordinator_returned = asyncio.Event()
+    collections = []
+    requests = []
+
+    async def respond(request):
+        requests.append(json.loads(request.content)["model"])
+        return completion_http_response(request, text="Inventory summary is ready.", output_tokens=5)
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+
+    async def flow(ctx, _inputs):
+        async def publish():
+            worker_started.set()
+            try:
+                await coordinator_returned.wait()
+                if stop == "cancel":
+                    await asyncio.Future()
+                await asyncio.wait_for(ctx.wait_for_pending_cleanup(), timeout=1)
+                answer = await ctx.agent("Write one inventory summary.", tools=[])
+                summary.write_text(answer + "\n", encoding="utf-8")
+                return answer
+            finally:
+                cleanup_receipt.write_text("writer stopped\n", encoding="utf-8")
+
+        async def optional_metadata():
+            await worker_started.wait()
+            return (workspace / "optional.json").read_text(encoding="utf-8")
+
+        async def coordinate():
+            nested = asyncio.create_task(ctx.parallel([publish]))
+            collections.append(nested)
+            try:
+                return await asyncio.gather(nested, optional_metadata())
+            except FileNotFoundError:
+                return "optional metadata missing"
+
+        result = await ctx.parallel([coordinate])
+        coordinator_returned.set()
+        return result
+
+    app = OpenCollab(
+        workspace, model="offline-model", provider="openai", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+    running = asyncio.create_task(app.workflow(
+        flow, budget=20_000, task_concurrency=1, concurrency=1, timeout=10,
+        cleanup_timeout=2, trace=False, artifacts=artifacts,
+    ))
+    try:
+        await asyncio.wait_for(coordinator_returned.wait(), timeout=5)
+        nested, = collections
+        if stop == "cancel":
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(running), timeout=8)
+            assert nested.cancelled() and requests == []
+        else:
+            result = await asyncio.wait_for(running, timeout=8)
+            assert result.ok and result.output == ["optional metadata missing"]
+            assert requests == ["offline-model"] and result.tokens == 7
+            assert summary.read_text() == "Inventory summary is ready.\n"
+            assert await nested == ["Inventory summary is ready."]
+            manifest = json.loads((artifacts / "workflow.json").read_text())
+            assert manifest["evidence_complete"] is True and manifest["tokens_spent"] == 7
+        assert cleanup_receipt.read_text() == "writer stopped\n"
+    finally:
+        if not running.done():
+            running.cancel()
+        for collection in collections:
+            if not collection.done():
+                collection.cancel()
+        await asyncio.gather(running, *collections, return_exceptions=True)
 
 
 @pytest.mark.parametrize("stop", ["caller", "deadline"])

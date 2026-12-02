@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from opencollab.application.async_timeout import await_owned_operation
+from opencollab.application.async_timeout import await_owned_operation, consume_task_result
 
 Thunk = Callable[[], Awaitable[Any]]
 
@@ -171,7 +171,9 @@ class WorkflowCollectionsMixin:
                 release_task = asyncio.create_task(
                     self._release_task_slot_after_borrowers(state)
                 )
-                self._track_pending_cleanup(release_task)
+                self._task_slot_release_tasks.add(release_task)
+                release_task.add_done_callback(self._task_slot_release_tasks.discard)
+                release_task.add_done_callback(consume_task_result)
             else:
                 self._task_semaphore.release()
 
@@ -261,7 +263,8 @@ class WorkflowCollectionsMixin:
                     task.add_done_callback(observe_worker_cancellation)
 
             if extra_count == 0:
-                await worker()
+                with self._own_workflow_call(collection=True):
+                    await worker()
             else:
                 # Borrow the parent slot in a child task so another worker's
                 # cancellation can interrupt it before its operation finishes.
