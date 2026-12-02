@@ -608,12 +608,18 @@ def _parse_stream(
         ]
     reasoning = "\n".join(text for text in (_reasoning_text(item) for item in state.output_items) if text) or None
     answer_parts: list[str] = []
+    has_unphased_answer = False
     commentary_parts: list[str] = []
     tool_calls: list[dict[str, Any]] = []
     for item in state.output_items:
         if item["type"] == "message":
-            parts = commentary_parts if item.get("phase") == "commentary" else answer_parts
-            parts.append(_output_text(item))
+            phase, text = item.get("phase"), _output_text(item)
+            if phase == "commentary":
+                commentary_parts.append(text)
+            else:
+                answer_parts.append(text)
+                if phase != "final_answer" and text.strip():
+                    has_unphased_answer = True
         elif item["type"] == "function_call":
             tool_calls.append(
                 {
@@ -659,8 +665,12 @@ def _parse_stream(
         finish_reason == "max_tokens" and forced_text_tool is None and not tool_calls
         and not (content or "").strip() and bool(commentary.strip())
     )
+    content_phase = None
     if content_from_commentary:
         content = commentary
+        content_phase = "commentary"
+    elif content and content.strip() and not has_unphased_answer:
+        content_phase = "final_answer"
     content, content_from_reasoning = rescue_empty_turn(content, tool_calls, reasoning)
     if not content and not tool_calls and finish_reason != "max_tokens":
         raise ResponsesEmptyOutputError("response.completed contained no message or function call")
@@ -672,6 +682,7 @@ def _parse_stream(
         reasoning=reasoning,
         content_from_reasoning=content_from_reasoning,
         content_from_commentary=content_from_commentary,
+        content_phase=content_phase,
         provider_items=state.output_items,
         provider_model=actual_model,
     )

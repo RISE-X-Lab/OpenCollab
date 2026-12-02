@@ -99,6 +99,7 @@ class LLMResponse:
     transport_timing: dict[str, Any] | None = None
     content_from_reasoning: bool = False
     content_from_commentary: bool = False
+    content_phase: str | None = None
 
 def to_plain_data(value: Any) -> Any:
     """Convert SDK model objects into JSON-compatible Python values."""

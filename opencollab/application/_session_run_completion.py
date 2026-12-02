@@ -1316,7 +1316,10 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         # Keep interrupted calls out of the transcript and later tool execution.
         if response.finish_reason in _INCOMPLETE_RESPONSE_REASONS:
             if has_content:
-                self.state.append_message({"role": "assistant", "content": response.content})
+                partial_msg = {"role": "assistant", "content": response.content}
+                if (phase := getattr(response, "content_phase", None)) is not None:
+                    partial_msg["phase"] = phase
+                self.state.append_message(partial_msg)
             return
         # An empty-stop turn (no content, no tool calls) would append a bare
         # ``{"role": "assistant"}`` message that some providers reject on the
