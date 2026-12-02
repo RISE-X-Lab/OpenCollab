@@ -16,6 +16,7 @@ from opencollab.adapters.env import LocalEnvironment
 from opencollab.adapters.llm.client import LLMClient
 from opencollab.adapters.tools.fs import FileReadTool, FileWriteTool
 from opencollab.application._anthropic_history import _anthropic_history_input, _remember_anthropic_history
+from opencollab.application.ports import SnapshotSequenceConflict
 from opencollab.application.session import SessionBusyError
 from opencollab.application.session_snapshot import _restore_anthropic_history
 from opencollab.application.shaping import AutoCompactShaper, PerToolResultBudgetShaper, ToolOutputClearShaper
@@ -1012,7 +1013,6 @@ async def test_first_native_autosave_preserves_a_compacted_peer(
     (tmp_path / "source.txt").write_text("file evidence\n", encoding="utf-8")
     path = tmp_path / "peer-checkpoint.json"
     first_request, reply_to_first = asyncio.Event(), asyncio.Event()
-    second_request, reply_to_second = asyncio.Event(), asyncio.Event()
     fallback_started, release_fallback = threading.Event(), threading.Event()
     peer = _BoundThinkingProvider(reads=1, thinking=False)
 
@@ -1021,9 +1021,6 @@ async def test_first_native_autosave_preserves_a_compacted_peer(
         if len(peer.requests) == 1:
             first_request.set()
             await reply_to_first.wait()
-        elif len(peer.requests) == 2:
-            second_request.set()
-            await reply_to_second.wait()
         return response
 
     install_sdk_transport(monkeypatch, "anthropic", provider)
@@ -1070,19 +1067,28 @@ async def test_first_native_autosave_preserves_a_compacted_peer(
                 legacy_writer.setattr(writer.store, "try_autosave_lock", lambda *args, **kwargs: lambda: None)
                 writer.save(str(path))
             published = OpenCollab.read_session_snapshot(path)
+            published_base = path.read_bytes()
             release_fallback.set()
             reply_to_first.set()
-            await asyncio.wait_for(second_request.wait(), 10)
-            await asyncio.gather(*stale._auto_save_subscriber.pending_tasks)
-            assert OpenCollab.read_session_snapshot(path) == published
+            with pytest.raises(RuntimeError, match="completed tool step could not be persisted") as failure:
+                await asyncio.wait_for(running, 10)
+            conflict = failure.value.__cause__
+            assert isinstance(conflict, SnapshotSequenceConflict)
+            operation = "replacement" if peer_publishes_during_fallback else "checkpoint"
+            assert str(conflict).startswith(f"refusing {operation} sequence {published['_autosave_sequence']}")
+            assert "conflicts with persisted" in str(conflict)
+            if peer_publishes_during_fallback:
+                assert isinstance(conflict.__context__, OSError)
+                assert str(conflict.__context__) == "controlled failure before checkpoint publication"
+            assert len(peer.requests) == 1
+            assert stale.used_tokens == 140
             assert any("file evidence" in row["content"] for row in stale.messages if row["role"] == "tool")
-
-            reply_to_second.set()
-            assert await running == "done"
-            assert stale.messages[-1]["content"] == "done"
             assert OpenCollab.read_session_snapshot(path) == published
+            assert path.read_bytes() == published_base
+            assert (tmp_path / "source.txt").read_text() == "file evidence\n"
             error, = stale.persistence_errors
-            assert "conflicts with persisted" in str(error)
+            assert isinstance(error, SnapshotSequenceConflict)
+            assert str(error) == str(conflict)
             assert path.with_suffix(".json.journal").read_bytes() == b""
 
             writer.messages.append({"role": "assistant", "content": "peer continued"})
@@ -1093,7 +1099,6 @@ async def test_first_native_autosave_preserves_a_compacted_peer(
         finally:
             release_fallback.set()
             reply_to_first.set()
-            reply_to_second.set()
             if running is not None:
                 await asyncio.gather(running, return_exceptions=True)
             if stale is not None:
@@ -1200,9 +1205,12 @@ async def test_legacy_journal_persists_native_rewrites_before_checkpoint(
     monkeypatch, tmp_path, caplog, base_sequence, failed_write, expected_writes,
 ):
     monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
-    path = str(tmp_path / "session.json")
+    snapshot_path = tmp_path / "session.json"
+    path = str(snapshot_path)
+    journal = snapshot_path.with_suffix(".json.journal")
     backend = storage_module.SessionStore()
     writes = []
+    failed_append_snapshots = []
     sequence = base_sequence + 1
     write_error = OSError(f"controlled {failed_write} failure")
 
@@ -1218,6 +1226,10 @@ async def test_legacy_journal_persists_native_rewrites_before_checkpoint(
                 writes.append("append")
                 assert delta["replace_from"] == 0
                 if failed_write == "append":
+                    failed_append_snapshots.append((
+                        snapshot_path.read_bytes(), journal.read_bytes(),
+                        OpenCollab.read_session_snapshot(path),
+                    ))
                     raise write_error
             backend.append_snapshot_delta(path, **delta)
 
@@ -1233,7 +1245,7 @@ async def test_legacy_journal_persists_native_rewrites_before_checkpoint(
 
     async def provider(request):
         response = peer(request)
-        if len(peer.requests) == 2:
+        if failed_write != "append" and len(peer.requests) == 2:
             held_request.set()
             await resume.wait()
         return response
@@ -1249,17 +1261,37 @@ async def test_legacy_journal_persists_native_rewrites_before_checkpoint(
         try:
             for _ in range(base_sequence):
                 session.save(path)
+            if failed_write == "append":
+                original = snapshot_path.read_bytes(), journal.read_bytes(), OpenCollab.read_session_snapshot(path)
             session.messages = [*session.messages, {"role": "user", "content": "Read source.txt before answering"}]
             running = asyncio.create_task(session.run_loop())
-            await asyncio.wait_for(held_request.wait(), 5)
-            await asyncio.gather(*session._auto_save_subscriber.pending_tasks)
+            if failed_write == "append":
+                with pytest.raises(RuntimeError, match="completed tool step could not be persisted") as failure:
+                    await asyncio.wait_for(running, 5)
+                assert failure.value.__cause__ is write_error
+                assert failed_append_snapshots == [original]
+                assert len(peer.requests) == 1
+            else:
+                await asyncio.wait_for(held_request.wait(), 5)
+                await asyncio.gather(*session._auto_save_subscriber.pending_tasks)
 
             restored = load_session(path, **options)
             saved = store.load_snapshot(path, session.agent.system_prompt)
             if failed_write == "append":
-                assert saved["_autosave_sequence"] == base_sequence
-                assert restored.state.anthropic_history is None
-                assert len(restored.messages) == 1
+                _, _, original_snapshot = original
+                assert original_snapshot["_autosave_sequence"] == base_sequence
+                assert len(original_snapshot["messages"]) == 1
+                assert original_snapshot["session_state"]["used_tokens"] == 0
+                assert saved["_autosave_sequence"] > sequence
+                assert saved["session_state"]["used_tokens"] == restored.used_tokens == session.used_tokens == 140
+                ledger = [json.loads(line) for line in (tmp_path / "usage.jsonl").read_text().splitlines()]
+                assert [row["usage"]["total_tokens"] for row in ledger] == [restored.used_tokens]
+                assert saved["session_state"]["phase"] == "error"
+                assert restored.state.anthropic_history is not None
+                assert restored.messages == session.messages
+                results = [row for row in restored.messages if row["role"] == "tool"]
+                assert len(results) == 1 and "file evidence" in results[0]["content"]
+                assert (tmp_path / "source.txt").read_text() == "file evidence\n" * 100
             else:
                 assert saved["_autosave_sequence"] == sequence
                 assert restored.state.anthropic_history is not None
@@ -1270,8 +1302,9 @@ async def test_legacy_journal_persists_native_rewrites_before_checkpoint(
                 assert "session checkpoint deferred after durable autosave" in caplog.text
             assert session.persistence_errors == ((write_error,) if failed_write == "append" else ())
 
-            resume.set()
-            assert await running == "done"
+            if failed_write != "append":
+                resume.set()
+                assert await running == "done"
         finally:
             resume.set()
             if running is not None:
