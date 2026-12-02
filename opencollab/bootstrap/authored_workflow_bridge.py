@@ -123,6 +123,7 @@ class AuthoredWorkflowBridge:
                  remaining_budget: Callable[[], int | None] | None = None,
                  on_usage: Callable[[int], None] | None = None,
                  team_budget_exhausted: Callable[[], bool] | None = None,
+                 team_budget_remaining: Callable[[], int | None] | None = None,
                  cancel_requested: Callable[[], bool] | None = None) -> None:
         relative = posixpath.relpath(artifacts, environment.workspace)
         if relative == ".." or relative.startswith("../") or posixpath.isabs(relative):
@@ -139,6 +140,7 @@ class AuthoredWorkflowBridge:
         self._remaining_budget = remaining_budget
         self._on_usage = on_usage
         self._team_budget_exhausted = team_budget_exhausted
+        self._team_budget_remaining = team_budget_remaining
         self._cancel_requested = cancel_requested
         self._tasks: dict[str, asyncio.Task] = {}
         self._handles: dict[str, int] = {}
@@ -177,10 +179,9 @@ class AuthoredWorkflowBridge:
         if configured is None:
             configured = self._config.get("max_output_tokens", DEFAULT_MAX_TOKENS_PER_STEP)
         remaining = None if self._budget is None else self._budget - self.tokens
-        if self._remaining_budget is not None:
-            parent_remaining = self._remaining_budget()
-            if parent_remaining is not None:
-                remaining = parent_remaining if remaining is None else min(remaining, parent_remaining)
+        for remaining_budget in (self._remaining_budget, self._team_budget_remaining):
+            if remaining_budget is not None and (available := remaining_budget()) is not None:
+                remaining = available if remaining is None else min(remaining, available)
         if remaining is None:
             return configured
         model = self._model()

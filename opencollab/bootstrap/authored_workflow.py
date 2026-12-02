@@ -309,6 +309,7 @@ class AuthoredWorkflowTool(Tool):
             remaining_budget=lambda: self._remaining_child_budget(child),
             on_usage=lambda tokens: self._account_usage(child, tokens, reported=False),
             team_budget_exhausted=parent.runner._team_budget_exhausted,
+            team_budget_remaining=parent.runner._team_budget_remaining,
             cancel_requested=lambda: child.stop_requested or parent.runner._run_cancellation_requested(),
             allow_unisolated_shell=self._allow_unisolated_shell
             and not getattr(shell, "require_process_isolation", False),
