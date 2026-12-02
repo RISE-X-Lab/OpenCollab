@@ -248,11 +248,22 @@ def _settle_programmatic_workflow_manifest(
         return exc
     return None
 
-def _finalize_programmatic_workflow_manifest(artifacts: Path | None) -> None:
-    _verify_artifact_claim(artifacts)
-    failure = _settle_programmatic_workflow_manifest(artifacts, cleanup_succeeded=True)
-    if failure is not None:
-        raise ProgrammaticLifecycleError("workflow manifest finalization failed") from failure
+def _preserve_workflow_failure(error: BaseException, earlier: BaseException | None) -> None:
+    if earlier is not None:
+        error.__context__ = earlier
+        add_exception_note(error, f"workflow execution also failed: {type(earlier).__name__}: {earlier}")
+
+def _finalize_programmatic_workflow_manifest(
+    artifacts: Path | None, *, earlier: BaseException | None = None,
+) -> None:
+    try:
+        _verify_artifact_claim(artifacts)
+        failure = _settle_programmatic_workflow_manifest(artifacts, cleanup_succeeded=True)
+        if failure is not None:
+            raise ProgrammaticLifecycleError("workflow manifest finalization failed") from failure
+    except ProgrammaticLifecycleError as error:
+        _preserve_workflow_failure(error, earlier)
+        raise
 
 def _require_agent_evidence(
     result: AgentRuntimeResult,
@@ -535,16 +546,11 @@ async def run_workflow(
         cleanup_failure = await _environment_hook_failure(resolved_environment, "cleanup", timeout=cleanup_timeout)
         if cleanup_failure is None:
             if details is not None and details.evidence_complete:
-                _finalize_programmatic_workflow_manifest(artifacts)
+                _finalize_programmatic_workflow_manifest(artifacts, earlier=failed_error)
             return
         manifest_failure = _settle_programmatic_workflow_manifest(artifacts, cleanup_succeeded=False)
         failure = ProgrammaticLifecycleError("workflow-owned environment cleanup failed")
-        if failed_error is not None:
-            failure.__context__ = failed_error
-            add_exception_note(
-                failure,
-                f"workflow execution also failed: {type(failed_error).__name__}: {failed_error}",
-            )
+        _preserve_workflow_failure(failure, failed_error)
         if manifest_failure is not None:
             add_exception_note(
                 failure,
@@ -621,7 +627,7 @@ async def run_workflow(
         details = stopped_error.result
         environment_deferred = details is not None and details.environment_cleanup_deferred
         if owned_environment and not environment_deferred:
-            _finalize_programmatic_workflow_manifest(artifacts)
+            _finalize_programmatic_workflow_manifest(artifacts, earlier=stopped_error)
         else:
             _verify_artifact_claim(artifacts)
         metrics = _workflow_metrics(

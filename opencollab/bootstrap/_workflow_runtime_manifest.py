@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
+from pathlib import Path
 from typing import Any, Literal
 
-from opencollab.adapters.storage import SessionStore
+from opencollab.adapters.safe_files import _fsync_directory, read_regular_text
+from opencollab.adapters.storage import MAX_SESSION_SNAPSHOT_BYTES, SessionStore
 from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.ports import TracePort, _checkpoint_publication, _CheckpointPublication
 from opencollab.application.workflow import WorkflowContext
@@ -58,6 +61,39 @@ def _workflow_manifest_payload(
         ),
     }
 
+def _retain_unconfirmed_workflow_manifest(filename: str, manifest: dict[str, Any], failure: BaseException) -> None:
+    path = Path(filename)
+    retained = path.with_name(f".{path.name}.unconfirmed-{uuid.uuid4().hex}")
+    try:
+        published = json.loads(read_regular_text(path, max_bytes=MAX_SESSION_SNAPSHOT_BYTES))
+        if published != manifest:
+            raise OSError("workflow manifest changed before it could be set aside")
+        os.replace(path, retained)
+        add_exception_note(failure, f"unconfirmed workflow manifest retained at {retained}")
+        _fsync_directory(path.parent)
+    except BaseException as retain_error:
+        add_exception_note(
+            failure,
+            f"could not set aside the unconfirmed workflow manifest: {type(retain_error).__name__}: {retain_error}",
+        )
+
+def _restore_incomplete_workflow_manifest(
+    store: SessionStore, filename: str, manifest: dict[str, Any], failure: BaseException,
+) -> None:
+    restoration = _CheckpointPublication(filename)
+    token = _checkpoint_publication.set(restoration)
+    try:
+        store.save_manifest(filename, {**manifest, "evidence_complete": False})
+    except BaseException as restore_error:
+        add_exception_note(
+            failure,
+            f"incomplete workflow manifest restoration failed: {type(restore_error).__name__}: {restore_error}",
+        )
+        if not restoration.visible:
+            _retain_unconfirmed_workflow_manifest(filename, manifest, failure)
+    finally:
+        _checkpoint_publication.reset(token)
+
 def _save_workflow_manifest(path: str | os.PathLike[str], manifest: dict[str, Any]) -> None:
     store = SessionStore()
     filename = os.fspath(path)
@@ -71,13 +107,7 @@ def _save_workflow_manifest(path: str | os.PathLike[str], manifest: dict[str, An
     except BaseException as failure:
         if publication.visible:
             # Directory sync can fail after the complete manifest becomes visible.
-            try:
-                store.save_manifest(filename, {**manifest, "evidence_complete": False})
-            except BaseException as restore_error:
-                add_exception_note(
-                    failure,
-                    f"incomplete workflow manifest restoration failed: {type(restore_error).__name__}: {restore_error}",
-                )
+            _restore_incomplete_workflow_manifest(store, filename, manifest, failure)
         raise
     finally:
         _checkpoint_publication.reset(token)

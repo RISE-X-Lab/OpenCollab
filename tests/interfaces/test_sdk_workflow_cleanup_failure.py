@@ -348,10 +348,18 @@ async def test_workflow_cleanup_preserves_outcome_and_errors(tmp_path, monkeypat
                 await environment.cleanup()
 
 
-@pytest.mark.parametrize("fault", ["none", "before-rename", "directory-sync", "both-syncs"])
+@pytest.mark.parametrize("fault, outcome", [
+    pytest.param("none", "completed", id="normal"),
+    pytest.param("before-rename", "completed", id="before-rename"),
+    pytest.param("directory-sync", "completed", id="directory-sync"),
+    pytest.param("both-syncs", "completed", id="both-syncs"),
+    pytest.param("before-restoration-rename", "completed", id="before-restoration-rename"),
+    pytest.param("directory-sync", "failed", id="body-then-directory-sync"),
+    pytest.param("directory-sync", "stopped", id="deadline-then-directory-sync"),
+])
 @pytest.mark.parametrize("owned", [False, True], ids=["caller-environment", "owned-environment"])
 async def test_workflow_evidence_agrees_with_final_manifest_publication(
-    tmp_path, monkeypatch, fault, owned,
+    tmp_path, monkeypatch, fault, outcome, owned,
 ):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -359,12 +367,15 @@ async def test_workflow_evidence_agrees_with_final_manifest_publication(
     manifest = artifacts / "workflow.json"
     publish_error = OSError(errno.EIO, "manifest metadata write interrupted")
     restore_error = OSError(errno.EIO, "incomplete manifest directory sync interrupted")
+    restore_space = OSError(errno.ENOSPC, "incomplete manifest publication unavailable")
+    body_error = ArithmeticError("inventory subtotal does not reconcile")
     observed, calls = [], []
     sync = safe_files._fsync_directory
     replace = safe_files.os.replace
 
     def sync_directory(path):
-        if fault in {"directory-sync", "both-syncs"} and path == artifacts and manifest.is_file():
+        sync_fault = fault in {"directory-sync", "both-syncs", "before-restoration-rename"}
+        if sync_fault and path == artifacts and manifest.is_file():
             checkpoint = json.loads(manifest.read_text())
             if checkpoint["evidence_complete"] and not observed:
                 observed.append(checkpoint)
@@ -374,11 +385,13 @@ async def test_workflow_evidence_agrees_with_final_manifest_publication(
         sync(path)
 
     def replace_file(source, destination, **kwargs):
-        if fault == "before-rename" and Path(destination) == manifest:
+        if Path(destination) == manifest and fault in {"before-rename", "before-restoration-rename"}:
             checkpoint = json.loads(Path(source).read_text())
-            if checkpoint["evidence_complete"]:
+            if fault == "before-rename" and checkpoint["evidence_complete"]:
                 observed.append(checkpoint)
                 raise publish_error
+            if fault == "before-restoration-rename" and observed and not checkpoint["evidence_complete"]:
+                raise restore_space
         return replace(source, destination, **kwargs)
 
     def respond(request):
@@ -402,9 +415,16 @@ async def test_workflow_evidence_agrees_with_final_manifest_publication(
     async def flow(ctx, _):
         subtotal = await ctx.agent("Verify the inventory subtotal.", tools=[])
         (workspace / "subtotal.txt").write_text(subtotal + "\n")
+        if outcome == "failed":
+            raise body_error
+        if outcome == "stopped":
+            await asyncio.Future()
         return subtotal
 
-    task = client.workflow(flow, artifacts=artifacts, trace=False, run_id="subtotal", budget=20_000, timeout=8)
+    task = client.workflow(
+        flow, artifacts=artifacts, trace=False, run_id="subtotal", budget=20_000,
+        timeout=2 if outcome == "stopped" else 8,
+    )
     try:
         if fault == "none":
             result = await task
@@ -413,9 +433,19 @@ async def test_workflow_evidence_agrees_with_final_manifest_publication(
         else:
             with pytest.raises(RunError) as error:
                 await task
-            assert publish_error in _causes(error.value)
+            causes = _causes(error.value)
+            if owned or outcome == "completed":
+                assert publish_error in causes
+            else:
+                assert any(str(publish_error) in note for exc in causes for note in getattr(exc, "__notes__", ()))
+            assert (body_error in causes) is (outcome == "failed")
+            if outcome == "stopped":
+                expected = WorkflowDeadlineExceeded if owned else asyncio.CancelledError
+                assert any(isinstance(exc, expected) and "deadline expired" in str(exc) for exc in causes)
             if fault == "both-syncs":
                 assert any(str(restore_error) in note for note in publish_error.__notes__)
+            if fault == "before-restoration-rename":
+                assert any(str(restore_space) in note for note in publish_error.__notes__)
             assert len(observed) == 1 and observed[0]["tokens_spent"] == 7
     finally:
         if environment is not None:
@@ -423,8 +453,20 @@ async def test_workflow_evidence_agrees_with_final_manifest_publication(
     saved = json.loads(manifest.read_text()) if manifest.exists() else None
     assert calls == ["fixture-model"]
     assert (workspace / "subtotal.txt").read_text() == "Verified inventory subtotal 42.\n"
-    if fault == "before-rename" and not owned:
+    if fault == "before-restoration-rename":
+        retained, = artifacts.glob(".workflow.json.unconfirmed-*")
+        assert json.loads(retained.read_text()) == observed[0]
+        assert any(str(retained) in note for note in publish_error.__notes__)
+        assert saved is None
+    elif fault == "before-rename" and not owned:
         assert saved is None
     else:
         assert saved["run_id"] == "subtotal" and saved["tokens_spent"] == 7
         assert saved["evidence_complete"] is (fault == "none")
+        expected = {
+            "completed": (None, None),
+            "failed": ("workflow_exception", "ArithmeticError"),
+            "stopped": ("timeout", "CancelledError"),
+        }[outcome]
+        assert saved["status"] == outcome
+        assert (saved["reason"], saved["failure_type"]) == expected
