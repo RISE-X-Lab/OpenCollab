@@ -12,6 +12,7 @@ import pytest
 from opencollab import OpenCollab, RunError
 from opencollab.adapters import _env_local
 from opencollab.adapters.llm.client import LLMClient
+from opencollab.application.session import Session
 from opencollab.bootstrap._workflow_runtime_session import WorkflowSessionFactory
 from opencollab.bootstrap.workflow_runtime import WorkflowDeadlineExceeded
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
@@ -28,6 +29,71 @@ def _causes(error):
         found.append(candidate)
         pending.extend((candidate.__cause__, candidate.__context__))
     return found
+
+
+@pytest.mark.parametrize("fail_checkpoint", [False, True], ids=["saved", "disk-full"])
+@pytest.mark.parametrize("fail_body", [False, True], ids=["body-return", "body-error"])
+async def test_workflow_keeps_the_terminal_checkpoint_error(tmp_path, monkeypatch, fail_checkpoint, fail_body):
+    artifacts = tmp_path / "artifacts"
+    failure = OSError(errno.ENOSPC, "terminal snapshot disk full")
+    body_error = ValueError("inventory formatting failed")
+    save = Session.save
+    failed_paths = []
+    requests = []
+    agent_results = []
+
+    def save_snapshot(session, path):
+        if fail_checkpoint and not failed_paths and session.phase.value == "done":
+            failed_paths.append(Path(path))
+            raise failure
+        return save(session, path)
+
+    def respond(request):
+        requests.append(request)
+        return completion_http_response(request, text="Inventory verified.", output_tokens=5)
+
+    monkeypatch.setattr(Session, "save", save_snapshot)
+    install_sdk_transport(monkeypatch, "openai", respond)
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", "")
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+
+    async def flow(ctx, _inputs):
+        result = await ctx.agent_run("Verify inventory.", tools=[])
+        agent_results.append(result)
+        if fail_body:
+            raise body_error
+        return result.output
+
+    client = OpenCollab(
+        tmp_path, model="offline-verifier", provider="openai", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False},
+    )
+    run = client.workflow(flow, artifacts=artifacts, budget=20_000)
+    manifest = artifacts / "workflow.json"
+    if fail_checkpoint:
+        with pytest.raises(RunError) as caught:
+            await run
+        [failed_path] = failed_paths
+        [agent_result] = agent_results
+        assert failed_path.parent == artifacts
+        assert agent_result.status == "failed" and agent_result.reason == "session persistence failed"
+        assert len(requests) == 1 and agent_result.tokens == 7
+        assert not manifest.exists()
+        causes = _causes(caught.value)
+        assert failure in causes
+        assert (body_error in causes) is fail_body
+    else:
+        result = await run
+        [agent_result] = agent_results
+        assert agent_result.output == "Inventory verified."
+        if fail_body:
+            assert result.status == "failed" and result.error is body_error and result.output is None
+        else:
+            assert result.ok and result.output == "Inventory verified."
+        assert len(requests) == 1 and agent_result.tokens == result.tokens == 7
+        assert json.loads(manifest.read_text())["evidence_complete"] is True
 
 
 @pytest.mark.parametrize("phase", ["session_close", "workspace_release", "pending_workspace_release"])

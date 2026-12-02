@@ -164,9 +164,16 @@ async def _close_workflow_sessions(ctx: WorkflowContext) -> tuple[bool, list[Bas
     closed = await close_session_resources(_workflow_owned_sessions(ctx), timeout=None, errors=errors)
     deferred = await asyncio.gather(*ctx._deferred_candidate_cleanups, return_exceptions=True)
     errors.extend(result for result in deferred if isinstance(result, BaseException))
+    persistence_errors = [
+        error
+        for session in ctx.sessions
+        for error in getattr(session, "persistence_errors", ())
+    ]
+    if persistence_errors:
+        errors = list({id(error): error for error in (*errors, *persistence_errors)}.values())
     return (
         closed and not ctx._candidate_session_close_failed
-        and all(result is None for result in deferred) and _session_persistence_succeeded(ctx),
+        and all(result is None for result in deferred) and not persistence_errors,
         errors,
     )
 

@@ -328,6 +328,7 @@ async def run_workflow(
     if cleanup_failure is not None:
         failure = RuntimeError("technical workflow cleanup failed")
         _attach_runtime_result(failure, runtime_result)
+        failure.__context__ = workflow_failure
         _note_failure(failure, "workflow execution also failed", workflow_failure)
         _note_failure(failure, "workflow manifest persistence also failed", manifest_error)
         _note_failure(failure, "workflow trace also failed", tracer_failure)
