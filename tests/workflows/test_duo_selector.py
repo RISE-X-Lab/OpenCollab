@@ -82,6 +82,9 @@ def test_unsupported_extra_requirement_preserves_only_existing_valid_advantage(
         ("a.py", "data.py keeps the helper"),
         ("utils.py", "db_utils.py formats the result"),
         ("src/handler.py", "src/handler.py.bak keeps the previous helper"),
+        ("source.py", "notes/source.py keeps the required return value"),
+        ("src/source.py", "notes/src/source.py keeps the required return value"),
+        ("src/source.py", "b/notes/src/source.py keeps the required return value"),
     ],
 )
 def test_changed_path_evidence_ignores_filename_suffix_collisions(changed, evidence):
@@ -91,11 +94,12 @@ def test_changed_path_evidence_ignores_filename_suffix_collisions(changed, evide
     assert _selection._validated_judge_winner(result, {"A": [changed], "B": [changed]}) is None
 
 
-def test_changed_path_evidence_accepts_basename_without_directory():
+@pytest.mark.parametrize("spelling", ["handler.py", "src/handler.py", "a/src/handler.py", "b/src/handler.py"])
+def test_changed_path_evidence_accepts_original_path_spellings(spelling):
     result = coverage_decision(
         winner="A",
         loser_coverage="not_covered",
-        winner_evidence="See handler.py.",
+        winner_evidence=f"See {spelling}.",
     )
     assert _selection._validated_judge_winner(
         result, {"A": ["src/handler.py"], "B": ["src/handler.py"]},
@@ -469,7 +473,8 @@ async def test_missing_changed_path_can_be_corrected_once_and_select_either_cand
 
 @pytest.mark.parametrize("first,second", [(None, None), (decision(), None), (None, decision())])
 def test_fallback_defaults_to_b_without_an_explicit_b_regression(first, second):
-    assert _selection._fallback_winner(first, second) == "B"
+    paths = {"A": ["src/handler.py"], "B": ["src/handler.py"]}
+    assert _selection._fallback_decision(paths, first, second) == ("B", second)
 
 @pytest.mark.parametrize("position", [0, 1])
 def test_fallback_protects_a_when_either_response_records_an_explicit_b_regression(position):
@@ -477,7 +482,8 @@ def test_fallback_protects_a_when_either_response_records_an_explicit_b_regressi
     regression["requirements_complete"] = False
     responses = [decision(), decision()]
     responses[position] = regression
-    assert _selection._fallback_winner(*responses) == "A"
+    paths = {"A": ["src/handler.py"], "B": ["src/handler.py"]}
+    assert _selection._fallback_decision(paths, *responses) == ("A", regression)
 
 async def test_submission_mode_is_consistent_across_roles_and_isolated_between_calls(tmp_path):
     goal = "Repair the return value and commit the change"

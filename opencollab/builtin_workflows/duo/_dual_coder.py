@@ -144,10 +144,10 @@ async def _review_and_select(
                 "If neither candidate has a supported advantage, choose B and explain the tie. "
                 "Use only the supplied public task and candidate evidence."
             )
-    winner = contract._fallback_winner(*decisions)
+    winner, decision = contract._fallback_decision(paths, *decisions)
     reason = ("contract-b-regression-default-a" if winner == "A"
               else "contract-evidence-insufficient-default-b")
-    return winner, decisions[-1] if decisions else None, reason
+    return winner, decision, reason
 
 async def run_dual_coder(
     ctx: Any,
