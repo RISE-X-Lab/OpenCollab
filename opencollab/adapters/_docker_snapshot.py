@@ -18,9 +18,14 @@ from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
-from opencollab._git_config import _evaluation_git_environment, project_git_configurations
+from opencollab._git_config import (
+    _GIT_LOCATION_ENV,
+    _evaluation_git_environment,
+    _evaluation_git_refresh,
+    project_git_configurations,
+)
 from opencollab.adapters._candidate_physical import _initialized_submodule_paths
-from opencollab.adapters._env_docker import DockerEnvironment
+from opencollab.adapters._env_docker import DOCKER_CONTROL_TIMEOUT_SECONDS, DockerEnvironment
 from opencollab.adapters._env_local import LocalEnvironment
 from opencollab.adapters._env_vm import VMEnvironment, VMTransportError
 from opencollab.adapters._env_worktree import WorktreeEnvironment
@@ -241,6 +246,36 @@ class _EvaluationWorkspaceArchive:
     candidate: PurePosixPath
     deferred_program: str | None = None
     index_moves: tuple[tuple[PurePosixPath, PurePosixPath], ...] = ()
+    git_worktrees: tuple[tuple[PurePosixPath, PurePosixPath], ...] = ()
+
+
+async def _refresh_workspace_indexes(
+    target: DockerEnvironment, container: str, git_worktrees: tuple[tuple[PurePosixPath, PurePosixPath], ...],
+) -> None:
+    if not git_worktrees:
+        return
+    commands = [
+        "command -v git >/dev/null 2>&1 || exit 0",
+        "unset " + " ".join(_GIT_LOCATION_ENV),
+        "export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL='' GIT_OPTIONAL_LOCKS=1 "
+        "GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1",
+    ]
+    root = PurePosixPath(target.workspace)
+    for checkout, admin in git_worktrees:
+        worktree, gitdir = str(root / checkout), str(root / admin)
+        index = shlex.quote(posixpath.join(gitdir, "index"))
+        refresh = shlex.join(_evaluation_git_refresh(gitdir, worktree, "/dev/null"))
+        commands.extend((
+            f"if [ -f {index} ] && [ ! -L {index} ]; then",
+            f"    (cd {shlex.quote(worktree)} && {refresh}) >/dev/null 2>&1 || :",
+            "fi",
+        ))
+    script = os.fsencode("\n".join(commands) + "\n")
+    result = await target._docker(
+        "exec", "-i", "-w", target.workspace, "--", container, "sh", "-es",
+        timeout=DOCKER_CONTROL_TIMEOUT_SECONDS, input_bytes=script,
+    )
+    _complete(result.to_exec_result(), "Docker evaluation index refresh")
 
 
 async def _import_workspace_archive(target: DockerEnvironment, archive: _EvaluationWorkspaceArchive) -> None:
@@ -288,6 +323,7 @@ async def _import_workspace_archive(target: DockerEnvironment, archive: _Evaluat
     if archive.deferred_program is not None or archive.index_moves:
         # Candidate placement and spelling projection can create new entries.
         await _set_docker_workspace_owner(target, container)
+    await _refresh_workspace_indexes(target, container, archive.git_worktrees)
 
 
 def _evaluation_git() -> tuple[list[str], dict[str, str]] | None:
@@ -548,6 +584,7 @@ def _add_worktree_metadata(
     archive: tarfile.TarFile, marker: Path, name: PurePosixPath, module_roots: set[Path],
     workspace: Path, exclude: Callable[[Path], bool],
     indexed_paths: list[tuple[PurePosixPath, str]],
+    git_worktrees: dict[PurePosixPath, PurePosixPath],
 ) -> bool:
     if marker.is_symlink() or not marker.is_file():
         return False
@@ -555,8 +592,9 @@ def _add_worktree_metadata(
     pointer = marker.read_bytes().rstrip(b"\r\n")
     if not pointer.startswith(prefix) or pointer == prefix:
         return False
+    gitpath = Path(os.fsdecode(pointer[len(prefix):]))
     try:
-        gitdir = (marker.parent / os.fsdecode(pointer[len(prefix):])).resolve()
+        gitdir = (marker.parent / gitpath).resolve()
     except (OSError, RuntimeError, ValueError):
         return False
     if not (gitdir / "HEAD").is_file():
@@ -567,6 +605,12 @@ def _add_worktree_metadata(
             any(gitdir.is_relative_to(root) for root in module_roots)
             or (name == PurePosixPath(".git") and _registered_submodule(marker.parent, gitdir))
         ):
+            if (
+                not gitpath.is_absolute() and gitdir.is_relative_to(workspace)
+                and not os.path.lexists(common_pointer) and _registered_submodule(marker.parent, gitdir)
+            ):
+                # An ordinary superproject already archives this submodule's admin directory.
+                git_worktrees[name.parent] = PurePosixPath(gitdir.relative_to(workspace).as_posix())
             return False
         module_roots.add(gitdir / "modules")
         with _worktree_object_pack(gitdir, marker.parent) as pack:
@@ -574,6 +618,7 @@ def _add_worktree_metadata(
                 archive, workspace, marker.parent, gitdir, name,
                 exclude=exclude, pack=pack, indexed_paths=indexed_paths,
             )
+        git_worktrees[name.parent] = name
         return True
     # External metadata belongs to the checkout recorded by the Git worktree registration.
     registration = gitdir / "gitdir"
@@ -594,6 +639,7 @@ def _add_worktree_metadata(
             archive, workspace, marker.parent, gitdir, name, exclude=exclude, common=common, pack=pack,
             indexed_paths=indexed_paths,
         )
+    git_worktrees[name.parent] = name
     return True
 
 
@@ -632,6 +678,7 @@ def _evaluation_workspace_archive(
 
     module_roots: set[Path] = set()
     git_directories: set[Path] = set()
+    git_worktrees: dict[PurePosixPath, PurePosixPath] = {}
     indexed_paths: list[tuple[PurePosixPath, str]] = []
     with tarfile.open(fileobj=file, mode="w") as archive:
         for directory, folders, files in os.walk(workspace):
@@ -646,6 +693,8 @@ def _evaluation_workspace_archive(
                     git_name = PurePosixPath(relative)
                     if name in folders and not source.is_symlink():
                         git_directories.add(source)
+                        if not os.path.lexists(source / "commondir"):
+                            git_worktrees[git_name.parent] = git_name
                     if (
                         name in folders and not source.is_symlink()
                         and (source / "objects" / "info" / "alternates").is_file()
@@ -659,7 +708,7 @@ def _evaluation_workspace_archive(
                                 folders.remove(name)
                                 continue
                     if _add_worktree_metadata(
-                        archive, source, git_name, module_roots, workspace, omitted, indexed_paths,
+                        archive, source, git_name, module_roots, workspace, omitted, indexed_paths, git_worktrees,
                     ):
                         continue
                 if name == "index" and current in git_directories and _add_evaluation_index(
@@ -674,8 +723,16 @@ def _evaluation_workspace_archive(
         )
         if add_files is not None:
             add_files(archive)
+        regular_files = {
+            entry.name: entry.isreg() for entry in archive.getmembers()
+            if entry.name.endswith(("/HEAD", "/index"))
+        } if git_worktrees else {}
+        refresh = tuple(
+            (checkout, admin) for checkout, admin in git_worktrees.items()
+            if all(regular_files.get((admin / entry).as_posix()) for entry in ("HEAD", "index"))
+        )
     file.seek(0)
-    return _EvaluationWorkspaceArchive(file, write_candidate, deferred, index_moves)
+    return _EvaluationWorkspaceArchive(file, write_candidate, deferred, index_moves, refresh)
 
 
 @asynccontextmanager

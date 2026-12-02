@@ -26,7 +26,7 @@ from io2code_oc.workflow import CANDIDATE_FILE
 
 import opencollab.bootstrap.reconstruct as evaluation
 from opencollab.adapters import _docker_snapshot as snapshot
-from opencollab.adapters._env_docker import DockerEnvironment
+from opencollab.adapters._env_docker import DOCKER_CONTROL_TIMEOUT_SECONDS, DockerEnvironment
 from opencollab.adapters._env_process import ProcessResult
 from opencollab.builtin_workflows import ReconstructionTask, reconstruct
 from opencollab.environments import docker_evaluation_workspace
@@ -1028,6 +1028,142 @@ async def test_sdk_evaluation_workspace_carries_partial_clone_objects(tmp_path, 
             offline_reference.rename(reference)
     assert alternate.read_bytes() == original_pointer
     assert f"?{off_cone}" in git(workspace, *missing).splitlines()
+
+
+@pytest.mark.parametrize("layout", ["ordinary", "linked", "split", "nested", "submodule"])
+async def test_sdk_evaluation_workspace_refreshes_private_git_index(tmp_path, monkeypatch, layout) -> None:
+    from tests.support.worktree_delivery_support import git, make_repo
+
+    repository = make_repo(tmp_path / "inventory")
+    for name, value in (
+        ("visible/rate.txt", "17"), ("visible/filtered.txt", "19"),
+        ("hidden/clean.txt", "31"), ("hidden/edited.txt", "41"),
+    ):
+        path = repository / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(value, encoding="utf-8")
+    (repository / ".gitattributes").write_text("visible/filtered.txt filter=fixture\n", encoding="utf-8")
+    git(repository, "add", ".")
+    git(repository, "-c", "commit.gpgsign=false", "commit", "-qm", "Record rates")
+
+    workspace = checkout = repository
+    if layout == "linked":
+        workspace = checkout = tmp_path / "linked inventory"
+        git(repository, "worktree", "add", "--detach", str(checkout))
+    if layout in ("nested", "submodule"):
+        workspace = make_repo(tmp_path / "parent")
+        checkout = workspace / "regional inventory"
+        if layout == "nested":
+            git(repository, "clone", str(repository), str(checkout))
+        else:
+            git(workspace, "-c", "protocol.file.allow=always", "submodule", "add", str(repository), checkout.name)
+            git(workspace, "commit", "-qm", "Record the regional inventory")
+    edited = checkout / "hidden" / "edited.txt"
+    os.utime(edited, (946684800, 946684800))
+    git(checkout, "update-index", "--refresh")
+    if layout == "split":
+        git(checkout, "update-index", "--split-index")
+    index = Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
+    original_index = index.read_bytes()
+    edited.write_text("51", encoding="utf-8")
+    os.utime(edited, (946684800, 946684800))
+
+    archive = tmp_path / "archived.py"
+    archive.write_text("print(17)\n", encoding="utf-8")
+    guest = tmp_path / "private checkout"
+    guest.mkdir()
+    filter_calls = tmp_path / "filter-called"
+    hook_calls = tmp_path / "hook-called"
+    git(checkout, "config", "filter.fixture.clean", f"touch {shlex.quote(str(filter_calls))} && cat")
+    hook = index.parent / "hooks" / "post-index-change"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(hook_calls))}\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    monkeypatch.setattr(evaluation, "DockerEnvironment", FixtureDocker)
+    monkeypatch.setenv("GIT_INDEX_FILE", str(index))
+    monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "0")
+    async with docker_evaluation_workspace(
+        workspace, archive, "candidate.py", image="fixture", execution_workspace=str(guest),
+    ):
+        assert not filter_calls.exists()
+        assert not hook_calls.exists()
+        monkeypatch.delenv("GIT_INDEX_FILE")
+        private = guest / checkout.relative_to(workspace)
+        sparse = subprocess.run(
+            [
+                "git", "-C", str(private), "-c", "filter.fixture.clean=cat",
+                "-c", "core.hooksPath=/dev/null", "sparse-checkout", "set", "--cone", "visible",
+            ], check=True, capture_output=True, text=True,
+        )
+        assert "hidden/clean.txt" not in sparse.stderr
+        assert not (private / "hidden" / "clean.txt").exists()
+        assert (private / "hidden" / "edited.txt").read_text(encoding="utf-8") == "51"
+        assert git(private, "status", "--porcelain", "--untracked-files=no").strip() == "M hidden/edited.txt"
+    assert index.read_bytes() == original_index
+    assert (checkout / "hidden" / "clean.txt").read_text(encoding="utf-8") == "31"
+    assert edited.read_text(encoding="utf-8") == "51"
+    assert not (index.parent / "info" / "sparse-checkout").exists()
+
+
+@pytest.mark.parametrize("fixture", ["directory", "without-guest-git"])
+async def test_sdk_evaluation_workspace_keeps_git_refresh_optional(tmp_path, monkeypatch, fixture) -> None:
+    from tests.support.worktree_delivery_support import make_repo
+
+    workspace = tmp_path / "source"
+    if fixture == "directory":
+        workspace.mkdir()
+    else:
+        make_repo(workspace)
+    archive = tmp_path / "archived.py"
+    archive.write_text("print(17)\n", encoding="utf-8")
+    guest = tmp_path / "private checkout"
+    guest.mkdir()
+    refresh_calls = []
+
+    class OptionalGitDocker(FixtureDocker):
+        async def _docker(self, *args, **kwargs):
+            if args[:2] == ("exec", "-i") and args[-2:] == ("sh", "-es"):
+                refresh_calls.append(args)
+                kwargs["input_bytes"] = b"PATH=''\n" + kwargs["input_bytes"]
+            return await super()._docker(*args, **kwargs)
+
+    monkeypatch.setattr(evaluation, "DockerEnvironment", OptionalGitDocker)
+    async with docker_evaluation_workspace(
+        workspace, archive, "candidate.py", image="fixture", execution_workspace=str(guest),
+    ) as (environment, candidate):
+        result = await environment.exec_cmd(shlex.join((sys.executable, candidate)))
+        assert result.returncode == 0 and result.stdout == "17\n"
+    assert len(refresh_calls) == (0 if fixture == "directory" else 1)
+
+
+async def test_sdk_evaluation_workspace_releases_container_when_git_refresh_times_out(tmp_path, monkeypatch) -> None:
+    from tests.support.worktree_delivery_support import make_repo
+
+    workspace = make_repo(tmp_path / "source")
+    archive = tmp_path / "archived.py"
+    archive.write_text(CORRECT_PROGRAM, encoding="utf-8")
+    guest = tmp_path / "private checkout"
+    guest.mkdir()
+    containers = []
+
+    class TimeoutDocker(FixtureDocker):
+        async def _docker(self, *args, **kwargs):
+            if args[:2] == ("exec", "-i") and args[-2:] == ("sh", "-es"):
+                assert "--user" not in args
+                assert kwargs["timeout"] == DOCKER_CONTROL_TIMEOUT_SECONDS
+                containers.append(self)
+                raise asyncio.TimeoutError
+            return await super()._docker(*args, **kwargs)
+
+    monkeypatch.setattr(evaluation, "DockerEnvironment", TimeoutDocker)
+    with pytest.raises(asyncio.TimeoutError):
+        async with docker_evaluation_workspace(
+            workspace, archive, "candidate.py", image="fixture", execution_workspace=str(guest),
+        ):
+            pytest.fail("A timed-out import must finish cleanup before yielding the workspace")
+    container, = containers
+    assert container._container_id is None
 
 
 async def test_cancelled_evaluation_waits_for_archive_writer(tmp_path, monkeypatch) -> None:
