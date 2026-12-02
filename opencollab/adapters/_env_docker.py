@@ -960,6 +960,7 @@ class DockerEnvironment(Environment):
             'while [ ! -d "$directory" ]; do '
             'case "${directory##*/}" in ..) exit 66;; esac; '
             'if [ -e "$directory" ] || [ -L "$directory" ]; then '
+            '[ ! -d "$directory" ] || break; '
             '[ -f "$directory" ] || [ -L "$directory" ] || exit 66; '
             'for parent do [ "$parent" != "$directory" ] || break; done; '
             '[ "$#" -gt 0 ] && [ "$parent" = "$directory" ] || exit 66; fi; '

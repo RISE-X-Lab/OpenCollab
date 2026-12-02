@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shlex
 import subprocess
 
 import pytest
@@ -18,9 +19,35 @@ from tests.support.docker_env_test_support import (
     _patch,
     _result,
 )
+from tests.support.docker_native_edits_support import LocalDockerTransport
 from tests.support.environment_test_support import local_environment_factory as local_environment_factory
 
 OTHER_ID = "b" * 64
+
+async def test_read_file_accepts_parent_created_during_resolution(tmp_path, monkeypatch) -> None:
+    environment = DockerEnvironment(
+        workspace=str(tmp_path), exec_workdir=str(tmp_path), container_id=CONTAINER_ID,
+    )
+    transport = LocalDockerTransport(tmp_path, pair_reads=False)
+    transport.attach(environment)
+    target = tmp_path / "child" / "receipt.txt"
+
+    async def create_parent_after_probe(*args, **kwargs):
+        command = shlex.split(args[-1])
+        if command[:2] == ["bash", "-c"] and command[3] == "opencollab-file-parent":
+            checkpoint = 'while [ ! -d "$directory" ]; do '
+            assert checkpoint in command[2]
+            command[2] = command[2].replace(
+                checkpoint, checkpoint + 'mkdir -- "$directory" && printf 17 > "$directory/receipt.txt"; ', 1,
+            )
+            args = (*args[:-1], shlex.join(command))
+        return await transport(*args, **kwargs)
+
+    monkeypatch.setattr(environment, "_docker", create_parent_after_probe)
+    try:
+        assert await environment.read_file(str(target)) == "17"
+    finally:
+        await environment.cleanup()
 
 @pytest.mark.parametrize(
     ("probe_result", "expected_returncode", "pidfile_retained"),
