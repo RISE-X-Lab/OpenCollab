@@ -423,6 +423,7 @@ class LifecycleMixin:
         scb.provider_error_code = None
         scb.provider_status_code = None
         start = self._turn_started_at.setdefault(aid, time.monotonic())
+        run_started_at: float | None = None
 
         try:
             if resumed:
@@ -443,6 +444,7 @@ class LifecycleMixin:
                             self._events.agent_spawned(aid, None, scb.agent.name, initial_task)
                         )
                     await self.snapshot_delivery_tree("turn_start", aid=aid)
+                    run_started_at = time.monotonic()
                     result = (
                         await session.run_loop(cancel_event)
                         if cancel_event is not None
@@ -493,7 +495,16 @@ class LifecycleMixin:
                 terminal_reason = scb.state.terminal_reason or terminal_reason
             scb.state.fail(terminal_reason)
             reason = f"Error: {terminal_reason}"
-            result = await self._append_partial_worktree_diff(aid, scb, session, reason)
+            failure_result = reason
+            if (
+                checkpoint_failed and phase is SessionPhase.DONE
+                and scb.parent_aid is not None and run_started_at is not None
+                and not self._discard_shutdown_result(aid)
+            ):
+                completed = getattr(getattr(session, "runner", None), "_completed_turn_output", None)
+                if completed is not None and completed[0] >= run_started_at:
+                    failure_result = f"{reason}\n\n[Partial response]\n{completed[1]}"
+            result = await self._append_partial_worktree_diff(aid, scb, session, failure_result)
             scb.result = result
             try:
                 await self.emit_scheduler_event(
