@@ -16,6 +16,7 @@ _PYTEST_STYLE_RE = re.compile(r"\x1b\[[0-9;:]*m")
 _PYTEST_CAPTURE_RE = re.compile(r"-{2,} Captured (?:stdout|stderr|log) (?:setup|call|teardown) -{2,}")
 _PYTEST_SHORT_REPORT_RE = re.compile(r"={2,} short test summary info ={2,}")
 _PYTEST_PROGRESS_RE = re.compile(r"([.FEsxX]+)\s+\[\s*(\d{1,3})%\]")
+_PYTEST_FAILURE_LIMIT_RE = re.compile(r"!{2,} stopping after [1-9]\d* failures !{2,}")
 
 # Count tokens pytest prints in its final summary line, e.g.
 # "===== 1 failed, 2 passed, 1 skipped in 0.12s =====".
@@ -248,7 +249,7 @@ def _passed_tests(output: str) -> list[str]:
     return _passed_report_tests(_pytest_output_lines(output))
 
 
-def _pytest_has_failure_report(output: str) -> bool:
+def _pytest_has_failure_report(output: str, returncode: int) -> bool:
     lines = _pytest_output_lines(output)
     summaries = _summary_lines(lines)
     counts, _ = _parse_counts(summaries[-1] if summaries else None)
@@ -259,6 +260,9 @@ def _pytest_has_failure_report(output: str) -> bool:
         len(lines),
     )
     if any(line.strip().startswith(("FAILED ", "ERROR ")) for line in lines[short_report + 1:]):
+        return True
+    # Exit 1 distinguishes a fail-fast test run from a collection interrupt with the same banner.
+    if returncode == 1 and any(_PYTEST_FAILURE_LIMIT_RE.fullmatch(line.strip()) for line in lines):
         return True
     progress = [row.groups() for line in lines if (row := _PYTEST_PROGRESS_RE.fullmatch(line.strip()))]
     return bool(progress and progress[-1][1] == "100" and any("F" in marks or "E" in marks for marks, _ in progress))

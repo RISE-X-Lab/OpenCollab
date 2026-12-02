@@ -408,6 +408,7 @@ async def test_duo_named_sdk_executes_candidates_and_adopts_verified_patch(
     ("missing-plugin", 1, "failure_unconfirmed"),
     ("failed-assertion", 1, None),
     ("quiet-assertion", 1, None),
+    ("quiet-fail-fast", 1, None),
 ])
 async def test_duo_distinguishes_incomplete_public_test_runs_from_failures(
     tmp_path, monkeypatch, outcome, exit_code, issue_field,
@@ -420,6 +421,10 @@ async def test_duo_distinguishes_incomplete_public_test_runs_from_failures(
             "def test_public():\n    sleep(1.25)\n    assert value() >= 2\n",
             encoding="utf-8",
         )
+    if outcome == "quiet-fail-fast":
+        test_file = repo / "test_public.py"
+        with test_file.open("a", encoding="utf-8") as tests:
+            tests.write("\ndef test_second():\n    assert value() >= 2\n")
     ignore = repo / ".gitignore"
     ignore.write_text(ignore.read_text() + ".venv\nlocal_pytest_plugin.py\npytest.ini\n", encoding="utf-8")
     _git(repo, "add", "test_public.py", ".gitignore")
@@ -432,13 +437,15 @@ async def test_duo_distinguishes_incomplete_public_test_runs_from_failures(
     }.get(outcome, f"{python} -m pytest")
     available_venv = shlex.quote(str(Path(sys.executable).parent.parent))
     command = f"{runner} -q -rA -p no:cacheprovider test_public.py"
+    if outcome == "quiet-fail-fast":
+        command += " -x"
     setup = {}
     if outcome.startswith("missing-"):
         setup = {"A": f"ln -s {available_venv} .venv", "B": f"{python} -m venv --without-pip .venv"}
     if outcome == "missing-plugin":
         setup["B"] = setup["A"]
         setup["A"] += " && touch local_pytest_plugin.py"
-    if outcome == "quiet-assertion":
+    if outcome in {"quiet-assertion", "quiet-fail-fast"}:
         setup["B"] = "printf '[pytest]\\naddopts = -q --no-summary\\n' > pytest.ini"
     judge = _ScriptedJudge(file_evidence=False)
     values = {"A": 2, "B": 3} if issue_field else {"A": 3, "B": 0}
@@ -472,6 +479,10 @@ async def test_duo_distinguishes_incomplete_public_test_runs_from_failures(
 
     assert result.ok, result.reason
     assert (repo / "source.py").read_text() == "def value():\n    return 3\n"
+    if outcome == "quiet-fail-fast":
+        completed = subprocess.run(shlex.split(command), cwd=repo, capture_output=True, text=True)
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        assert "2 passed" in completed.stdout
     passing, = result.output["candidates"]["A"]["public_test_records"]
     assert (passing["exit_code"], passing["verified"]) == (0, True)
     record, = result.output["candidates"]["B"]["public_test_records"]

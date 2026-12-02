@@ -302,6 +302,29 @@ async def test_real_pytest_pass_then_failure_and_arbitrary_native_shell(tmp_path
     finally:
         await env.cleanup()
 
+@pytest.mark.parametrize(("contents", "exit_code", "unconfirmed"), [
+    ("def test_first(): assert False\ndef test_second(): pass\n", 1, False),
+    ("import missing_collection_fixture\n", 2, True),
+])
+async def test_quiet_pytest_fail_fast_distinguishes_test_failure_from_collection_interrupt(
+    tmp_path, contents, exit_code, unconfirmed,
+):
+    (tmp_path / "test_example.py").write_text(contents)
+    env = local_environment(str(tmp_path))
+    await env.setup()
+    tool = evidence_tools("bash", headless=False)[0]
+    command = f"{shlex.quote(sys.executable)} -m pytest -qq --no-summary -x -p no:cacheprovider test_example.py"
+    try:
+        output = await tool.execute_with_runtime({"command": command}, runtime(env))
+        assert f"Exit code: {exit_code}" in output
+        assert "stopping after 1 failures" in output
+        record, = tool.verification_records
+        assert record["exit_code"] == exit_code
+        assert record["verified"] is False
+        assert record.get("failure_unconfirmed", False) is unconfirmed
+    finally:
+        await env.cleanup()
+
 @pytest.mark.parametrize("color", ["no", "yes"])
 async def test_real_pytest_same_names_keep_the_unrelated_directory_pass(tmp_path, color):
     for name in ("alpha", "beta"):
