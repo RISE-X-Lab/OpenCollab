@@ -859,12 +859,10 @@ class Session:
                 restored.mark_done()
                 restored.terminal_reason = "submitted"
         if restored.phase is SessionPhase.IDLE:
-            restored.llm_step_started = (
+            counted_step = (
                 raw_state.get("llm_step_started") is True
                 and phase in {SessionPhase.IDLE, SessionPhase.PRECHECK, SessionPhase.CALLING_LLM}
                 and restored.step_count > 0
-                and restored_turn_start is not None
-                and restored.pending_external_user_turn is None
             )
             # A saved step can precede its first response. Restored teammate
             # messages keep their existing recovery order in that case.
@@ -876,8 +874,8 @@ class Session:
                 and saved_message_count > 0
                 and restored_turn_start == saved_message_count
                 and restored.messages[saved_message_count - 1].get("role") == "user"
-                and not any(is_pending_user_message(message) for message in restored.pending_user_messages)
             )
+            has_pending_message = any(is_pending_user_message(message) for message in restored.pending_user_messages)
             # Wind-down records its token mark before the protected model call.
             wind_down_pending = (
                 phase in {SessionPhase.IDLE, SessionPhase.PRECHECK, SessionPhase.AUTOSAVING, SessionPhase.CALLING_LLM}
@@ -889,8 +887,7 @@ class Session:
                 if restored.pending_external_user_turn is None
                 and restored_turn_start is not None
                 and (
-                    restored.llm_step_started
-                    or started_user_call
+                    ((started_user_call or counted_step) and not has_pending_message)
                     or _snapshot_turn_needs_continuation(
                         restored.messages[restored_turn_start:saved_message_count],
                         wind_down_pending=wind_down_pending,
@@ -898,6 +895,7 @@ class Session:
                 )
                 else None
             )
+            restored.llm_step_started = counted_step and restored.active_turn_start_message_index is not None
         if restored.phase is SessionPhase.DONE or (
             restored.phase is SessionPhase.STOPPED and restored.terminal_reason == _FILTERED_OUTPUT_REASON
         ):
