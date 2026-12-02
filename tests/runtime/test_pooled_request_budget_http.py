@@ -291,8 +291,9 @@ async def test_admission_uses_current_session_limits_and_cancellation(
             await session.aclose()
 
 
+@pytest.mark.parametrize("charged_tokens", [20_200, 19_999])
 async def test_nested_team_workflow_charges_parent_before_other_native_admission(
-    tmp_path, monkeypatch, local_environment_factory,
+    tmp_path, monkeypatch, local_environment_factory, charged_tokens,
 ):
     from opencollab.application.event_bus import EventBus
     from opencollab.application.scheduler import Scheduler
@@ -312,7 +313,7 @@ async def test_nested_team_workflow_charges_parent_before_other_native_admission
         provider_started.set()
         await release_provider.wait()
         payload = completion_http_response(request, text="child answer").json()
-        payload["usage"].update(prompt_tokens=20_198, total_tokens=20_200)
+        payload["usage"].update(prompt_tokens=charged_tokens - 2, total_tokens=charged_tokens)
         return http_response(request, 200, json=payload)
 
     async def flow(ctx, _args):
@@ -351,6 +352,7 @@ async def test_nested_team_workflow_charges_parent_before_other_native_admission
                 env=env, llm=client, max_budget_tokens=30_000,
                 agent=Agent(name=name, system_prompt="system", max_tokens_per_step=128),
                 team_budget_exhausted=lambda: scheduler.budget_exhausted,
+                team_budget_remaining=lambda: scheduler.remaining_shared_budget_tokens,
             ) for name in ("parent", "sibling")
         ]
         for aid, session in enumerate((parent, sibling)):
@@ -371,15 +373,16 @@ async def test_nested_team_workflow_charges_parent_before_other_native_admission
             await asyncio.wait_for(queued.wait(), 5)
             release_provider.set()
             await asyncio.wait_for(ledger_started.wait(), 5)
-            assert parent.used_tokens == scheduler.used_tokens == 20_200
-            assert scheduler.budget_exhausted
+            assert parent.used_tokens == scheduler.used_tokens == charged_tokens
+            assert scheduler.budget_exhausted is (charged_tokens >= 20_000)
             assert await asyncio.wait_for(following, 5) == ""
-            assert "team budget exceeded" in sibling.state.terminal_reason
+            reason = "team budget exceeded" if charged_tokens >= 20_000 else "budget exhausted before model call"
+            assert sibling.state.terminal_reason.startswith(reason)
             assert not active.done()
             assert len(requests) == 1
             release_ledger.set()
             result = json.loads(await asyncio.wait_for(active, 5))
-            assert result["tokens"] == parent.used_tokens == 20_200
+            assert result["tokens"] == parent.used_tokens == charged_tokens
             assert result["output"] == "child answer"
         finally:
             release_provider.set()

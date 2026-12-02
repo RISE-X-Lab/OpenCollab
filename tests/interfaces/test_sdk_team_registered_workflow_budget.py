@@ -254,7 +254,8 @@ async def inventory(ctx, inputs):
     assert result.tokens == ledger
     if follow_up == "stopped":
         assert not follow_up_limits and "follow-up" not in entries
-        assert stage["status"] == "stopped" and "budget" in stage["reason"]
+        reason = "team budget exceeded" if worker_tokens == 14_000 else "budget exhausted before model call"
+        assert stage["status"] == "stopped" and stage["reason"].startswith(reason)
         assert stage["second"] == "" and stage["spend"] == 2_000
         assert result.tokens == worker_tokens + 6_000
     else:
