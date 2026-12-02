@@ -181,12 +181,15 @@ def _save_session(lead: Any) -> None:
     lead.save(path)
     console.print(f"[dim]Session saved to {path}[/dim]")
 
-def _print_repl_help() -> None:
+def _print_repl_help(*, accept_turns: bool) -> None:
     table = Table(title="Interactive team help", show_header=False, box=None, padding=(0, 2))
     table.add_column(style="bold", no_wrap=True)
     table.add_column()
+    if accept_turns:
+        table.add_row("Message", "Type a task or follow-up for the selected agent. Typing during a turn queues it.")
+    else:
+        table.add_row("Agent questions", "Type an answer when an agent asks. Use --hold for follow-up messages.")
     for action, description in (
-        ("Message", "Type a task or follow-up for the selected agent. Typing during a turn queues it."),
         ("Tab / Shift+Tab", "Select the next / previous agent to inspect and address."),
         ("Ctrl+C", "Interrupt the current turn and clear queued turns. Exit when idle."),
         ("/save", "Save the lead agent's session for resuming with --session PATH."),
@@ -201,7 +204,9 @@ def _print_repl_help() -> None:
 def _dispatch_repl_command(
     line: str,
     lead: Any,
-    exit_words: frozenset[str] | set[str] = _EXIT_COMMANDS,
+    exit_words: frozenset[str] | set[str],
+    *,
+    accept_turns: bool,
 ) -> bool:
     """Handle a built-in REPL command. Returns True to keep looping, False to exit.
 
@@ -211,7 +216,7 @@ def _dispatch_repl_command(
     if command in exit_words:
         return False
     if command == "/help":
-        _print_repl_help()
+        _print_repl_help(accept_turns=accept_turns)
         return True
     if command == "/save":
         try:
@@ -233,6 +238,7 @@ async def _read_loop(
     lead: Any,
     *,
     exit_words: frozenset[str] | set[str] = _EXIT_COMMANDS,
+    accept_turns: bool = True,
 ) -> None:
     """Read until the user leaves, routing each line by priority.
 
@@ -261,12 +267,13 @@ async def _read_loop(
         if not line:
             continue
         try:
-            if not _dispatch_repl_command(line, lead, exit_words):
+            if not _dispatch_repl_command(line, lead, exit_words, accept_turns=accept_turns):
                 return
             continue
         except KeyError:
             pass
-        queue.submit(line, tui.selected_aid)
+        if accept_turns:
+            queue.submit(line, tui.selected_aid)
 
 def _report_turn_failure(tui: Any, exc: SchedulerTurnError) -> None:
     """Print what a failed turn left behind, without repeating what it printed."""
@@ -477,7 +484,10 @@ async def _run(
             # and Ctrl+C has to reach the turn. Only a run with no screen at
             # all skips the loop and lets the policies read stdin directly.
             reader = (
-                _read_loop(prompt, queue, tui, lead, exit_words=exit_words)
+                _read_loop(
+                    prompt, queue, tui, lead,
+                    exit_words=exit_words, accept_turns=not one_shot or holding,
+                )
                 if not one_shot or has_screen
                 else None
             )
