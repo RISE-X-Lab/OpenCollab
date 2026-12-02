@@ -57,6 +57,7 @@ class AutoSaveSubscriber(EventPublisherPort):
         self._pending = False
         self._pending_admission: asyncio.Future[None] | None = None
         self._pending_results: list[asyncio.Future[bool | Exception]] = []
+        self._step_end_save: tuple[SessionEvent, asyncio.Future[bool | Exception]] | None = None
 
     @property
     def last_error(self) -> Exception | None:
@@ -75,10 +76,22 @@ class AutoSaveSubscriber(EventPublisherPort):
     async def emit(self, event: SessionEvent) -> None:
         if event.type not in SAVE_TRIGGERS:
             return
-        self._enqueue()
+        if event.type == "step_end":
+            _, result = self.enqueue_with_result()
+            self._step_end_save = event, result
+        else:
+            self._enqueue()
         # Let the owned worker freeze the first pending generation before the
         # caller continues mutating session state, without waiting for I/O.
         await asyncio.sleep(0)
+
+    async def wait_for_step_save(self, event: SessionEvent) -> bool | Exception:
+        step = self._step_end_save
+        if step is not None and step[0] is event:
+            result = step[1]
+        else:
+            _, result = self.enqueue_with_result()
+        return await asyncio.shield(result)
 
     def enqueue(self, *, after: asyncio.Future[None] | None = None) -> asyncio.Task[None]:
         """Queue a save, optionally waiting for writer admission before capture."""

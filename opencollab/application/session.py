@@ -158,6 +158,8 @@ class Session:
         self._auto_save_subscriber = runtime.auto_save_subscriber
         self.runner.provider_usage_checkpoint = self.enqueue_auto_save
         self.runner.provider_retry_usage_checkpoint = self._checkpoint_provider_retry_usage
+        if self._auto_save_subscriber is not None:
+            self.runner.tool_step_checkpoint = self._checkpoint_tool_step
         self._owns_llm = runtime.owns_llm
         self._shared_llm_ownership: _SharedLLMOwnership | None = None
         self._llm_closed = False
@@ -1521,6 +1523,16 @@ class Session:
 
     async def _checkpoint_provider_retry_usage(self) -> bool:
         return await self._checkpoint_autosave("provider retry usage")
+
+    async def _checkpoint_tool_step(self, event: SessionEvent) -> None:
+        subscriber = self._auto_save_subscriber
+        if subscriber is None:
+            return
+        outcome = await subscriber.wait_for_step_save(event)
+        if isinstance(outcome, Exception):
+            raise RuntimeError("completed tool step could not be persisted") from outcome
+        if not outcome:
+            raise RuntimeError("completed tool step was not saved")
 
     async def _checkpoint_autosave(self, description: str, *, finish_on_cancel: bool = False) -> bool:
         subscriber = self._auto_save_subscriber

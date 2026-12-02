@@ -289,7 +289,11 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             self.state.append_message({"role": "assistant", "content": submitted})
             if submitted and submitted != response_content:
                 await self.event_publisher.emit(self.event_factory.text_delta(submitted))
-        await self.finish_step(latency)
+        checkpoint_tools = submitted is None and (
+            self.state.pending_step_latency is not None
+            or (pending is not None and bool(pending.response.tool_calls))
+        )
+        await self.finish_step(latency, checkpoint_tools=checkpoint_tools)
         self.clear_pending_step()
         self._ensure_tool_environment_active()
         if submitted is not None:
@@ -1328,5 +1332,8 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         self._context_pressure.observe_output(assistant_msg, response.usage)
         self.state.append_message(assistant_msg)
 
-    async def finish_step(self, latency: float) -> None:
-        await self.event_publisher.emit(self.event_factory.step_end(self.state.step_count, latency))
+    async def finish_step(self, latency: float, *, checkpoint_tools: bool = False) -> None:
+        event = self.event_factory.step_end(self.state.step_count, latency)
+        await self.event_publisher.emit(event)
+        if checkpoint_tools and self.tool_step_checkpoint is not None:
+            await self.tool_step_checkpoint(event)

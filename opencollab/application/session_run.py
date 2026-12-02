@@ -198,6 +198,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         # The session supplies its owned persistence queue after adopting this runner.
         self.provider_usage_checkpoint: Callable[[], asyncio.Task[None] | None] | None = None
         self.provider_retry_usage_checkpoint: Callable[[], Awaitable[bool]] | None = None
+        self.tool_step_checkpoint: Callable[[SessionRuntimeEvent], Awaitable[None]] | None = None
         self._on_completion_tokens: Callable[[int], None] | None = None
 
     def reset_runtime_for_user_turn(self) -> None:
@@ -423,6 +424,8 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         table = self.state.pending_events
         if not table.is_complete():
             return
+        if not table.is_empty() and self.state.pending_step_latency is None:
+            self.state.pending_step_latency = 0.0
         for message in table.ordered_results():
             self.state.append_message(message)
         table.clear()
