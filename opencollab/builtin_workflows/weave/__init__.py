@@ -89,6 +89,29 @@ def _verification_completed(executed: bool, report: object) -> bool:
         and any(report.get(field) is True for field in ("timed_out", "evidence_incomplete"))
     )
 
+def _failed_first_request(result: object, changed_files: object) -> bool:
+    return (
+        isinstance(result, Mapping)
+        and result.get("status") == "failed"
+        and result.get("steps") == 1
+        and "output" in result and result["output"] is None
+        and isinstance(changed_files, (list, tuple)) and not changed_files
+    )
+
+def _recorded_provider_failure(result: Any, changed_files: object) -> bool:
+    return _failed_first_request(result, changed_files) and result.get("reason") in (
+        "run failed: InternalServerError", "run failed: ResponsesTransientEventError",
+    )
+
+def _legacy_provider_failure(group: Mapping[str, Any]) -> bool:
+    if not _recorded_provider_failure(group.get("result"), group.get("changed_files")):
+        return False
+    verification = group.get("verification")
+    return group.get("status") == "generated" or (
+        group.get("status") == "checked" and isinstance(verification, Mapping)
+        and verification.get("executed") is True and verification.get("ok") is False
+    )
+
 
 @dataclass
 class WeaveConfig:
@@ -647,9 +670,20 @@ class _WeaveRun:
         window = max(0, min(_minimum(config.agent_seconds) - elapsed - config.main_agent_time_reserve,
                             self.seconds_left() - config.main_wall_time_reserve))
         deadline, completed, stop = time.monotonic() + window, [], "all_groups_attempted"
+        delivery_was_verified = state.data.get("delivery_ok") is True
+        repair_may_have_work = any(
+            not _recorded_provider_failure(row.get("result", row), ()) for row in state.data["repair_rounds"]
+        )
+        retry_failed_generation = not (delivery_was_verified or repair_may_have_work)
         self.persist()
         for number, group in enumerate(self.groups, 1):
             saved = state.data["groups"].get(str(number))
+            if saved and retry_failed_generation and _legacy_provider_failure(saved):
+                saved["status"] = "generation_failed"
+            if saved and saved.get("status") == "generation_failed" and not retry_failed_generation:
+                if delivery_was_verified:
+                    completed.append((group, saved["changed_files"]))
+                continue
             if saved and saved.get("status") == "checked":
                 verification = saved.get("verification")
                 if not isinstance(verification, Mapping) or _verification_completed(
@@ -698,14 +732,23 @@ class _WeaveRun:
                 if timeout <= 0:
                     stop = "main_budget_steps_or_time_reserve"
                     break
+                label = f"group-{number}"
+                previous_failures = len(self.ctx.agent_failures)
                 info = await self.solve(prompt, soft=budget, hard=cap,
-                                        steps=pass_steps, seconds=_optional(timeout), label=f"group-{number}")
+                                        steps=pass_steps, seconds=_optional(timeout), label=label)
                 if info["session_id"] is None and info["reason"] == "timeout":
                     stop = "main_budget_steps_or_time_reserve"
                     break
                 after = dict(self.adapter.source_snapshot())
                 changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
-                saved = {"status": "generated", "changed_files": changed, "result": info}
+                provider_failed = _failed_first_request(info, changed) and any(
+                    row.get("label") == label and row.get("status_code") in range(500, 600)
+                    for row in self.ctx.agent_failures[previous_failures:]
+                )
+                saved = {
+                    "status": "generation_failed" if provider_failed else "generated",
+                    "changed_files": changed, "result": info,
+                }
                 state.data["groups"][str(number)] = saved
                 self.persist("group_generated", group=group, number=number, result=info, changed_files=changed)
             targets = _affected(group, completed, saved["changed_files"],
@@ -714,10 +757,14 @@ class _WeaveRun:
             seconds = min(self.seconds_left(), max(0, group_deadline - time.monotonic())
                           + config.group_check_grace_seconds, _minimum(config.group_check_timeout))
             check = await self.check(targets, _optional(seconds))
-            saved.update(status="checked" if check._completed else "generated", verification=asdict(check))
+            status = saved["status"]
+            if check._completed and (status != "generation_failed" or check.passed):
+                status = "checked"
+            saved.update(status=status, verification=asdict(check))
             self.persist("group_checked", group=group, number=number, targets=targets, check=check,
                          changed_files=saved["changed_files"], result=saved["result"])
-            completed.append((group, saved["changed_files"]))
+            if status != "generation_failed":
+                completed.append((group, saved["changed_files"]))
         report, repair_stop = await self.repair()
         status = "completed" if report.passed else "failed" if report._completed else "unverified"
         state.data.pop("error_type", None)
