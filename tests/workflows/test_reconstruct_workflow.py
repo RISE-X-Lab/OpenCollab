@@ -797,7 +797,7 @@ async def test_reconstruct_evaluates_a_writable_file_in_a_read_only_workspace(
 
 
 @pytest.mark.parametrize("cancel", [False, True], ids=["failure", "cancel"])
-@pytest.mark.parametrize("kind", ["archive", "evaluation directory"])
+@pytest.mark.parametrize("kind", ["archive", "evaluation directory", "managed copy"])
 async def test_failed_archive_cleanup_preserves_evaluator_exit(tmp_path, monkeypatch, cancel, kind):
     archive = tmp_path / ".oc_candidates" / "iter_001.py"
     started = asyncio.Event()
@@ -805,6 +805,7 @@ async def test_failed_archive_cleanup_preserves_evaluator_exit(tmp_path, monkeyp
     unlink = Path.unlink
     rmtree = shutil.rmtree
     evaluated_paths = []
+    managed = kind == "managed copy"
     sidecar = tmp_path / "candidate.json"
     sidecar.write_text('{"offset": 0}', encoding="utf-8")
 
@@ -814,7 +815,8 @@ async def test_failed_archive_cleanup_preserves_evaluator_exit(tmp_path, monkeyp
         return unlink(path, *args, **kwargs)
 
     def fail_rmtree(path, *args, **kwargs):
-        if kind == "evaluation directory" and Path(path).name.startswith("_oc_evaluate_"):
+        prefix = "evaluation-copy-" if managed else "_oc_evaluate_"
+        if kind != "archive" and Path(path).name.startswith(prefix):
             raise OSError(errno.EIO, "candidate cleanup failed")
         return rmtree(path, *args, **kwargs)
 
@@ -824,7 +826,10 @@ async def test_failed_archive_cleanup_preserves_evaluator_exit(tmp_path, monkeyp
     async def evaluate(path, inputs):
         assert path.parent != tmp_path
         assert path.read_text(encoding="utf-8") == archive.read_text(encoding="utf-8")
-        assert path.with_suffix(".json").read_bytes() == sidecar.read_bytes()
+        if managed:
+            assert not path.with_suffix(".json").exists()
+        else:
+            assert path.with_suffix(".json").read_bytes() == sidecar.read_bytes()
         evaluated_paths.append(path)
         assert all(row["ok"] for row in await _evaluate(path, inputs))
         started.set()
@@ -832,7 +837,7 @@ async def test_failed_archive_cleanup_preserves_evaluator_exit(tmp_path, monkeyp
             await asyncio.Event().wait()
         raise evaluator_failure
 
-    task = make_task(tmp_path, evaluate=evaluate)
+    task = make_task(tmp_path, evaluate=evaluate, stage_workspace=not managed)
 
     async def run():
         try:
@@ -860,8 +865,10 @@ async def test_failed_archive_cleanup_preserves_evaluator_exit(tmp_path, monkeyp
     evaluation_path, = evaluated_paths
     assert sidecar.read_text(encoding="utf-8") == '{"offset": 0}'
     blocked = archive if kind == "archive" else evaluation_path
-    cleanup_name = archive.name if kind == "archive" else evaluation_path.parent.parent.name
-    assert f"candidate {kind} cleanup failed for {cleanup_name}" in note
+    cleanup_dir = evaluation_path.parent if managed else evaluation_path.parent.parent
+    cleanup_name = archive.name if kind == "archive" else cleanup_dir.name
+    reported_kind = "evaluation directory" if managed else kind
+    assert f"candidate {reported_kind} cleanup failed for {cleanup_name}" in note
     assert "candidate cleanup failed" in note
     assert blocked.read_text(encoding="utf-8") == CORRECT
     if kind == "archive":

@@ -124,9 +124,12 @@ def make_reconstruction_task(
     task: Task, workspace: Path, runner: CandidateRunner, tools: list[Any], log: QueryLog
 ) -> ReconstructionTask:
     """Bind one IO2Code task to the built-in workflow."""
+    run_archive = getattr(runner, "run_archive", None)
+    stage_workspace = not callable(run_archive)
+    run_candidate = runner.run if stage_workspace else run_archive
 
     async def evaluate(program: Path, inputs: list[Any]) -> list[dict[str, Any]]:
-        return await runner.run(program, task.function_name, inputs)
+        return await run_candidate(program, task.function_name, inputs)
 
     def on_example(inp: Any, out: Any, source: str) -> None:
         log.entries.append({"input": inp, "output": out, "source": source})
@@ -143,6 +146,7 @@ def make_reconstruction_task(
         outputs_match=outputs_match,
         on_example=on_example,
         candidate_file=CANDIDATE_FILE,
+        stage_workspace=stage_workspace,
         kind=task.kind,
         lo=task.lo,
         hi=task.hi,

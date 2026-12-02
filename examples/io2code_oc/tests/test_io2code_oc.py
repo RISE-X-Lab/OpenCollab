@@ -426,7 +426,10 @@ class FixtureDocker(DockerEnvironment):
 
 
 @pytest.mark.parametrize("dirty", [False, True], ids=["clean", "staged-and-working-changes"])
-async def test_reconstruction_runner_imports_archived_candidate_at_original_container_path(tmp_path, dirty) -> None:
+@pytest.mark.parametrize("entry", ["run", "run_archive"])
+async def test_reconstruction_runner_imports_archived_candidate_at_original_container_path(
+    tmp_path, dirty, entry,
+) -> None:
     workspace = tmp_path / "source"
     workspace.mkdir()
     container_workspace = tmp_path / "private checkout"
@@ -486,7 +489,7 @@ def solve(size):
     runner = DockerCandidateRunner(live, workspace, str(container_workspace), sys.executable)
     evaluator = runner.for_reconstruction(CANDIDATE_FILE, new_environment)
 
-    assert await evaluator.run(program, "solve", [1_100_000]) == [
+    assert await getattr(evaluator, entry)(program, "solve", [1_100_000]) == [
         {"ok": True, "output": [17, "v1-dirty" if dirty else "v1", "x" * 1_100_000]},
     ]
     assert (workspace / CANDIDATE_FILE).read_text() == "def solve(size):\n    return -1\n"
@@ -497,6 +500,69 @@ def solve(size):
     archive_input, = environments[0].archive_inputs
     assert archive_input.closed
     assert not live.runtime_images and live._container_id == live_id
+
+
+async def test_managed_workflow_evaluates_without_copying_the_source_checkout(tmp_path, monkeypatch) -> None:
+    from opencollab import OpenCollab
+    from opencollab.builtin_workflows import register_task
+    from opencollab.tools import builtin_tools
+    from tests.support.worktree_delivery_support import git, make_repo
+    from tests.workflows.test_reconstruct_observation_delivery import Model
+
+    workspace = make_repo(tmp_path / "source")
+    guest = tmp_path / "original guest path"
+    guest.mkdir()
+    rates = workspace / "rates"
+    rates.mkdir()
+    (rates / "value.txt").write_text("17", encoding="utf-8")
+    (workspace / "active").symlink_to(guest / "rates", target_is_directory=True)
+    git(workspace, "add", "active", "rates")
+    git(workspace, "-c", "commit.gpgsign=false", "commit", "-qm", "Record regional values")
+    original_index = (workspace / ".git" / "index").read_bytes()
+    program = """import json
+from pathlib import Path
+import subprocess
+import sys
+
+assert not subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain", "--", "active"])
+print(json.dumps([value + int(Path("active/value.txt").read_text()) for value in json.loads(sys.argv[1])]))
+"""
+    copy2 = shutil.copy2
+
+    def copy(src, dst, *args, **kwargs):
+        if Path(src) == rates / "value.txt":
+            raise OSError(errno.ENOSPC, "native evaluation directory is full")
+        return copy2(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copy2", copy)
+    monkeypatch.setattr(evaluation, "DockerEnvironment", FixtureDocker)
+    candidates = []
+
+    async def evaluate(candidate: Path, inputs):
+        candidates.append(candidate)
+        assert candidate.name == CANDIDATE_FILE and candidate.read_text(encoding="utf-8") == program
+        async with docker_evaluation_workspace(
+            workspace, candidate, CANDIDATE_FILE, image="fixture", execution_workspace=str(guest),
+        ) as (container, path):
+            result = await container.exec_cmd(shlex.join((sys.executable, path, json.dumps(inputs))))
+            assert result.returncode == 0, result.stderr
+        candidate.write_text("Discard this evaluation's temporary copy.", encoding="utf-8")
+        return [{"ok": True, "output": value} for value in json.loads(result.stdout)]
+
+    binding = ReconstructionTask(
+        input_type="integer", input_constraints="Any integer.", function_name="solve", workspace=workspace,
+        oracle=lambda x: x + 17, evaluate=evaluate, stage_workspace=False, random_inputs=lambda *_: [4, 8],
+        tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(workspace, model="fixture").workflow(
+        "reconstruct", {"task": register_task(binding), "random_share": 1, "early_stop": 1, "max_iterations": 1},
+        llm=Model(sources=[program]), budget=60_000, limit_mode="explicit", trace=False,
+    )
+    assert result.ok and result.output["promotions"] == 1, result.reason
+    assert len(set(candidates)) == 2 and all(not path.exists() for path in candidates)
+    assert (workspace / ".oc_candidates" / result.output["final_program"]).read_text() == program
+    assert (workspace / CANDIDATE_FILE).read_text() == program
+    assert (workspace / ".git" / "index").read_bytes() == original_index
 
 
 @pytest.mark.parametrize("owned_source", [False, True], ids=["local-checkout", "docker-source"])
@@ -787,6 +853,21 @@ async def test_reconstruction_runner_keeps_live_path_for_unrelated_links(tmp_pat
     runner = DockerCandidateRunner(ShellEnvironment(), tmp_path, str(tmp_path), sys.executable)
     evaluator = runner.for_reconstruction(CANDIDATE_FILE, new_environment)
     assert await evaluator.run(program, "solve", [[1, -2]]) == [{"ok": True, "output": 3}]
+
+    # Archive handoffs still need the ordinary projection for a relative checkout.
+    archive_dir = tmp_path / ".oc_candidates" / "evaluation-copy"
+    archive_dir.mkdir(parents=True)
+    (tmp_path / "local-data.txt").write_text("17", encoding="utf-8")
+    archived = archive_dir / CANDIDATE_FILE
+    archived.write_text('''from pathlib import Path
+
+root = Path(__file__).resolve().parent
+assert not (root / ".oc_candidates").exists()
+
+def solve(value):
+    return value + int((root / "local-data.txt").read_text())
+''', encoding="utf-8")
+    assert await evaluator.run_archive(archived, "solve", [3]) == [{"ok": True, "output": 20}]
 
 
 @pytest.mark.parametrize("mounted", [False, True], ids=["running", "live-workspace"])

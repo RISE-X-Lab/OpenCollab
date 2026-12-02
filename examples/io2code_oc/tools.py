@@ -30,7 +30,7 @@ from opencollab.adapters._docker_snapshot import (
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters.tools.base import Tool
 from opencollab.application.ports import EnvironmentPort
-from opencollab.builtin_workflows.reconstruct import CANDIDATES_DIR, _is_evaluation_artifact
+from opencollab.builtin_workflows.reconstruct import CANDIDATES_DIR, _is_evaluation_artifact, _open_evaluation_directory
 from opencollab.builtin_workflows.reconstruct._verification import CandidateEvaluationError, validate_evaluation_results
 
 from .tasks import Task, jsonable, outputs_match
@@ -208,7 +208,16 @@ class _ReconstructionCandidateRunner:
     async def run(self, program: Path, function_name: str, inputs: list[Any]) -> list[dict[str, Any]]:
         if not program.is_file() or not await asyncio.to_thread(self._needs_snapshot):
             return await self._live.run(program, function_name, inputs)
+        return await self._run_snapshot(program, function_name, inputs)
 
+    async def run_archive(self, archive: Path, function_name: str, inputs: list[Any]) -> list[dict[str, Any]]:
+        if await asyncio.to_thread(self._needs_snapshot):
+            return await self._run_snapshot(archive, function_name, inputs)
+        workspace = self._live._workspace
+        async with _open_evaluation_directory(archive, workspace / self._candidate_file, workspace) as candidate:
+            return await self._live.run(candidate, function_name, inputs)
+
+    async def _run_snapshot(self, program: Path, function_name: str, inputs: list[Any]) -> list[dict[str, Any]]:
         def add_runner(archive: tarfile.TarFile) -> None:
             directory = tarfile.TarInfo(RUNNER_DIR)
             directory.type = tarfile.DIRTYPE

@@ -160,6 +160,11 @@ async def run_candidate(program_path, inputs):
         return [{"ok": True, "output": value} for value in json.loads(result.stdout)]
 ```
 
+Bind this callback with `evaluate=run_candidate` and `stage_workspace=False`.
+Reconstruct supplies a fresh copy of the candidate file and the callback
+prepares the same-path checkout. The copy lasts through the callback and
+preserves the filename and file mode.
+
 Set `execution_workspace` to the original absolute path written into the links
 when it differs from the resolved host path. For an owned Docker agent container
 with the host checkout bind-mounted, pass `source=agent_environment` in place of

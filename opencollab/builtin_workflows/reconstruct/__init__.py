@@ -142,6 +142,8 @@ class ReconstructionTask:
     one ``{"ok": True, "output": ...}`` or ``{"ok": False, "error": ...}``
     per input. The evaluator receives a temporary copy in a staged workspace
     with links to the candidate's sibling files and packages.
+    Set ``stage_workspace=False`` when the evaluator prepares its own workspace.
+    In that mode it receives a detached copy with the candidate filename and mode.
     Execute the copy in the agent's environment, never in the harness process.
     ``tools`` are handed to every coding session.
     ``random_inputs(k, exclude)`` draws fresh inputs from a source
@@ -167,6 +169,7 @@ class ReconstructionTask:
     lo: float | None = None
     hi: float | None = None
     is_float: bool = False
+    stage_workspace: bool = True
 
 
 _REGISTRY: dict[str, ReconstructionTask] = {}
@@ -246,6 +249,17 @@ def _remove_candidate_file(path: Path, kind: str, error: BaseException | None = 
         if error is None:
             raise
         add_exception_note(error, f"candidate {kind} cleanup failed for {path.name} ({cleanup_error})")
+
+
+def _remove_evaluation_directory(path: Path, error: BaseException | None) -> bool:
+    try:
+        shutil.rmtree(path)
+    except OSError as cleanup_error:
+        if error is None:
+            raise
+        add_exception_note(error, f"candidate evaluation directory cleanup failed for {path.name} ({cleanup_error})")
+        return False
+    return True
 
 
 def _archive_candidate(program: Path, candidates_dir: Path, iteration: int) -> Path:
@@ -631,7 +645,10 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
             staged.mkdir(parents=True)
             visible.symlink_to(staged.relative_to(directory), target_is_directory=True)
         staged_root = staged
-        excluded = {directory, owner, Path(os.path.abspath(archive.parent))}
+        excluded = {
+            directory, owner, Path(os.path.abspath(archive.parent)),
+            Path(os.path.abspath(workspace / CANDIDATES_DIR)),
+        }
         sidecar_prefix = f"{candidate_source.stem}."
         linked_sidecars: set[tuple[int, int]] = set()
         private_copies: dict[tuple[int, int], Path] = {}
@@ -865,14 +882,25 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
         error = exc
         raise
     finally:
-        try:
-            shutil.rmtree(directory)
-        except OSError as exc:
-            if error is None:
-                raise
-            add_exception_note(error, f"candidate evaluation directory cleanup failed for {directory.name} ({exc})")
-        else:
+        if _remove_evaluation_directory(directory, error):
             _remove_candidate_file(owner, "evaluation registration", error)
+
+
+@asynccontextmanager
+async def _open_candidate_copy(archive: Path, program: Path) -> AsyncIterator[Path]:
+    directory = Path(mkdtemp(prefix="evaluation-copy-", dir=archive.parent))
+    candidate = directory / program.name
+    error = None
+    try:
+        await await_owned_operation(
+            asyncio.to_thread(shutil.copy2, archive, candidate), propagate_cancellation=True,
+        )
+        yield candidate
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        _remove_evaluation_directory(directory, error)
 
 
 @asynccontextmanager
@@ -1016,7 +1044,11 @@ async def _run_reconstruction(ctx: Any, args: dict[str, Any], resources: AsyncEx
     async def failures(path: Path | None) -> list[str]:
         if path is None or not path.is_file():
             return [f"{task.candidate_file} is missing"]
-        async with _open_evaluation_directory(path, program, workspace) as evaluation_path:
+        staging = (
+            _open_evaluation_directory(path, program, workspace)
+            if task.stage_workspace else _open_candidate_copy(path, program)
+        )
+        async with staging as evaluation_path:
             results = await task.evaluate(evaluation_path, deepcopy([inp for inp, _ in examples]))
             validate_evaluation_results(results, len(examples))
             out = []
