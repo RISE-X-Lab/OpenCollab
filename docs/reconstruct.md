@@ -137,6 +137,9 @@ links and the candidate path. When tracked entries resolve under a single
 indexed spelling, the copy stores their content at that spelling. Git can list
 the additional paths as untracked entries. A linked Git worktree carries its
 private index and the shared repository data into the evaluation container.
+When Git is available, both staging modes refresh file stats in the private
+index for paths with an unset or unspecified `filter` attribute. This lets Git
+drop clean files when narrowing the checkout and retain local edits.
 An initialized Git submodule can serve as the workspace and carries its own
 repository metadata. When Git metadata is relocated, location conditions retain
 their source checkout decisions. Included files in the archive use their copied
