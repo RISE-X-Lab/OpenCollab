@@ -7,7 +7,8 @@ import os
 from typing import Any, Literal
 
 from opencollab.adapters.storage import SessionStore
-from opencollab.application.ports import TracePort
+from opencollab.application.exception_notes import add_exception_note
+from opencollab.application.ports import TracePort, _checkpoint_publication, _CheckpointPublication
 from opencollab.application.workflow import WorkflowContext
 from opencollab.bootstrap.session_factory import WORKFLOW_MANIFEST_FILENAME
 
@@ -57,6 +58,30 @@ def _workflow_manifest_payload(
         ),
     }
 
+def _save_workflow_manifest(path: str | os.PathLike[str], manifest: dict[str, Any]) -> None:
+    store = SessionStore()
+    filename = os.fspath(path)
+    if manifest.get("evidence_complete") is not True:
+        store.save_manifest(filename, manifest)
+        return
+    publication = _CheckpointPublication(filename)
+    token = _checkpoint_publication.set(publication)
+    try:
+        store.save_manifest(filename, manifest)
+    except BaseException as failure:
+        if publication.visible:
+            # Directory sync can fail after the complete manifest becomes visible.
+            try:
+                store.save_manifest(filename, {**manifest, "evidence_complete": False})
+            except BaseException as restore_error:
+                add_exception_note(
+                    failure,
+                    f"incomplete workflow manifest restoration failed: {type(restore_error).__name__}: {restore_error}",
+                )
+        raise
+    finally:
+        _checkpoint_publication.reset(token)
+
 def _write_workflow_manifest(
     save_dir: str,
     *,
@@ -92,4 +117,4 @@ def _write_workflow_manifest(
             failure_type=failure_type,
             evidence_complete=evidence_complete,
         )
-    SessionStore().save_manifest(os.path.join(save_dir, WORKFLOW_MANIFEST_FILENAME), manifest)
+    _save_workflow_manifest(os.path.join(save_dir, WORKFLOW_MANIFEST_FILENAME), manifest)

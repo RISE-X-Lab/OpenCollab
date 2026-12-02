@@ -32,14 +32,13 @@ from opencollab.adapters.safe_files import (
     ensure_directory_no_symlinks,
     read_regular_text,
 )
-from opencollab.adapters.storage import SessionStore
 from opencollab.adapters.trace import Tracer
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.ports import EnvironmentPort
 from opencollab.application.run_control import RunControl
 from opencollab.bootstrap._workflow_runtime_cleanup import _sticky_tracer_failure
-from opencollab.bootstrap._workflow_runtime_manifest import _snapshot_workflow_args
+from opencollab.bootstrap._workflow_runtime_manifest import _save_workflow_manifest, _snapshot_workflow_args
 from opencollab.bootstrap.agent_profiles import SingleAgentProfile, resolve_agent_profile
 from opencollab.bootstrap.agent_runtime import (
     AgentRuntimeLifecycleError,
@@ -244,7 +243,7 @@ def _settle_programmatic_workflow_manifest(
             manifest["reason"] = "environment_cleanup_failed"
             manifest["failure_type"] = "ProgrammaticLifecycleError"
         manifest["evidence_complete"] = cleanup_succeeded
-        SessionStore().save_manifest(path, manifest)
+        _save_workflow_manifest(path, manifest)
     except BaseException as exc:
         return exc
     return None

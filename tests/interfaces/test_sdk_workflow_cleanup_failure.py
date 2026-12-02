@@ -10,11 +10,12 @@ from pathlib import Path
 import pytest
 
 from opencollab import OpenCollab, RunError
-from opencollab.adapters import _env_local
+from opencollab.adapters import _env_local, safe_files
 from opencollab.adapters.llm.client import LLMClient
 from opencollab.application.session import Session
 from opencollab.bootstrap._workflow_runtime_session import WorkflowSessionFactory
 from opencollab.bootstrap.workflow_runtime import WorkflowDeadlineExceeded
+from opencollab.environments import local_environment
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 from tests.support.worktree_delivery_support import make_repo
 
@@ -345,3 +346,85 @@ async def test_workflow_cleanup_preserves_outcome_and_errors(tmp_path, monkeypat
         for environment, scratch in owned_files:
             if scratch.exists():
                 await environment.cleanup()
+
+
+@pytest.mark.parametrize("fault", ["none", "before-rename", "directory-sync", "both-syncs"])
+@pytest.mark.parametrize("owned", [False, True], ids=["caller-environment", "owned-environment"])
+async def test_workflow_evidence_agrees_with_final_manifest_publication(
+    tmp_path, monkeypatch, fault, owned,
+):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    artifacts = tmp_path / "artifacts"
+    manifest = artifacts / "workflow.json"
+    publish_error = OSError(errno.EIO, "manifest metadata write interrupted")
+    restore_error = OSError(errno.EIO, "incomplete manifest directory sync interrupted")
+    observed, calls = [], []
+    sync = safe_files._fsync_directory
+    replace = safe_files.os.replace
+
+    def sync_directory(path):
+        if fault in {"directory-sync", "both-syncs"} and path == artifacts and manifest.is_file():
+            checkpoint = json.loads(manifest.read_text())
+            if checkpoint["evidence_complete"] and not observed:
+                observed.append(checkpoint)
+                raise publish_error
+            if fault == "both-syncs" and observed and not checkpoint["evidence_complete"]:
+                raise restore_error
+        sync(path)
+
+    def replace_file(source, destination, **kwargs):
+        if fault == "before-rename" and Path(destination) == manifest:
+            checkpoint = json.loads(Path(source).read_text())
+            if checkpoint["evidence_complete"]:
+                observed.append(checkpoint)
+                raise publish_error
+        return replace(source, destination, **kwargs)
+
+    def respond(request):
+        calls.append(json.loads(request.content)["model"])
+        return completion_http_response(request, text="Verified inventory subtotal 42.", output_tokens=5)
+
+    monkeypatch.setattr(safe_files, "_fsync_directory", sync_directory)
+    monkeypatch.setattr(safe_files.os, "replace", replace_file)
+    install_sdk_transport(monkeypatch, "openai", respond)
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    environment = None if owned else local_environment(workspace)
+    client = OpenCollab(
+        workspace, model="fixture-model", provider="openai", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1",
+        environment=environment,
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+
+    async def flow(ctx, _):
+        subtotal = await ctx.agent("Verify the inventory subtotal.", tools=[])
+        (workspace / "subtotal.txt").write_text(subtotal + "\n")
+        return subtotal
+
+    task = client.workflow(flow, artifacts=artifacts, trace=False, run_id="subtotal", budget=20_000, timeout=8)
+    try:
+        if fault == "none":
+            result = await task
+            assert result.ok and result.output == "Verified inventory subtotal 42."
+            assert result.tokens == 7
+        else:
+            with pytest.raises(RunError) as error:
+                await task
+            assert publish_error in _causes(error.value)
+            if fault == "both-syncs":
+                assert any(str(restore_error) in note for note in publish_error.__notes__)
+            assert len(observed) == 1 and observed[0]["tokens_spent"] == 7
+    finally:
+        if environment is not None:
+            await environment.cleanup()
+    saved = json.loads(manifest.read_text()) if manifest.exists() else None
+    assert calls == ["fixture-model"]
+    assert (workspace / "subtotal.txt").read_text() == "Verified inventory subtotal 42.\n"
+    if fault == "before-rename" and not owned:
+        assert saved is None
+    else:
+        assert saved["run_id"] == "subtotal" and saved["tokens_spent"] == 7
+        assert saved["evidence_complete"] is (fault == "none")
