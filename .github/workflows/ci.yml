@@ -16,7 +16,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     # Allow the full suite and the Python 3.12 DOM checks to finish on hosted runners.
-    timeout-minutes: 55
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
