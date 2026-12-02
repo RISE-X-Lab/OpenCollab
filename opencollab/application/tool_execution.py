@@ -499,10 +499,24 @@ class ToolExecutionUseCase(ToolExecutionRuntimeMixin):
             )
 
             observations = ToolFactsCollector()
+            completed_on_cancel: tuple[str, float] | None = None
+            cancellation: asyncio.CancelledError | None = None
+
+            def remember_completed_output(output: str, latency: float) -> None:
+                nonlocal completed_on_cancel
+                completed_on_cancel = output, latency
+
             try:
                 tool_output, tool_latency = await self.execute_tool(
                     tool, args, tool_id=tool_id, observations=observations,
+                    on_cancelled_result=remember_completed_output,
                 )
+            except asyncio.CancelledError as exc:
+                if completed_on_cancel is None:
+                    raise
+                # Record the completed result before propagating the caller's stop.
+                tool_output, tool_latency = completed_on_cancel
+                cancellation = exc
             finally:
                 facts = observations.close()
             result_key = _result_content_hash(tool_output)
@@ -574,6 +588,8 @@ class ToolExecutionUseCase(ToolExecutionRuntimeMixin):
                 self.state.submitted_summary = summary
                 if self._on_submission_accepted is not None:
                     self._on_submission_accepted(summary)
+            if cancellation is not None:
+                raise cancellation
             await self._emit_observation(
                 lambda: self.event_factory.tool_end(
                     tool.name, tool_latency, tool_id

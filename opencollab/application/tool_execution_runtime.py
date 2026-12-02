@@ -243,12 +243,9 @@ class ToolExecutionRuntimeMixin:
         *,
         tool_id: str | None = None,
         observations: ToolFactsCollector | None = None,
+        on_cancelled_result: Callable[[str, float], None] | None = None,
     ) -> tuple[str, float]:
-        """Run one tool, mapping any exception to an error string.
-
-        Returns ``(output, latency_seconds)`` — never raises, so one failing
-        tool cannot abort the rest of the batch.
-        """
+        """Return a tool's output and latency, mapping tool errors to text."""
         start = time.monotonic()
         if self.environment_revoked:
             return "Error: Skipped because the execution environment has been revoked.", 0.0
@@ -300,7 +297,10 @@ class ToolExecutionRuntimeMixin:
                 except Exception:
                     pass
                 else:
-                    self._remember_deferred_outcome(outcome)
+                    if on_cancelled_result is None:
+                        self._remember_deferred_outcome(outcome)
+                    elif isinstance(outcome, str):
+                        on_cancelled_result(outcome, time.monotonic() - start)
             raise
         except PermissionError as e:
             result = f"Permission denied: {e}"

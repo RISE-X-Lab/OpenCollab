@@ -8,6 +8,7 @@ import json
 import pytest
 
 import opencollab
+from opencollab.adapters.tools.fs import FileWriteTool
 from opencollab.adapters.tools.human import AskUserTool
 from opencollab.application.event_bus import EventBus
 from opencollab.bootstrap import build_session, load_session
@@ -195,4 +196,208 @@ async def test_cancelled_generation_preserves_text_usage_and_reusable_native_his
         if next_session is not session:
             await next_session.aclose()
         await session.aclose()
+        await environment.cleanup()
+
+
+@pytest.mark.parametrize("stop", ["before-answer", "answer-completed", "tool-end"])
+async def test_resume_preserves_delivered_human_answer(tmp_path, monkeypatch, stop):
+    saved = tmp_path / "session.json"
+    recovered = tmp_path / "reopened.json"
+    document = tmp_path / "choice.txt"
+    requests, questions, completed_answers = [], [], []
+    entered, finished, release_observer = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    resumed = turn = None
+    question = "Which label should I save?"
+
+    def stop_after_answer(owner):
+        completed_answers.append(owner.result())
+        turn.cancel()
+
+    class AskPolicy:
+        def __init__(self, label):
+            self.label = label
+
+        async def ask(self, prompt):
+            questions.append(prompt)
+            if self.label == "blue":
+                entered.set()
+                if stop == "before-answer":
+                    await asyncio.Future()
+                if stop == "answer-completed":
+                    asyncio.get_running_loop().call_soon(stop_after_answer, asyncio.current_task())
+            return self.label
+
+    async def observe(event):
+        if stop == "tool-end" and event.type == "tool_end":
+            finished.set()
+            await release_observer.wait()
+
+    def respond(request):
+        messages = json.loads(request.content)["messages"]
+        requests.append(messages)
+        answers = {row["tool_call_id"]: row["content"] for row in messages if row["role"] == "tool"}
+        if "saved-label" in answers:
+            return completion_http_response(request, text="Saved the requested label.")
+        label = next((value for value in answers.values() if value in {"blue", "red"}), None)
+        if label is None:
+            identity = "question-first" if len(requests) == 1 else "question-again"
+            call = tool_call(identity, "ask_user", json.dumps({"question": question}))
+        else:
+            call = tool_call("saved-label", "file_write", json.dumps({
+                "mode": "create", "path": document.name, "content": label + "\n",
+            }))
+        return _tool_response(request, "chat", [call], "Working on the label.")
+
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    install_sdk_transport(monkeypatch, "openai", respond)
+    environment = local_environment(tmp_path)
+
+    def agent():
+        return Agent(
+            name="reporter", system_prompt="Save the selected label.", model="gpt-4o", provider="openai",
+            api_key=tmp_path.name, base_url="https://fixture.invalid/v1", wire_protocol="chat_completions",
+            tools=[AskUserTool(), *builtin_tools("file_write")],
+        )
+
+    session = build_session(
+        agent=agent(), env=environment, ask_policy=AskPolicy("blue"), event_sink=EventBus(observe),
+        auto_save_path=str(saved), max_budget_tokens=30_000,
+    )
+    try:
+        await session.add_user_message("Ask me which label to save.")
+        turn = asyncio.create_task(session.run_loop())
+        await asyncio.wait_for(entered.wait(), 5)
+        if stop == "before-answer":
+            turn.cancel()
+        if stop == "tool-end":
+            await asyncio.wait_for(finished.wait(), 5)
+            turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(turn, 6)
+        assert completed_answers == (["blue"] if stop == "answer-completed" else [])
+        await session.aclose()
+        persisted = json.loads(saved.read_text())
+        before_resume = next(row["content"] for row in persisted["messages"]
+                             if row.get("tool_call_id") == "question-first")
+        assert persisted["session_state"]["used_tokens"] == 4
+
+        resumed = load_session(
+            str(saved), agent=agent(), env=environment, ask_policy=AskPolicy("red"),
+            auto_save_path=str(recovered), max_budget_tokens=30_000,
+        )
+        await resumed.add_user_message("Continue and save the label.")
+        assert await asyncio.wait_for(resumed.run_loop(), 8) == "Saved the requested label."
+        after_resume = next(row["content"] for row in requests[1] if row.get("tool_call_id") == "question-first")
+        assert after_resume == before_resume
+        if stop == "before-answer":
+            assert "outcome is unknown" in before_resume
+            assert document.read_text() == "red\n"
+            assert questions == [question, question]
+            assert len(requests) == 4
+        else:
+            assert before_resume == "blue"
+            assert document.read_text() == "blue\n"
+            assert questions == [question]
+            assert len(requests) == 3
+        assert json.loads(recovered.read_text())["session_state"]["used_tokens"] == 4 * len(requests)
+    finally:
+        release_observer.set()
+        if turn is not None and not turn.done():
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+        await session.aclose()
+        if resumed is not None:
+            await resumed.aclose()
+        await environment.cleanup()
+
+
+async def test_cancelled_batch_keeps_completed_file_write_and_serial_order(tmp_path, monkeypatch):
+    saved = tmp_path / "session.json"
+    document = tmp_path / "report.txt"
+    later = tmp_path / "later.txt"
+    initial = tmp_path / "inventory.txt"
+    initial.write_text("Inventory verified.\n")
+    requests, completed_writes = [], []
+    tracer = FakeTracer()
+    resumed = turn = None
+
+    def stop_after_write(owner):
+        completed_writes.append(owner.result())
+        turn.cancel()
+
+    class WriteAtBoundary(FileWriteTool):
+        async def execute_with_runtime(self, params, runtime):
+            result = await super().execute_with_runtime(params, runtime)
+            assert document.read_text() == "Complete.\n"
+            asyncio.get_running_loop().call_soon(stop_after_write, asyncio.current_task())
+            return result
+
+    def respond(request):
+        requests.append(json.loads(request.content)["messages"])
+        if len(requests) > 1:
+            return completion_http_response(request, text="The report is ready.")
+        calls = [
+            tool_call("read-first", "file_read", json.dumps({"path": initial.name})),
+            tool_call("write-report", "file_write", json.dumps({
+                "mode": "create", "path": document.name, "content": "Complete.\n",
+            })),
+            tool_call("write-next", "file_write", json.dumps({
+                "mode": "create", "path": later.name, "content": "Next.\n",
+            })),
+        ]
+        return _tool_response(request, "chat", calls, "Writing the report.")
+
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    install_sdk_transport(monkeypatch, "openai", respond)
+    environment = local_environment(tmp_path)
+
+    def agent():
+        return Agent(
+            name="reporter", system_prompt="Save the inventory report.", model="gpt-4o", provider="openai",
+            api_key=tmp_path.name, base_url="https://fixture.invalid/v1", wire_protocol="chat_completions",
+            tools=[WriteAtBoundary(), *builtin_tools("file_read")],
+        )
+
+    session = build_session(
+        agent=agent(), env=environment, auto_save_path=str(saved), tracer=tracer, max_budget_tokens=30_000,
+    )
+    try:
+        await session.add_user_message("Save the inventory report.")
+        turn = asyncio.create_task(session.run_loop())
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(turn, 6)
+        await session.aclose()
+        assert len(completed_writes) == 1
+        assert document.read_text() == "Complete.\n"
+        assert not later.exists()
+        persisted = json.loads(saved.read_text())
+        rows = [row for row in persisted["messages"] if row["role"] == "tool"]
+        assert [row["tool_call_id"] for row in rows] == ["read-first", "write-report", "write-next"]
+        assert "Inventory verified." in rows[0]["content"]
+        assert rows[1]["content"] == completed_writes[0]
+        assert "outcome is unknown" in rows[2]["content"]
+        assert persisted["session_state"]["used_tokens"] == 4
+        receipts = persisted["session_state"]["loop_checkpoint_results"]
+        assert [row["tool_call_id"] for row in receipts] == ["read-first", "write-report"]
+        traces = [step["payload"] for step in tracer.steps if step["step_type"] == "tool_exec"]
+        assert [trace["tool_call_id"] for trace in traces] == ["read-first", "write-report"]
+        assert traces[1]["result"] == completed_writes[0]
+
+        resumed = load_session(str(saved), agent=agent(), env=environment, max_budget_tokens=30_000)
+        await resumed.add_user_message("Continue with the report.")
+        assert await asyncio.wait_for(resumed.run_loop(), 8) == "The report is ready."
+        wire_results = [(row["tool_call_id"], row["content"]) for row in requests[1] if row["role"] == "tool"]
+        assert wire_results == [(row["tool_call_id"], row["content"]) for row in rows]
+        assert resumed.used_tokens == 8
+    finally:
+        if turn is not None and not turn.done():
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+        await session.aclose()
+        if resumed is not None:
+            await resumed.aclose()
         await environment.cleanup()
