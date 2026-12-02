@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import importlib.util
+import io
 import json
 import os
 import py_compile
@@ -12,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
@@ -632,6 +634,89 @@ value.write_text("99")
     assert candidate.read_text() == "print(-1)\n"
     assert source_value.read_text() == "17"
     assert (workspace / ".git" / "index").read_bytes() == index
+
+
+@pytest.mark.parametrize("candidate", ["src/PROGRAM.py", "published/PROGRAM.py"])
+def test_docker_evaluation_archive_preserves_source_path_spellings(tmp_path, monkeypatch, candidate) -> None:
+    guest = PurePosixPath("/opt/project data")
+    rates = tmp_path / "rates"
+    rates.mkdir()
+    (rates / "value.txt").write_text("17")
+    normalized = rates / "caf\u00e9.txt"
+    normalized.write_text("31")
+    candidate_directory = tmp_path / "Src"
+    candidate_directory.mkdir()
+    (candidate_directory / "program.py").write_text("print(11)\n")
+    (tmp_path / "published").symlink_to(guest / "src")
+    (tmp_path / "absolute_rates").symlink_to(guest / "Rates")
+    (tmp_path / "relative_rates").symlink_to("Rates/Value.txt")
+    (tmp_path / "unicode_rates").symlink_to("rates/cafe\u0301.txt")
+    (tmp_path / "external").symlink_to("/opt/other project/Rates")
+    (tmp_path / "missing").symlink_to("rates/Absent.txt")
+    programs = tmp_path / ".oc_candidates"
+    programs.mkdir()
+    program = programs / "best.py"
+    program.write_text("print(42)\n")
+    spellings = {
+        tmp_path / "Rates": rates,
+        rates / "Value.txt": rates / "value.txt",
+        rates / "cafe\u0301.txt": normalized,
+        tmp_path / "src": candidate_directory,
+        candidate_directory / "PROGRAM.py": candidate_directory / "program.py",
+    }
+    lstat = Path.lstat
+    monkeypatch.setattr(Path, "lstat", lambda path: lstat(spellings.get(path, path)))
+
+    with io.BytesIO() as data:
+        workspace_archive = snapshot._evaluation_workspace_archive(
+            data, tmp_path, program, PurePosixPath(candidate), execution_workspace=guest,
+            exclude=lambda path: path.is_relative_to(programs),
+        )
+        with tarfile.open(fileobj=data, mode="r:") as archive:
+            assert archive.getmember("absolute_rates").linkname == str(guest / "Rates")
+            assert archive.getmember("relative_rates").linkname == "Rates/Value.txt"
+            assert archive.getmember("unicode_rates").linkname == "rates/cafe\u0301.txt"
+            assert archive.getmember("external").linkname == "/opt/other project/Rates"
+            assert archive.getmember("missing").linkname == "rates/Absent.txt"
+            for name, link in {
+                "Rates": "rates", "rates/Value.txt": "value.txt", "rates/cafe\u0301.txt": normalized.name,
+                "src": "Src", "Src/PROGRAM.py": "program.py",
+            }.items():
+                member = archive.getmember(name)
+                assert member.issym() and member.linkname == link
+            names = archive.getnames()
+            assert names.count("Src/program.py") == 1
+            assert "src/PROGRAM.py" not in names and "rates/Absent.txt" not in names
+            if workspace_archive.deferred_program is not None:
+                assert workspace_archive.candidate == PurePosixPath("Src/program.py")
+                staged = workspace_archive.deferred_program
+            else:
+                staged = "Src/program.py"
+            file = archive.extractfile(staged)
+            assert file is not None
+            assert file.read() == b"print(42)\n"
+    assert (candidate_directory / "program.py").read_text() == "print(11)\n"
+
+
+def test_docker_evaluation_archive_keeps_distinct_directory_entries(tmp_path) -> None:
+    source = tmp_path / "Rates.txt"
+    source.write_text("17")
+    separate = tmp_path / "rates.txt"
+    if separate.exists():
+        pytest.skip("requires a case-sensitive source filesystem")
+    os.link(source, separate)
+    (tmp_path / "value").symlink_to(separate.name)
+    program = tmp_path / "candidate.py"
+    program.write_text("print(42)\n")
+    with io.BytesIO() as data:
+        snapshot._evaluation_workspace_archive(
+            data, tmp_path, program, PurePosixPath(program.name), execution_workspace=PurePosixPath("/workspace"),
+            exclude=lambda _path: False,
+        )
+        with tarfile.open(fileobj=data, mode="r:") as archive:
+            assert not archive.getmember(source.name).issym()
+            assert not archive.getmember(separate.name).issym()
+            assert archive.getmember("value").linkname == separate.name
 
 
 @pytest.mark.parametrize(

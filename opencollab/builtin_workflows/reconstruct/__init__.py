@@ -23,7 +23,6 @@ import shutil
 import stat
 import subprocess
 import tokenize
-import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
@@ -36,6 +35,7 @@ from typing import Any, Awaitable, Callable, Sequence
 from filelock import AsyncFileLock
 
 from opencollab._git_config import project_git_configurations
+from opencollab._path_spelling import _directory_entry, _path_alias_key
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.tool_execution import _TOOL_ERROR_PREFIXES, _WRITE_TOOLS, _bash_likely_mutates
@@ -491,10 +491,6 @@ def _tracked_workspace_files(workspace: Path) -> set[str] | None:
     return {os.fspath(workspace / os.fsdecode(name)) for name in names.split(b"\x00") if name}
 
 
-def _path_alias_key(path: str) -> str:
-    return unicodedata.normalize("NFC", path).casefold()
-
-
 def _relative_to_physical_workspace(path: Path, workspace: Path) -> Path | None:
     if path.is_relative_to(workspace):
         return path.relative_to(workspace)
@@ -514,28 +510,10 @@ def _source_entry_path(
 ) -> Path:
     parent = workspace
     for name in relative.parts:
-        entries = source_entries.get(parent)
-        if entries is None:
-            try:
-                entries = {entry.name: entry for entry in parent.iterdir()}
-            except (FileNotFoundError, NotADirectoryError, PermissionError):
-                entries = {}
-            source_entries[parent] = entries
         requested = parent / name
-        parent = requested
-        if name in entries:
-            continue
-        key = _path_alias_key(name)
-        for entry in entries.values():
-            if _path_alias_key(entry.name) != key:
-                continue
-            try:
-                if os.path.samestat(entry.lstat(), requested.lstat()):
-                    spellings[requested.relative_to(workspace)] = entry.relative_to(workspace)
-                    parent = entry
-                    break
-            except OSError:
-                continue
+        parent = _directory_entry(requested, source_entries)
+        if requested != parent:
+            spellings[requested.relative_to(workspace)] = parent.relative_to(workspace)
     return parent.relative_to(workspace)
 
 

@@ -131,9 +131,11 @@ Native staging redirects absolute directory links that target the checkout
 into the staged copy. Git reports changes to tracked links whose targets
 were rewritten. Use a private container at the original path when evaluation
 depends on the literal links or the original Git status. This preserves the
-link bytes and resolves the archived candidate within that container. A linked
-Git worktree carries its private index and the shared repository data into the
-evaluation container.
+link bytes and resolves the archived candidate within that container. The copy
+includes alternate spellings that the source filesystem resolves for internal
+links and the candidate path. Git can list these additional spellings as
+untracked entries. A linked Git worktree carries its private index and the
+shared repository data into the evaluation container.
 An initialized Git submodule can serve as the workspace and carries its own
 repository metadata. When Git metadata is relocated, location conditions retain
 their source checkout decisions. Included files in the archive use their copied

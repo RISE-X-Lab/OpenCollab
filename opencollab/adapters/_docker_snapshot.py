@@ -23,6 +23,7 @@ from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters._env_local import LocalEnvironment
 from opencollab.adapters._env_vm import VMEnvironment, VMTransportError
 from opencollab.adapters._env_worktree import WorktreeEnvironment
+from opencollab.adapters._evaluation_workspace_paths import _candidate_archive_path, _preserve_archive_spellings
 from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
 from opencollab.adapters._team_candidate_environment import _TeamCandidateEnvironment
 from opencollab.adapters.safe_anchored_files import open_regular_read_at
@@ -518,21 +519,28 @@ def _evaluation_workspace_archive(
     program: Path,
     candidate: PurePosixPath,
     *,
+    execution_workspace: PurePosixPath,
     exclude: Callable[[Path], bool],
     add_files: Callable[[tarfile.TarFile], None] | None = None,
 ) -> _EvaluationWorkspaceArchive:
     if candidate.is_absolute() or not candidate.parts or ".." in candidate.parts:
         raise ValueError("The evaluation candidate must have a workspace-relative filename")
-    parent = workspace.joinpath(*candidate.parent.parts)
+    directories: dict[Path, dict[str, Path]] = {}
+    placement = _candidate_archive_path(workspace, candidate, directories)
+    logical_candidate = placement if placement is not None else candidate
+    parent = workspace / logical_candidate.parent
     if not program.is_file():
         raise ValueError("Evaluation requires an archived candidate file")
     # Keep a live candidate link when evaluating that directory entry itself.
-    if program.parent.resolve() / program.name != parent.resolve() / candidate.name:
-        program = program.resolve(strict=True)
+    supplied = program.parent.resolve() / program.name
+    if supplied != parent.resolve() / logical_candidate.name:
+        requested = workspace / candidate
+        if candidate == logical_candidate or supplied != requested.parent.resolve() / requested.name:
+            program = program.resolve(strict=True)
     deferred = None
-    if any(workspace.joinpath(*prefix.parts).is_symlink() for prefix in candidate.parents):
+    if placement is None:
         deferred = f".oc-evaluation-program-{uuid.uuid4().hex}"
-    destination = deferred or candidate.as_posix()
+    destination = deferred or logical_candidate.as_posix()
     destination_path = workspace / destination
 
     def omitted(path: Path) -> bool:
@@ -565,10 +573,13 @@ def _evaluation_workspace_archive(
                         continue
                 archive.add(source, arcname=relative, recursive=False)
         archive.add(program, arcname=destination, recursive=False)
+        write_candidate = _preserve_archive_spellings(
+            archive, workspace, execution_workspace, candidate, placement, directories,
+        )
         if add_files is not None:
             add_files(archive)
     file.seek(0)
-    return _EvaluationWorkspaceArchive(file, candidate, deferred)
+    return _EvaluationWorkspaceArchive(file, write_candidate, deferred)
 
 
 @asynccontextmanager
@@ -595,7 +606,7 @@ async def _open_docker_workspace_archive(
         archive = await await_owned_operation(
             asyncio.to_thread(
                 _evaluation_workspace_archive, file, workspace_root, program, candidate,
-                exclude=exclude, add_files=add_files,
+                execution_workspace=PurePosixPath(workspace), exclude=exclude, add_files=add_files,
             ),
             propagate_cancellation=True,
         )
