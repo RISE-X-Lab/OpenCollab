@@ -615,11 +615,15 @@ class Session:
             raise SessionBusyError("session already has an active turn")
         async with self._turn_lock:
             async with self._turn_autosave_access():
-                self.state.append_queued_external_user_turn(
-                    content, defer=not self.state.pending_events.is_empty()
-                )
-                self.state.reset_for_user_turn()
-                self.runner.reset_runtime_for_user_turn()
+                deferred = not self.state.pending_events.is_empty()
+                self.state.append_queued_external_user_turn(content, defer=deferred)
+                if deferred and self.state.submitted_summary is not None:
+                    # The admission autosave may be reopened before the child reply arrives.
+                    self.state.resume_to_idle()
+                    self.state.set_phase(SessionPhase.AWAITING_EVENTS)
+                else:
+                    self.state.reset_for_user_turn()
+                    self.runner.reset_runtime_for_user_turn()
                 await self.event_bus.emit(SessionEvent(type="user_message_appended"))
 
     def apply_launch(self, launch: "LaunchSpec") -> None:

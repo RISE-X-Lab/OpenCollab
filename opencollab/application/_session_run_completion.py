@@ -277,6 +277,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             else (self.state.pending_step_latency or 0.0)
         )
         submitted = self.state.submitted_summary
+        queued_submission = submitted is not None and self.state.pending_external_user_turn is not None
         if submitted is not None:
             # The assistant response also survives deferred work and reloads,
             # where the in-memory pending response has already been cleared.
@@ -287,16 +288,22 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             if isinstance(response_content, str):
                 response_content = response_content.strip()
             self.state.append_message({"role": "assistant", "content": submitted})
+            if queued_submission:
+                self.state.reset_for_user_turn()
+                self.reset_runtime_for_user_turn()
+                self._claim_followup_turn()
             if submitted and submitted != response_content:
                 await self.event_publisher.emit(self.event_factory.text_delta(submitted))
-        checkpoint_tools = submitted is None and (
-            self.state.pending_step_latency is not None
-            or (pending is not None and bool(pending.response.tool_calls))
+        checkpoint_tools = queued_submission or (
+            submitted is None and (
+                self.state.pending_step_latency is not None
+                or (pending is not None and bool(pending.response.tool_calls))
+            )
         )
         await self.finish_step(latency, checkpoint_tools=checkpoint_tools)
         self.clear_pending_step()
         self._ensure_tool_environment_active()
-        if submitted is not None:
+        if submitted is not None and not queued_submission:
             self.state.submitted_summary = None
             self.state.transition_to(SessionPhase.DONE, reason="submitted")
             return

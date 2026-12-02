@@ -415,6 +415,12 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         """
         return self.is_terminal_phase() or self.state.phase is SessionPhase.AWAITING_EVENTS
 
+    def _claim_followup_turn(self) -> None:
+        self.state.consume_queued_external_user_turn()
+        self._turn_start_message_index = len(self.state.messages)
+        self.state.start_active_turn(self._turn_start_message_index)
+        self._empty_stop_retried = False
+
     def _resume_from_awaiting(self) -> None:
         """Drain a complete pending table back into the message history as one
         contiguous tool-result block, then finish its suspended step through
@@ -429,13 +435,8 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         for message in table.ordered_results():
             self.state.append_message(message)
         table.clear()
-        queued_turn = self.state.pending_external_user_turn
-        if queued_turn is not None:
-            self.state.consume_queued_external_user_turn()
-            self._turn_start_message_index = len(self.state.messages)
-            self.state.start_active_turn(self._turn_start_message_index)
-            self._empty_stop_retried = False
-            self.state.submitted_summary = None
+        if self.state.pending_external_user_turn is not None and self.state.submitted_summary is None:
+            self._claim_followup_turn()
         self.state.transition_to(SessionPhase.AUTOSAVING)
 
     async def advance(self, cancel_event: asyncio.Event | None = None) -> None:
