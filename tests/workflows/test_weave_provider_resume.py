@@ -11,7 +11,12 @@ import pytest
 from opencollab import OpenCollab
 from tests.runtime.test_responses_error_usage_http import _payload
 from tests.runtime.test_session_cancelled_dispatch_http import _tool_response
-from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
+from tests.support.provider_sdk_http import (
+    completion_http_response,
+    http_response,
+    install_sdk_transport,
+    provider_http,
+)
 from tests.support.session_runtime_test_support import tool_call
 
 
@@ -19,6 +24,11 @@ from tests.support.session_runtime_test_support import tool_call
     ("attempt", "spent"),
     [
         ("provider-unavailable", 0), ("billed-failure", 37), ("legacy-checked", 0),
+        ("provider-rate-limited", 0), ("legacy-rate-limited", 0), ("partial-rate-limited", 4),
+        ("preexisting-rate-limited", 0), ("repair-rate-limited", 0),
+        ("read-timeout", 0), ("connection-error", 0), ("http-timeout", 0), ("http-conflict", 0),
+        ("legacy-read-timeout", 0), ("legacy-connection-error", 0), ("legacy-http-conflict", 0),
+        ("legacy-http-timeout", 0),
         ("partial-file", 4), ("partial-shell", 4), ("generated", 8),
         ("preexisting", 0), ("repaired", 8), ("partial-repair", 4), ("repair-unavailable", 0),
     ],
@@ -27,7 +37,8 @@ async def test_weave_resumes_only_generation_without_work(tmp_path, monkeypatch,
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     inventory = workspace / "inventory.txt"
-    if attempt == "preexisting":
+    preexisting = attempt in {"preexisting", "preexisting-rate-limited"}
+    if preexisting:
         inventory.write_text("42\n")
     (workspace / "verify.py").write_text(
         "from pathlib import Path\n"
@@ -36,9 +47,18 @@ async def test_weave_resumes_only_generation_without_work(tmp_path, monkeypatch,
     )
     usage = tmp_path / "usage.jsonl"
     is_responses = attempt == "billed-failure"
-    partial = attempt in {"partial-file", "partial-shell"}
-    repaired_in_first_run = attempt in {"repaired", "partial-repair", "repair-unavailable"}
-    retry_generation = attempt in {"provider-unavailable", "billed-failure", "legacy-checked", "repair-unavailable"}
+    native_case = attempt.removeprefix("legacy-")
+    transport_error = {"read-timeout": "ReadTimeout", "connection-error": "ConnectError"}.get(native_case)
+    status_code = {"http-timeout": 408, "http-conflict": 409}.get(
+        native_case, 429 if attempt.endswith("-rate-limited") else 503,
+    )
+    legacy = attempt.startswith("legacy-")
+    partial = attempt in {"partial-file", "partial-shell", "partial-rate-limited"}
+    repaired_in_first_run = attempt in {"repaired", "partial-repair", "repair-unavailable", "repair-rate-limited"}
+    retry_generation = legacy or attempt in {
+        "provider-unavailable", "provider-rate-limited", "billed-failure", "repair-unavailable", "repair-rate-limited",
+        "read-timeout", "connection-error", "http-timeout", "http-conflict",
+    }
     requests = []
     recovering = False
 
@@ -50,16 +70,19 @@ async def test_weave_resumes_only_generation_without_work(tmp_path, monkeypatch,
             row.get("type") == "function_call_output" or row.get("role") == "tool" for row in messages
         )
         if not recovering and (
-            retry_generation or attempt == "preexisting" or partial and tool_receipt
+            retry_generation or preexisting or partial and tool_receipt
             or repaired_in_first_run and len(requests) == 1
             or attempt == "partial-repair" and tool_receipt
         ):
             if is_responses:
                 content_type, content = _payload(body, {"kind": "failed"})
                 return http_response(request, 200, content=content, headers={"content-type": content_type})
-            return http_response(request, 503, json={
-                "error": {"message": "Temporarily unavailable", "type": "server_error"},
-            })
+            if transport_error is not None:
+                raise getattr(provider_http("openai"), transport_error)("Temporary transport failure", request=request)
+            return http_response(request, status_code, json={"error": {
+                "message": "Temporarily unavailable",
+                "type": "rate_limit_error" if status_code == 429 else "server_error",
+            }})
         if tool_receipt:
             return completion_http_response(request, text="Inventory saved.")
         tool = "file_write"
@@ -112,7 +135,17 @@ async def test_weave_resumes_only_generation_without_work(tmp_path, monkeypatch,
         assert not inventory.exists()
         assert group["result"]["steps"] == 1 and group["result"]["output"] is None
         assert group["verification"]["executed"] is True and group["verification"]["ok"] is False
-        assert first.agent_failures[0]["status_code"] == 503
+        failure = first.agent_failures[0]
+        assert failure["status_code"] == (status_code if transport_error is None else None)
+        expected_error = {
+            "read-timeout": "APITimeoutError", "connection-error": "APIConnectionError",
+            "http-timeout": "APIStatusError", "http-conflict": "ConflictError",
+        }.get(native_case)
+        if status_code == 429:
+            expected_error = "RateLimitError"
+        if expected_error is not None:
+            assert failure["exception_type"] == expected_error
+            assert group["result"]["reason"] == f"run failed: {expected_error}"
     elif partial:
         assert inventory.read_text() == "41\n"
         assert group["result"]["steps"] == 2
@@ -123,7 +156,7 @@ async def test_weave_resumes_only_generation_without_work(tmp_path, monkeypatch,
         assert repair["steps"] == 2 and repair["status"] == "failed"
     else:
         assert inventory.read_text() == "42\n"
-    if attempt == "legacy-checked":
+    if legacy:
         group["status"] = "checked"
 
     first_requests = len(requests)
@@ -132,6 +165,11 @@ async def test_weave_resumes_only_generation_without_work(tmp_path, monkeypatch,
     resumed = await execute({
         **args, "state": saved, "config": {"max_repair_rounds": len(saved["repair_rounds"]) + int(repair_on_resume)},
     })
+    if attempt == "legacy-http-timeout":
+        assert resumed.ok and resumed.output["delivery_ok"] is False
+        assert len(requests) == first_requests and resumed.tokens == spent == 0
+        assert not inventory.exists()
+        return
     assert resumed.ok and resumed.output["delivery_ok"] is True
     assert inventory.read_text() == "42\n"
     additional_tokens = 8 if retry_generation or repair_on_resume else 0

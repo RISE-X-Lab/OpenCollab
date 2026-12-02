@@ -101,6 +101,8 @@ def _failed_first_request(result: object, changed_files: object) -> bool:
 def _recorded_provider_failure(result: Any, changed_files: object) -> bool:
     return _failed_first_request(result, changed_files) and result.get("reason") in (
         "run failed: InternalServerError", "run failed: ResponsesTransientEventError",
+        "run failed: RateLimitError", "run failed: ConflictError",
+        "run failed: APITimeoutError", "run failed: APIConnectionError",
     )
 
 def _legacy_provider_failure(group: Mapping[str, Any]) -> bool:
@@ -742,7 +744,12 @@ class _WeaveRun:
                 after = dict(self.adapter.source_snapshot())
                 changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
                 provider_failed = _failed_first_request(info, changed) and any(
-                    row.get("label") == label and row.get("status_code") in range(500, 600)
+                    row.get("label") == label
+                    and (
+                        row.get("status_code") in (408, 409, 429)
+                        or row.get("status_code") in range(500, 600)
+                        or row.get("exception_type") in ("APITimeoutError", "APIConnectionError")
+                    )
                     for row in self.ctx.agent_failures[previous_failures:]
                 )
                 saved = {
