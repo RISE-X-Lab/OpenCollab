@@ -642,7 +642,8 @@ class WorkflowCandidatesMixin:
                             if isinstance(failure, asyncio.CancelledError):
                                 child._agent_run_environment_unsafe = True
                                 current = asyncio.current_task()
-                                for active in tuple(child._active_call_tasks):
+                                active_calls = child._active_call_tasks.keys() | child._active_collection_calls.keys()
+                                for active in active_calls:
                                     if active is not current:
                                         active.cancel()
                             await wait_owned(child.wait_for_pending_cleanup())

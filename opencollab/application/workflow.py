@@ -225,6 +225,7 @@ class WorkflowContext(
         self._workflow_imports: ExitStack | None = None
         self._workflow_body_task: asyncio.Task[Any] | None = None
         self._active_call_tasks: dict[asyncio.Task[Any], asyncio.Future[None]] = {}
+        self._active_collection_calls: dict[asyncio.Task[Any], asyncio.Future[None]] = {}
         self._active_session_tasks: set[asyncio.Task[Any]] = set()
         self._environment_acquisitions: set[asyncio.Future[Any]] = set()
         self._agent_failures: list[dict[str, Any]] = []
@@ -490,7 +491,7 @@ class WorkflowContext(
 
     @property
     def pending_cleanup_tasks(self) -> tuple[asyncio.Task[Any], ...]:
-        """Snapshot of all active or cleaning context-owned execution tasks."""
+        """Snapshot of active or cleaning execution tasks for this workflow scope."""
         try:
             current = asyncio.current_task()
         except RuntimeError:
@@ -509,6 +510,9 @@ class WorkflowContext(
             | self._deferred_candidate_cleanups
             | subscriber_tasks
         )
+        # A unit's deferred cleanup may release a resource its peer worker needs.
+        if self._active_collection_budget.get() is None:
+            owned |= self._active_collection_calls.keys()
         return tuple(
             task
             for task in owned

@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
 from opencollab import OpenCollab
+from opencollab.adapters.candidate_workspace import EnvCandidateWorkspace
+from opencollab.adapters.env import LocalEnvironment
+from opencollab.adapters.llm.types import LLMResponse, Usage
+from opencollab.tools import builtin_tools
+from tests.support.worktree_delivery_support import make_repo
 
 
 @pytest.mark.asyncio
@@ -200,3 +206,176 @@ async def test_nested_collection_writer_finishes_before_result_delivery(tmp_path
         if not running.done():
             running.cancel()
         await asyncio.gather(running, *children, return_exceptions=True)
+
+
+@pytest.mark.parametrize("kind", ["parallel", "pipeline"])
+@pytest.mark.parametrize("nested", [False, True], ids=["top-level", "nested"])
+@pytest.mark.parametrize("uses_agent", [False, True], ids=["python", "agent"])
+async def test_collection_worker_finishes_before_workflow_publication(tmp_path, kind, nested, uses_agent):
+    summary = tmp_path / "summary.txt"
+    artifacts = tmp_path / "artifacts"
+    manifest = artifacts / "workflow.json"
+    worker_started = asyncio.Event()
+    fallback_selected = asyncio.Event()
+    release_worker = asyncio.Event()
+    collections = []
+    requests = []
+
+    class Model:
+        async def complete(self, messages, **_kwargs):
+            if any(message["role"] == "tool" for message in messages):
+                requests.append("saved")
+                return LLMResponse(content="Saved report", finish_reason="stop", usage=Usage(3, 1))
+            requests.append("write")
+            return LLMResponse(finish_reason="tool_calls", usage=Usage(3, 1), tool_calls=[{
+                "id": "write-report", "type": "function", "function": {
+                    "name": "file_write",
+                    "arguments": json.dumps({"path": summary.name, "mode": "create", "content": "summary\n"}),
+                },
+            }])
+
+    async def flow(ctx, _inputs):
+        async def publish():
+            worker_started.set()
+            await release_worker.wait()
+            if uses_agent:
+                return await ctx.agent("Write summary.txt with a summary.", tools=builtin_tools("file_write"))
+            summary.write_text("summary\n", encoding="utf-8")
+            return "saved"
+
+        async def stage(_previous, _item, _index):
+            return await publish()
+
+        async def read_metadata():
+            await worker_started.wait()
+            return (tmp_path / "optional-metadata.txt").read_text(encoding="utf-8")
+
+        async def combined():
+            work = ctx.parallel([publish]) if kind == "parallel" else ctx.pipeline(["summary"], stage)
+            collection = asyncio.create_task(work)
+            collections.append(collection)
+            try:
+                await asyncio.gather(collection, read_metadata())
+            except FileNotFoundError:
+                fallback_selected.set()
+                return "metadata unavailable"
+
+        return (await ctx.parallel([combined]))[0] if nested else await combined()
+
+    running = asyncio.create_task(OpenCollab(tmp_path, model="test-model").workflow(
+        flow, llm=Model(), budget=5_000, limit_mode="explicit", task_concurrency=2,
+        timeout=10, cleanup_timeout=2, trace=False, artifacts=artifacts,
+    ))
+    try:
+        await asyncio.wait_for(fallback_selected.wait(), timeout=5)
+        done, _ = await asyncio.wait({running}, timeout=0.1)
+        assert not done
+        assert not summary.exists() and not manifest.exists()
+        release_worker.set()
+        result = await asyncio.wait_for(running, timeout=5)
+        assert result.status == "completed", result.reason
+        assert result.output == "metadata unavailable"
+        assert summary.read_text(encoding="utf-8") == "summary\n"
+        assert result.metrics["execution_quiesced"] is True
+        assert requests == (["write", "saved"] if uses_agent else [])
+        assert result.tokens == (8 if uses_agent else 0)
+        evidence = json.loads(manifest.read_text(encoding="utf-8"))
+        assert evidence["evidence_complete"] is True
+        assert evidence["tokens_spent"] == result.tokens
+        collection, = collections
+        assert await collection == (["Saved report"] if uses_agent else ["saved"])
+    finally:
+        release_worker.set()
+        if not running.done():
+            running.cancel()
+        await asyncio.gather(running, *collections, return_exceptions=True)
+
+
+@pytest.mark.parametrize("kind", ["parallel", "pipeline"])
+async def test_collection_worker_can_wait_for_pending_cleanup(tmp_path, kind):
+    async def flow(ctx, _inputs):
+        async def wait():
+            await ctx.wait_for_pending_cleanup()
+            return "ready"
+
+        async def stage(_previous, _item, _index):
+            return await wait()
+
+        work = ctx.parallel([wait]) if kind == "parallel" else ctx.pipeline(["summary"], stage)
+        return await asyncio.gather(work)
+
+    result = await OpenCollab(tmp_path, model="test-model").workflow(
+        flow, task_concurrency=1, timeout=5, cleanup_timeout=2, trace=False,
+    )
+    assert result.status == "completed", result.reason
+    assert result.output == [["ready"]]
+
+
+@pytest.mark.parametrize("stop", ["caller", "deadline"])
+async def test_candidate_cancellation_settles_detached_collection_before_workspace_release(tmp_path, stop):
+    workspace = make_repo(tmp_path / "source")
+    environment = LocalEnvironment(str(workspace))
+    worker_entered = asyncio.Event()
+    child_returning = asyncio.Event()
+    worker_cleaning = asyncio.Event()
+    release_worker = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleanup_receipt = tmp_path / "closed.txt"
+    collections = []
+    worktrees = []
+
+    async def candidate(child, _inputs):
+        path = Path(child.workspace_root)
+        worktrees.append(path)
+
+        async def worker():
+            worker_entered.set()
+            try:
+                await release_worker.wait()
+            finally:
+                worker_cleaning.set()
+                await release_cleanup.wait()
+                assert (path / "initial.txt").read_text() == "initial\n"
+                cleanup_receipt.write_text("closed\n")
+
+        async def read_optional():
+            await worker_entered.wait()
+            return (path / "optional.txt").read_text()
+
+        collections.append(asyncio.create_task(child.parallel([worker])))
+        try:
+            await asyncio.gather(collections[0], read_optional())
+        except FileNotFoundError:
+            child_returning.set()
+            return "fallback"
+
+    async def flow(ctx, inputs):
+        return await ctx.candidate_workflow(candidate, inputs, label="draft", budget=2_000)
+
+    running = asyncio.create_task(OpenCollab(workspace, model="test-model", environment=environment).workflow(
+        flow, candidate_workspace=EnvCandidateWorkspace(environment), budget=10_000, limit_mode="explicit",
+        timeout=15 if stop == "caller" else 6, cleanup_timeout=2, trace=False,
+    ))
+    try:
+        await asyncio.wait_for(child_returning.wait(), timeout=5)
+        if stop == "caller":
+            running.cancel()
+        await asyncio.wait_for(worker_cleaning.wait(), timeout=10)
+        worktree, = worktrees
+        assert worktree.is_dir() and not running.done()
+        release_cleanup.set()
+        if stop == "caller":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(running), timeout=5)
+        else:
+            result = await asyncio.wait_for(running, timeout=5)
+            assert result.status == "stopped"
+            assert result.reason == "timeout"
+            assert result.metrics["session_quiesced"] is True
+        assert cleanup_receipt.read_text() == "closed\n"
+        assert not worktree.exists()
+    finally:
+        release_worker.set()
+        release_cleanup.set()
+        await asyncio.gather(running, *collections, return_exceptions=True)
+        await environment.cleanup()

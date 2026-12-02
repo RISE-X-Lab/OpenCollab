@@ -39,28 +39,35 @@ class WorkflowRuntimeMixin:
             self._workflow_body_task = None
 
     @contextmanager
-    def _own_workflow_call(self) -> Iterator[None]:
-        owner = self._begin_workflow_call(asyncio.current_task())
+    def _own_workflow_call(self, *, collection: bool = False) -> Iterator[None]:
+        owner = self._begin_workflow_call(asyncio.current_task(), collection=collection)
         try:
             yield
         finally:
-            self._finish_workflow_call(owner)
+            self._finish_workflow_call(owner, collection=collection)
 
-    def _begin_workflow_call(self, task: asyncio.Task[Any] | None) -> asyncio.Task[Any] | None:
-        if task is None or task in self._active_call_tasks:
+    def _begin_workflow_call(
+        self, task: asyncio.Task[Any] | None, *, collection: bool = False,
+    ) -> asyncio.Task[Any] | None:
+        calls = self._active_collection_calls if collection else self._active_call_tasks
+        if task is None or task in calls:
             return None
-        self._active_call_tasks[task] = asyncio.get_running_loop().create_future()
+        calls[task] = asyncio.get_running_loop().create_future()
         return task
 
-    def _finish_workflow_call(self, owner: asyncio.Task[Any] | None) -> None:
+    def _finish_workflow_call(self, owner: asyncio.Task[Any] | None, *, collection: bool = False) -> None:
         if owner is not None:
-            self._active_call_tasks.pop(owner).set_result(None)
+            calls = self._active_collection_calls if collection else self._active_call_tasks
+            calls.pop(owner).set_result(None)
 
     def _workflow_cleanup_waiters(
         self, tasks: Iterable[asyncio.Task[Any]],
     ) -> tuple[asyncio.Future[Any], ...]:
         # A caller task may keep running after its last workflow call returns.
-        return tuple(self._active_call_tasks.get(task, task) for task in tasks)
+        collections = self._active_collection_calls if self._active_collection_budget.get() is None else {}
+        return tuple(
+            self._active_call_tasks.get(task, collections.get(task, task)) for task in tasks
+        )
 
     @staticmethod
     def _lease_cleanup_tasks(

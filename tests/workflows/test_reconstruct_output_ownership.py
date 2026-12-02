@@ -10,7 +10,7 @@ from filelock import AsyncFileLock
 
 from opencollab import OpenCollab
 from opencollab.adapters import _env_local
-from opencollab.builtin_workflows import ReconstructionTask, register_task
+from opencollab.builtin_workflows import ReconstructionTask, reconstruct, register_task
 from opencollab.tools import builtin_tools
 from tests.support.worktree_delivery_support import make_repo
 from tests.workflows.test_reconstruct_observation_delivery import Model, execute
@@ -168,3 +168,73 @@ async def test_reconstruct_keeps_output_while_cancelled_write_settles(tmp_path, 
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.parametrize("kind", ["parallel", "pipeline"])
+@pytest.mark.parametrize("layout", ["top-level", "nested", "separate-nested"])
+async def test_reconstruct_units_share_an_output_in_one_collection(tmp_path, waiting_for_output_lock, kind, layout):
+    workspace = make_repo(tmp_path / "source")
+    observations = [[], []]
+    archive_names = [None, None]
+
+    class OrderedModel(Model):
+        async def complete(self, messages, **kwargs):
+            if any(message["role"] == "tool" for message in messages):
+                await waiting_for_output_lock.wait()
+            return await super().complete(messages, **kwargs)
+
+    async def flow(ctx, _inputs):
+        async def run(index, oracle):
+            async def evaluate(candidate, inputs):
+                values = await execute(candidate, inputs, workspace)
+                observations[index].append(values)
+                return [{"ok": True, "output": value} for value in values]
+
+            task = ReconstructionTask(
+                input_type="integer", input_constraints="Any integer.", function_name="solve",
+                workspace=workspace, oracle=oracle, evaluate=evaluate, random_inputs=lambda *_: [4, 8],
+                tools=builtin_tools("file_write"),
+            )
+            result = await reconstruct(ctx, {
+                "task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1,
+            })
+            archive_names[index] = result["final_program"]
+            return result["promotions"]
+
+        async def stage(_previous, oracle, index):
+            return await run(index, oracle)
+
+        def add(value):
+            return value + 3
+
+        def double(value):
+            return value * 2
+
+        async def collect():
+            if layout == "separate-nested":
+                if kind == "parallel":
+                    jobs = [ctx.parallel([lambda: run(0, add)]), ctx.parallel([lambda: run(1, double)])]
+                else:
+                    async def second_stage(_previous, oracle, _index):
+                        return await run(1, oracle)
+
+                    jobs = [ctx.pipeline([add], stage), ctx.pipeline([double], second_stage)]
+                return [result[0] for result in await asyncio.gather(*jobs)]
+            if kind == "parallel":
+                return await ctx.parallel([lambda: run(0, add), lambda: run(1, double)])
+            return await ctx.pipeline([add, double], stage)
+
+        return await collect() if layout == "top-level" else (await ctx.parallel([collect]))[0]
+
+    result = await OpenCollab(workspace, model="scripted-local-model").workflow(
+        flow, llm=OrderedModel(sources=[FIRST, SECOND]), budget=120_000, limit_mode="explicit",
+        task_concurrency=2, timeout=8, cleanup_timeout=2, trace=False,
+    )
+    assert result.status == "completed", result.reason
+    assert result.output == [1, 1]
+    assert result.tokens == 24
+    assert observations == [[[7, 11]] * 2, [[8, 16]] * 2]
+    first, second = [workspace / ".oc_candidates" / name for name in archive_names]
+    assert first != second
+    assert first.read_text() == FIRST
+    assert second.read_text() == SECOND
