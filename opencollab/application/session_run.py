@@ -791,9 +791,8 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             self.max_budget_tokens is not None
             and self.state.used_tokens > self.max_budget_tokens
         ):
-            if isinstance(response.content, str) and response.content.strip():
-                self.state.append_message({"role": "assistant", "content": response.content})
-                await self.event_publisher.emit(self.event_factory.text_delta(response.content))
+            if (content := self._append_visible_assistant_text(response)) is not None:
+                await self.event_publisher.emit(self.event_factory.text_delta(content))
             reason = (
                 "budget exceeded after model call: "
                 f"{self.state.used_tokens} tokens used"
@@ -811,9 +810,8 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         # Accept a new tool batch only while the turn is still active. Keep the
         # billed response in the trace and its usable text in the transcript.
         if response.tool_calls and self._run_cancellation_requested():
-            if isinstance(response.content, str) and response.content.strip():
-                self.state.append_message({"role": "assistant", "content": response.content})
-                await self.event_publisher.emit(self.event_factory.text_delta(response.content))
+            if (content := self._append_visible_assistant_text(response)) is not None:
+                await self.event_publisher.emit(self.event_factory.text_delta(content))
             await self.finish_step(latency)
             await self._stop_for_run_cancellation()
             return

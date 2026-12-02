@@ -106,13 +106,15 @@ def test_completed_hidden_reasoning_remains_empty_output():
         )
 
 @pytest.mark.parametrize(("model", "streamed"), [("gpt-5.3-codex", True), ("o1-pro", False)])
-@pytest.mark.parametrize(("final_text", "final_phase"), [
-    (None, None),
-    ("The verified count was 42. The next yard", "final_answer"),
-    ("The verified count was 42. The next yard", None),
-], ids=["commentary-only", "phased-answer", "unphased-answer"])
-async def test_resuming_a_truncated_response_preserves_emitted_text(
-    tmp_path, monkeypatch, local_environment_factory, model, streamed, final_text, final_phase,
+@pytest.mark.parametrize(("final_text", "final_phase", "budget_stop"), [
+    (None, None, False),
+    ("The verified count was 42. The next yard", "final_answer", False),
+    ("The verified count was 42. The next yard", None, False),
+    ("The verified count was 42.", "final_answer", True),
+    ("The verified count was 42.", None, True),
+], ids=["commentary-only", "phased-answer", "unphased-answer", "budget-phased", "budget-unphased"])
+async def test_resuming_a_stopped_response_preserves_emitted_text(
+    tmp_path, monkeypatch, local_environment_factory, model, streamed, final_text, final_phase, budget_stop,
 ):
     usage_log = tmp_path / "usage.jsonl"
     monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage_log))
@@ -128,22 +130,27 @@ async def test_resuming_a_truncated_response_preserves_emitted_text(
         body = json.loads(request.content)
         requests.append(body)
         initial = len(requests) == 1
+        truncated = initial and not budget_stop
         if initial:
-            items = [{**message_item(commentary), "id": "msg_progress", "phase": "commentary"}]
+            items = [{**message_item(commentary), "id": "msg_progress", "phase": "commentary"}] if truncated else []
             if final_text is not None:
-                final_item = {**message_item(final_text), "status": "incomplete"}
+                final_item = message_item(final_text)
+                if truncated:
+                    final_item["status"] = "incomplete"
                 if final_phase is not None:
                     final_item["phase"] = final_phase
                 items.append(final_item)
         else:
             items = [{**message_item(answer), "phase": "final_answer"}]
-        status = "incomplete" if initial else "completed"
+        status = "incomplete" if truncated else "completed"
+        input_tokens = 400 if initial and budget_stop else 120
         output_tokens = 30 if initial else 6
         response = {
             "id": f"resp_{len(requests)}", "object": "response", "status": status, "model": model,
             "output": items, "error": None,
-            "incomplete_details": {"reason": "max_output_tokens"} if initial else None,
-            "usage": {"input_tokens": 120, "output_tokens": output_tokens, "total_tokens": 120 + output_tokens},
+            "incomplete_details": {"reason": "max_output_tokens"} if truncated else None,
+            "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens,
+                      "total_tokens": input_tokens + output_tokens},
         }
         if not body["stream"]:
             return http_response(request, 200, json=response)
@@ -168,20 +175,24 @@ async def test_resuming_a_truncated_response_preserves_emitted_text(
     partial_phase = "commentary" if final_text is None else final_phase
     if partial_phase is not None:
         assistant["phase"] = partial_phase
-    session = build_session(agent=agent, env=env)
+    initial_usage = 430 if budget_stop else 150
+    session = build_session(agent=agent, env=env, max_budget_tokens=300 if budget_stop else 1_000_000)
     try:
         await session.add_user_message(first_request)
         assert await session.run_loop() == partial
         assert session.phase is SessionPhase.STOPPED
-        assert session.used_tokens == 150
+        assert session.used_tokens == initial_usage
         session.save(str(checkpoint))
     finally:
         await session.aclose()
 
     saved = OpenCollab.read_session_snapshot(checkpoint)
     state = saved["session_state"]
-    assert state["terminal_reason"] == "output truncated: provider reached its generation limit"
-    assert state["used_tokens"] == 150
+    assert state["terminal_reason"] == (
+        "budget exceeded after model call: 430 tokens used" if budget_stop
+        else "output truncated: provider reached its generation limit"
+    )
+    assert state["used_tokens"] == initial_usage
     saved_assistant, = [message for message in saved["messages"] if message["role"] == "assistant"]
     assert {key: value for key, value in saved_assistant.items() if key != "timestamp"} == assistant
     resumed = load_session(str(checkpoint), agent, env=env)
@@ -189,7 +200,7 @@ async def test_resuming_a_truncated_response_preserves_emitted_text(
         await resumed.add_user_message(followup)
         assert await resumed.run_loop() == answer
         assert resumed.phase is SessionPhase.DONE
-        assert resumed.used_tokens == 276
+        assert resumed.used_tokens == initial_usage + 126
     finally:
         await resumed.aclose()
 
@@ -201,4 +212,6 @@ async def test_resuming_a_truncated_response_preserves_emitted_text(
         assistant,
         {"role": "user", "content": followup},
     ]
-    assert [json.loads(line)["usage"]["total_tokens"] for line in usage_log.read_text().splitlines()] == [150, 126]
+    assert [json.loads(line)["usage"]["total_tokens"] for line in usage_log.read_text().splitlines()] == [
+        initial_usage, 126,
+    ]

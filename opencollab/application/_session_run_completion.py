@@ -1308,19 +1308,22 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         self.clear_pending_step()
         self.state.transition_to(SessionPhase.STOPPED, reason=reason)
 
+    def _append_visible_assistant_text(self, response: CompletionResponse) -> str | None:
+        content = response.content
+        if not isinstance(content, str) or not content.strip():
+            return None
+        message = {"role": "assistant", "content": content}
+        if (phase := getattr(response, "content_phase", None)) is not None:
+            message["phase"] = phase
+        self.state.append_message(message)
+        return content
+
     def append_assistant_message(self, response: CompletionResponse) -> None:
-        has_content = (
-            isinstance(response.content, str)
-            and bool(response.content.strip())
-        )
         # Keep interrupted calls out of the transcript and later tool execution.
         if response.finish_reason in _INCOMPLETE_RESPONSE_REASONS:
-            if has_content:
-                partial_msg = {"role": "assistant", "content": response.content}
-                if (phase := getattr(response, "content_phase", None)) is not None:
-                    partial_msg["phase"] = phase
-                self.state.append_message(partial_msg)
+            self._append_visible_assistant_text(response)
             return
+        has_content = isinstance(response.content, str) and bool(response.content.strip())
         # An empty-stop turn (no content, no tool calls) would append a bare
         # ``{"role": "assistant"}`` message that some providers reject on the
         # next request. Skip it — handle_pending_response decides retry-vs-DONE.
