@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import posixpath
 import shlex
+from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from opencollab.adapters._candidate_adoption import _CHECK_PARENTS, _adoption_command, _adoption_transaction
 from opencollab.adapters._candidate_case_publish import (
+    _ancestors,
     _case_identity,
     _case_move,
     _case_targets,
     _current_spelling,
     _normalized_case_patch,
 )
-from opencollab.adapters._candidate_casepaths import _case_key
+from opencollab.adapters._candidate_casepaths import _case_aliases, _case_key
 from opencollab.adapters._candidate_physical import _physical_git
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
@@ -42,6 +44,18 @@ def _worktree_attributes(workspace: str, paths: Sequence[str]) -> set[str]:
         while (path := posixpath.dirname(path)) not in directories:
             directories.add(path)
     return {posixpath.join(workspace, path, ".gitattributes") for path in directories}
+
+
+def _preserved_alias_pairs(paths: Sequence[str], preserved: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    by_name: dict[str, list[str]] = defaultdict(list)
+    for path in preserved:
+        by_name[_case_key(path)].append(path)
+    pairs = set()
+    for ancestor in {name for path in paths for name in _ancestors(path)}:
+        for protected in by_name.get(_case_key(ancestor), ()):
+            if ancestor != protected:
+                pairs.update(((ancestor, protected), (protected, ancestor)))
+    return tuple(sorted(pairs))
 
 
 @asynccontextmanager
@@ -178,6 +192,11 @@ async def _apply_increment(
             environment, workspace, paths, repository=repository, in_place=bool(separator and not summary.strip()),
             read_attributes_file=read_attributes_file if configured_rules else None,
         ) as attributes_file:
+            if preserved and await _case_aliases(
+                environment, workspace, _preserved_alias_pairs(paths, preserved),
+                repository=repository, include_canonical=True,
+            ):
+                raise ValueError("candidate patch overlaps a preserved path")
             command = repository_git
             if attributes_file is not None:
                 command += f" -c core.attributesFile={shlex.quote(attributes_file)}"

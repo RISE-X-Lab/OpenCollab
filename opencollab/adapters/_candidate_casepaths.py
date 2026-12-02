@@ -118,6 +118,7 @@ def _case_workspace_hint(workspace: str, git: str) -> str:
 
 async def _case_aliases(
     environment: Any, workspace: str, pairs: Sequence[tuple[str, str]], *, repository: bool = True,
+    include_canonical: bool = False,
 ) -> tuple[tuple[str, str], ...]:
     if not pairs:
         return ()
@@ -130,13 +131,18 @@ async def _case_aliases(
     )
     if not paths.isascii():
         # Git can precompose paths even when the directory stores decomposed names.
-        inspect = _with_native_case_entries(environment, r'''
+        inspect = _with_native_case_entries(environment, f"include_canonical = {include_canonical!r}\n" + r'''
 items = iter(sys.argv[1:])
 for old, new in zip(items, items):
-    if exact_path(old) is None and exact_path(new) is not None:
-        original = identity(old)
-        if original is not None and original == identity(new):
-            sys.stdout.buffer.write(os.fsencode(old) + b"\0" + os.fsencode(new) + b"\0")
+    actual_old = exact_path(old)
+    if actual_old is not None and not include_canonical:
+        continue
+    actual_new = exact_path(new)
+    if actual_new is None or actual_old not in (None, actual_new):
+        continue
+    original = identity(old)
+    if original is not None and original == identity(new):
+        sys.stdout.buffer.write(os.fsencode(old) + b"\0" + os.fsencode(new) + b"\0")
 ''', inspect)
     script = f"cd -- {shlex.quote(workspace)} || exit\nset -- {paths}\n{inspect}"
     async with _adoption_command(environment, workspace, script, repository=repository) as command:

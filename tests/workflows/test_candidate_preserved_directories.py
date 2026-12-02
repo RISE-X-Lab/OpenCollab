@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from opencollab import OpenCollab
 from opencollab.adapters.candidate_workspace import EnvCandidateWorkspace
 from opencollab.environments import local_environment
 
@@ -94,3 +95,48 @@ async def test_candidate_allows_distinct_path_components(
     finally:
         await lease.cleanup()
         await environment.cleanup()
+
+
+@pytest.mark.parametrize("target, preserved, protected_file", [
+    pytest.param("tests/check.py", "Tests", "Tests/check.py", id="directory-case"),
+    pytest.param("tests/check.py", "TESTS/CHECK.PY", "TESTS/CHECK.PY", id="file-case"),
+    pytest.param("Caf\u00e9/check.py", "Cafe\u0301", "Cafe\u0301/check.py", id="unicode"),
+])
+async def test_public_candidate_preserves_equivalent_worktree_names(
+    tmp_path, monkeypatch, target, preserved, protected_file,
+):
+    root = _source(tmp_path, monkeypatch)
+    original = "protected = True\n"
+    changed = "candidate_change = True\n"
+    destination = root / target
+    if not destination.exists():
+        destination.parent.mkdir()
+        destination.write_text(original)
+        _git(root, "add", target)
+    protected = root / protected_file
+    same_entry = protected.exists() and protected.samefile(destination)
+    if not same_entry:
+        protected.parent.mkdir(parents=True, exist_ok=True)
+        protected.write_text(original)
+    index = (root / ".git/index").read_bytes()
+
+    async def edit(child, _):
+        (Path(child.workspace_root) / target).write_text(changed)
+
+    async def flow(ctx, _):
+        candidate = await ctx.candidate_workflow(edit, {}, label="edit")
+        assert "+candidate_change = True" in candidate.diff
+        try:
+            await ctx.adopt_candidate(candidate, preserve_paths=[preserved])
+        except ValueError as error:
+            assert "preserved path" in str(error)
+            return "preserved"
+        return "applied"
+
+    result = await OpenCollab(root).workflow(flow, trace=False)
+    assert result.ok, result.reason
+    assert result.output == ("preserved" if same_entry else "applied")
+    assert destination.read_text() == (original if same_entry else changed)
+    assert protected.read_text() == original
+    assert (root / ".git/index").read_bytes() == index
+    assert (root / "notes.txt").read_text() == "user notes\n"
