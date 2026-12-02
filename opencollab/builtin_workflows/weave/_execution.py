@@ -332,8 +332,8 @@ async def _verify_commands(ctx: Any, commands: Sequence[Any], seconds: float | N
             ))
             timed_out = getattr(result, "timed_out", False)
             completed = result.returncode == 0 and not truncated and not timed_out
-            if records:
-                row["ok"] = completed and all(record.get("verified") is True for record in records)
+            test_proof = bool(records) and all(record.get("verified") is True for record in records)
+            row["ok"] = completed and test_proof
             requires_test_evidence = tool.requires_test_evidence(command)
             if not records and (expected is None or requires_test_evidence):
                 row["reason"] = ("pytest command requires per-target test evidence from a supported invocation"
@@ -353,11 +353,21 @@ async def _verify_commands(ctx: Any, commands: Sequence[Any], seconds: float | N
             if timed_out:
                 row["timed_out"] = True
                 row["reason"] = "verification command timed out"
+            unconfirmed = result.returncode in {126, 127} or any(
+                record.get("failure_unconfirmed") is True and record.get("failure_reported") is not True
+                for record in records
+            )
+            missing_tests = requires_test_evidence and (not records or result.returncode == 5)
+            needs_proof = bool(records) or requires_test_evidence or expected is None
+            if unconfirmed or missing_tests or (
+                result.returncode == 0 and (truncated or (needs_proof and not test_proof))
+            ):
+                row["evidence_incomplete"] = True
         checks.append(row)
     return {
         "ok": bool(checks) and all(row["ok"] for row in checks),
         "executed": bool(checks) and all(row["executed"] for row in checks),
         "timed_out": any(row.get("timed_out") for row in checks),
-        "evidence_incomplete": any(row.get("output_truncated") and row.get("exit_code") == 0 for row in checks),
+        "evidence_incomplete": any(row.get("evidence_incomplete") for row in checks),
         "checks": checks,
     }

@@ -127,6 +127,7 @@ async def test_successful_command_without_behavior_evidence_is_unverified(tmp_pa
         }, llm=model, budget=20_000, limit_mode="explicit", trace=False,
     )
     assert result.ok
+    assert result.output["status"] == "unverified"
     assert result.output["delivery_ok"] is False
     checks = result.output["verification"]["report"]["checks"]
     assert checks[0]["executed"] is True and checks[0]["exit_code"] == 0
@@ -420,6 +421,7 @@ async def test_zero_collected_tests_with_expected_text_never_verifies_delivery(t
         }, llm=model, budget=20_000, limit_mode="explicit", trace=False,
     )
     assert result.ok
+    assert result.output["status"] == "unverified"
     assert result.output["delivery_ok"] is False
     checks = result.output["verification"]["report"]["checks"]
     assert checks[0]["executed"] is True
@@ -427,6 +429,40 @@ async def test_zero_collected_tests_with_expected_text_never_verifies_delivery(t
     assert "no tests ran" in checks[0]["output"]
     assert not result.output["repair_rounds"]
     assert len(model.calls) == 2
+
+
+@pytest.mark.parametrize("scenario", ["skipped", "missing-test", "missing-command"])
+async def test_weave_keeps_delivery_unverified_when_the_check_cannot_test_it(tmp_path, scenario):
+    adapter = FileChecks(tmp_path)
+    (tmp_path / "test_inventory.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.skip(reason='external fixture unavailable')\n"
+        "def test_inventory():\n"
+        "    raise AssertionError('test body did not run')\n",
+        encoding="utf-8",
+    )
+    target = "missing_inventory_test.py" if scenario == "missing-test" else "test_inventory.py"
+    command = f"{shlex.quote(sys.executable)} -m pytest -q -p no:cacheprovider {target}"
+    if scenario == "missing-command":
+        command = "./not_installed_inventory_check"
+    adapter.check_commands = ({"command": command, "expected_output": "INVENTORY_OK"},)
+    model = FileModel(initial="correct\n", repaired="unnecessary rewrite\n")
+
+    async def flow(ctx, _args):
+        return await run_weave(
+            ctx, [WeaveGroup("inventory", "write-stage")], config=_config(max_repair_rounds=1), adapter=adapter,
+        )
+
+    result = await _client(tmp_path).workflow(flow, llm=model, budget=20000, limit_mode="explicit", trace=False)
+    assert result.ok and result.output["status"] == "unverified"
+    assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "correct\n"
+    assert result.tokens == 12 and len(model.calls) == 2
+    assert not result.output["repair_rounds"]
+    check = adapter.checks[-1]
+    row, = check.report["checks"]
+    assert row["executed"] and row["evidence_incomplete"] and not row["ok"]
+    assert row["exit_code"] == {"skipped": 0, "missing-test": 4, "missing-command": 127}[scenario]
+    assert not check.repair_targets
 
 @pytest.mark.parametrize("unbounded", [False, True])
 async def test_real_sessions_preserve_weighted_finite_and_unbounded_allowances(tmp_path, monkeypatch, unbounded):

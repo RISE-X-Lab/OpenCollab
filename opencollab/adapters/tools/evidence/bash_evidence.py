@@ -210,8 +210,11 @@ class BashEvidence:
             "stdout_truncated", "stderr_truncated", "stdout_dropped_bytes", "stderr_dropped_bytes",
         ))
         timed_out = getattr(result, "timed_out", False) is True
+        failure_reported = (
+            pytest and not timed_out and result.returncode != 0 and _pytest_has_failure_report(output)
+        )
         failure_unconfirmed = not timed_out and result.returncode != 0 and (
-            result.returncode in {126, 127} or (pytest and (truncated or not _pytest_has_failure_report(output)))
+            result.returncode in {126, 127} or (pytest and (truncated or not failure_reported))
         )
         for target in spec.targets:
             identity = _pytest_target(target, spec.workspace, local_filesystem) if pytest else target
@@ -228,6 +231,8 @@ class BashEvidence:
                 "applicability": "current", "post_test_edits": [],
                 **({"timed_out": True} if timed_out else {}),
                 **({"failure_unconfirmed": True} if failure_unconfirmed else {}),
+                **({"failure_reported": True} if failure_unconfirmed and failure_reported
+                   and spec.provable and result.returncode not in {126, 127} else {}),
             })
             if verified:
                 self._verified_targets.add((pytest, identity))

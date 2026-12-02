@@ -68,7 +68,9 @@ runtime dependencies in each check command.
 
 The JSON result's `delivery_ok` field records whether the final executed checks
 passed. Group generation, command completion and delivery verification have
-separate results. A check command can use parser-backed pytest, Go or Django
+separate results. A check that runs without evidence of a pass or failure leaves
+the delivery unverified. Other checks with confirmed failures can still trigger
+repairs. A check command can use parser-backed pytest, Go or Django
 test output. An executable probe uses a `command` and its `expected_output`, as
 shown above. Include assertions in the probe so the expected output follows
 the behavior being checked.

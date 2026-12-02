@@ -249,7 +249,8 @@ class WeaveAdapter:
         rows = report["checks"]
         return WeaveCheck(
             report["ok"], report["executed"], report,
-            tuple(row["command"] for row in rows if row["executed"] and not row["ok"] and not row.get("timed_out") and (
+            tuple(row["command"] for row in rows if row["executed"] and not row["ok"] and not row.get("timed_out")
+                  and not row.get("evidence_incomplete") and (
                 row.get("exit_code") not in {0, 5}
                 or (row.get("matched") is False and (
                     (row["exit_code"] == 0 and not row.get("output_truncated"))
