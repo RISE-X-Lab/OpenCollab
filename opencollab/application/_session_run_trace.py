@@ -191,7 +191,7 @@ class _SessionRunTraceMixin:
             )
 
     def record_llm_cancelled(self) -> None:
-        if not self.tracer or not self._llm_step_started:
+        if not self.tracer or not self.state.llm_step_started:
             return
         self.tracer.log_step(
             step_type="llm_call_cancelled",

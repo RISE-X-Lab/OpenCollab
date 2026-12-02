@@ -859,6 +859,13 @@ class Session:
                 restored.mark_done()
                 restored.terminal_reason = "submitted"
         if restored.phase is SessionPhase.IDLE:
+            restored.llm_step_started = (
+                raw_state.get("llm_step_started") is True
+                and phase in {SessionPhase.IDLE, SessionPhase.PRECHECK, SessionPhase.CALLING_LLM}
+                and restored.step_count > 0
+                and restored_turn_start is not None
+                and restored.pending_external_user_turn is None
+            )
             # A saved step can precede its first response. Restored teammate
             # messages keep their existing recovery order in that case.
             started_user_call = (
@@ -882,7 +889,8 @@ class Session:
                 if restored.pending_external_user_turn is None
                 and restored_turn_start is not None
                 and (
-                    started_user_call
+                    restored.llm_step_started
+                    or started_user_call
                     or _snapshot_turn_needs_continuation(
                         restored.messages[restored_turn_start:saved_message_count],
                         wind_down_pending=wind_down_pending,
@@ -937,6 +945,7 @@ class Session:
         state = self.state
         return {
             "phase": state.phase.value,
+            "llm_step_started": state.llm_step_started,
             "pending_events": [_serialize_pending_row(row) for row in state.pending_events.rows.values()],
             "active_turn_start_message_index": state.active_turn_start_message_index,
             "completed_turn_start_message_index": state.completed_turn_start_message_index,
@@ -1271,6 +1280,7 @@ class Session:
                 "used_tokens": state.used_tokens,
                 "context_tokens": state.context_tokens,
                 "step_count": state.step_count,
+                "llm_step_started": state.llm_step_started,
                 "markup_recovered": state.markup_recovered,
                 "recent_call_hashes": list(state.turn.recent_call_hashes),
                 "reads_since_last_edit": state.turn.reads_since_last_edit,

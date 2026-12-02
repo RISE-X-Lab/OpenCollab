@@ -113,7 +113,7 @@ async def test_native_queue_rechecks_shared_workflow_budget(
             try:
                 await asyncio.wait_for(started.wait(), 5)
                 tasks.append(asyncio.create_task(run("second", budget=2_000, tools=[])))
-                await _wait_until(lambda: len(ctx.sessions) == 2 and ctx.sessions[1].runner._llm_step_started)
+                await _wait_until(lambda: len(ctx.sessions) == 2 and ctx.sessions[1].state.llm_step_started)
                 assert len(requests) == 1
                 second = ctx.sessions[1]
                 reserved = client.estimate_request_tokens(second.messages)

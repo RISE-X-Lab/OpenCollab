@@ -23,11 +23,13 @@ from opencollab.adapters.llm.responses_errors import (
 )
 from opencollab.adapters.llm.responses_provider import _wait_for_transport
 from opencollab.adapters.storage import SessionStore
+from opencollab.adapters.tools.fs import FileReadTool
 from opencollab.adapters.trace import Tracer
+from opencollab.application.event_bus import EventBus
 from opencollab.application.run_control import RunControl
 from opencollab.application.session_run import GenerationTimeoutError
 from opencollab.application.structured_output import StructuredOutputTool
-from opencollab.bootstrap import build_session
+from opencollab.bootstrap import build_session, load_session
 from opencollab.domain.agent import Agent
 from opencollab.domain.session import SessionPhase
 from tests.runtime.test_async_compaction import history
@@ -58,7 +60,7 @@ def _response(body, spec):
         "error": spec.get("error", {"code": "server_error", "message": "An internal server error occurred."})
         if kind == "failed" else None,
         "incomplete_details": {"reason": "content_filter"} if kind == "filter" else None,
-        "output": items, "usage": spec.get("usage", KNOWN_USAGE),
+        "output": spec.get("output", items), "usage": spec.get("usage", KNOWN_USAGE),
     }
 
 def _payload(body, spec):
@@ -637,6 +639,154 @@ async def test_settled_attempt_usage_is_saved_before_retry(
     assert requests == (["summary", "summary", "answer"] if summary else ["answer", "answer"])
     expected = 250 + 37 * (len(requests) if known_usage else len(requests) - 1)
     assert OpenCollab.read_session_snapshot(path)["session_state"]["used_tokens"] == expected
+
+
+@pytest.mark.parametrize("mode", ["live", "restore", "re-export", "legacy", "lower-limit"])
+async def test_paid_retry_continues_the_last_step_after_restart(
+    monkeypatch, tmp_path, local_environment_factory, usage_log, mode,
+):
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    current, backup, published = (tmp_path / name for name in ("session.json", "backup.json", "restored.json"))
+    waiting, release = asyncio.Event(), asyncio.Event()
+    requests = []
+    first_answer, next_answer, last_answer = "Orange count verified.", "Pear count verified.", "Both counts verified."
+    first_prompt, next_prompt, last_prompt = "Count the oranges.", "Count the pears.", "Confirm both counts."
+    specs = [{"text": first_answer}, {"kind": "failed"}, {"text": next_answer}, {"text": last_answer}]
+
+    async def sleep(_delay):
+        waiting.set()
+        await release.wait()
+
+    def handler(request):
+        body = json.loads(request.content)
+        content_type, content = _payload(body, specs[len(requests)])
+        requests.append(body["input"])
+        return http_response(request, 200, headers={"content-type": content_type}, content=content)
+
+    monkeypatch.setattr(retry, "asyncio", SimpleNamespace(sleep=sleep))
+    install_sdk_transport(monkeypatch, "openai", handler)
+    env = local_environment_factory()
+    agent = _agent()
+    async with _client("gpt-4o", "https://offline.invalid/v1", retries=1) as client:
+        source = build_session(
+            agent=agent, llm=client, env=env, auto_save_path=str(current),
+            max_budget_tokens=26_000, max_steps=2,
+        )
+        await source.add_user_message(first_prompt)
+        assert await source.run_loop() == first_answer
+        await source.add_user_message(next_prompt)
+        turn = asyncio.create_task(source.run_loop())
+        try:
+            await asyncio.wait_for(waiting.wait(), 5)
+            snapshot = OpenCollab.read_session_snapshot(current)
+            state = snapshot["session_state"]
+            assert (state["phase"], state["used_tokens"], state["step_count"]) == ("calling_llm", 74, 2)
+            if mode == "live":
+                release.set()
+                assert await turn == next_answer
+                assert source.step_count == 2
+                assert source.used_tokens == 111
+            else:
+                if mode == "legacy":
+                    state.pop("llm_step_started", None)
+                backup.write_text(json.dumps(snapshot))
+                turn.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await turn
+        finally:
+            release.set()
+            await asyncio.gather(turn, return_exceptions=True)
+            await source.aclose()
+
+    if mode == "live":
+        assert [rows[-1]["content"] for rows in requests] == [first_prompt, next_prompt, next_prompt]
+        return
+    async with _client("gpt-4o", "https://offline.invalid/v1") as client:
+        recovered = load_session(
+            str(backup), agent=agent, llm=client, env=env, auto_save_path=str(published),
+            max_budget_tokens=26_000, max_steps=1 if mode == "lower-limit" else 2,
+        )
+        try:
+            assert recovered.used_tokens == 74
+            if mode == "re-export":
+                exported = tmp_path / "exported.json"
+                recovered.save(str(exported))
+                await recovered.aclose()
+                recovered = load_session(
+                    str(exported), agent=agent, llm=client, env=env, max_budget_tokens=26_000, max_steps=2,
+                )
+            if mode in {"legacy", "lower-limit"}:
+                assert await recovered.run_loop() == ""
+                assert recovered.state.terminal_reason == "step limit reached: 2 steps"
+                assert [rows[-1]["content"] for rows in requests] == [first_prompt, next_prompt]
+                return
+
+            assert await recovered.run_loop() == next_answer
+            assert await recovered.run_loop() == next_answer
+            assert recovered.step_count == 2
+            assert recovered.used_tokens == 111
+            recovered.max_steps = 3
+            await recovered.add_user_message(last_prompt)
+            assert await recovered.run_loop() == last_answer
+            assert recovered.step_count == 3
+            assert recovered.used_tokens == 148
+        finally:
+            await recovered.aclose()
+
+    assert [rows[-1]["content"] for rows in requests] == [first_prompt, next_prompt, next_prompt, last_prompt]
+    assert [row["usage"]["total_tokens"] for row in _records(usage_log)] == [37] * 4
+
+
+async def test_completed_tool_checkpoint_requires_a_new_step(
+    monkeypatch, tmp_path, local_environment_factory, usage_log,
+):
+    source_path, backup = tmp_path / "session.json", tmp_path / "backup.json"
+    (tmp_path / "count.txt").write_text("42 pears\n")
+    env = local_environment_factory(str(tmp_path))
+    agent = _agent()
+    agent.tools = [FileReadTool()]
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body["input"])
+        spec = {"output": [function_item("read_count", "file_read", '{"path":"count.txt"}')]}
+        content_type, content = _payload(body, spec if len(requests) == 1 else {"text": "42 pears."})
+        return http_response(request, 200, headers={"content-type": content_type}, content=content)
+
+    async def snapshot_step(event):
+        if event.type == "step_end" and event.data["step"] == 1:
+            source.save(str(backup))
+
+    install_sdk_transport(monkeypatch, "openai", handler)
+    async with _client("gpt-4o", "https://offline.invalid/v1") as client:
+        source = build_session(
+            agent=agent, llm=client, env=env, event_sink=EventBus(snapshot_step),
+            auto_save_path=str(source_path), max_budget_tokens=26_000, max_steps=1,
+        )
+        try:
+            await source.add_user_message("Read count.txt and return the count.")
+            assert await source.run_loop() == ""
+            assert source.state.terminal_reason == "step limit reached: 1 steps"
+        finally:
+            await source.aclose()
+
+        stopped = load_session(str(backup), agent=agent, llm=client, env=env, max_steps=1)
+        resumed = load_session(str(backup), agent=agent, llm=client, env=env, max_steps=2)
+        try:
+            assert await stopped.run_loop() == ""
+            assert stopped.state.terminal_reason == "step limit reached: 1 steps"
+            assert len(requests) == 1
+            assert await resumed.run_loop() == "42 pears."
+            assert resumed.step_count == 2
+            result, = [row for row in requests[-1] if row.get("type") == "function_call_output"]
+            assert result["call_id"] == "read_count"
+            assert "42 pears" in result["output"]
+        finally:
+            await stopped.aclose()
+            await resumed.aclose()
+
 
 @pytest.mark.parametrize("cancel", [False, True])
 @pytest.mark.parametrize("retry_budget", [0.0, 15.0])

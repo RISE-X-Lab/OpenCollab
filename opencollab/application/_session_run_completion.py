@@ -1269,9 +1269,10 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
 
     async def _start_llm_step(self) -> None:
         """Record one step immediately before the first provider attempt."""
-        if self._llm_step_started:
+        if self.state.llm_step_started:
             return
         self.state.advance_step()
+        self.state.llm_step_started = True
         await self.event_publisher.emit(
             self.event_factory.step_start(self.state.step_count)
         )
@@ -1292,7 +1293,6 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             flush = getattr(self.tracer, "flush", None)
             if callable(flush):
                 flush()
-        self._llm_step_started = True
 
     async def _stop_on_context_overflow(self) -> None:
         """Graceful terminal stop when a prompt overflows the model window even

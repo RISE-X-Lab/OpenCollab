@@ -190,7 +190,6 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         # deferred suspend/resume so the returned answer is scoped to this turn.
         self._turn_start_message_index: int | None = None
         self._provider_tasks: set[asyncio.Task[Any]] = set()
-        self._llm_step_started = False
         self._run_cancel_event: asyncio.Event | None = None
         self.default_cancel_event: asyncio.Event | None = None
         self._draining_provider_tasks: set[asyncio.Task[Any]] = set()
@@ -225,7 +224,6 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         self._last_steering_level = None
         self._steering_prev_used_tokens = None
         self._turn_start_message_index = None
-        self._llm_step_started = False
         self._late_provider_usage = ()
 
     @property
@@ -718,7 +716,9 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             await self._stop_precheck(reason)
             return
 
-        step_limit_reached = self.max_steps is not None and self.state.step_count >= self.max_steps
+        # A restored provider attempt already occupies its logical step.
+        preceding_steps = self.state.step_count - int(self.state.llm_step_started)
+        step_limit_reached = self.max_steps is not None and preceding_steps >= self.max_steps
         if await self._apply_enforcement_gate(step_limit_reached=step_limit_reached):
             return
 
@@ -735,7 +735,6 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         If ``call_llm`` still overflows after forced compaction and one retry,
         catch ``_ContextOverflowStop`` and stop with CONTEXT_OVERFLOW.
         """
-        self._llm_step_started = False
         self._ensure_tool_environment_active()
         start = time.monotonic()
 
@@ -778,6 +777,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         except _TeamBudgetStop:
             await self._stop_precheck("team budget exceeded: aggregate spend reached the global cap")
             return
+        self.state.llm_step_started = False
         latency = time.monotonic() - start
         input_tokens, _total_tokens = _normalize_completion_usage(response.usage)
         self._run_final_prompt = None
