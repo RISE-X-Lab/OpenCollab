@@ -27,6 +27,7 @@ def _tool_response(request, call_id, name, arguments, *, content=None):
 
 @pytest.mark.parametrize("review", [
     "healthy", "checkpoint-failure", "provider-failure", "provider-failure-after-tool", "filtered-checkpoint",
+    "truncated", "truncated-checkpoint", "reasoning-checkpoint",
 ])
 async def test_team_retains_accepted_child_report_with_checkpoint_error(tmp_path, monkeypatch, review):
     workspace = tmp_path / "workspace"
@@ -46,7 +47,12 @@ async def test_team_retains_accepted_child_report_with_checkpoint_error(tmp_path
     decision = workspace / "decision.txt"
     calls, delivered, parent_receipts, failed_checkpoints = [], [], [], []
     checkpoint_error = OSError(errno.ENOSPC, "reviewer checkpoint is out of space")
-    failed_phase = {"checkpoint-failure": "done", "filtered-checkpoint": "stopped"}.get(review)
+    failed_phase = {
+        "checkpoint-failure": "done", "filtered-checkpoint": "stopped",
+        "truncated-checkpoint": "stopped", "reasoning-checkpoint": "stopped",
+    }.get(review)
+    truncated = review in {"truncated", "truncated-checkpoint", "reasoning-checkpoint"}
+    expect_report = review in {"healthy", "checkpoint-failure", "truncated", "truncated-checkpoint"}
     save = Session.save
     wake = Scheduler._wake
 
@@ -73,9 +79,12 @@ async def test_team_retains_accepted_child_report_with_checkpoint_error(tmp_path
                     "error": {"type": "service_unavailable", "message": "review could not start"},
                 })
             response = completion_http_response(request, text=report)
-            if review == "filtered-checkpoint":
+            if review == "filtered-checkpoint" or truncated:
                 payload = response.json()
-                payload["choices"][0]["finish_reason"] = "content_filter"
+                choice, = payload["choices"]
+                choice["finish_reason"] = "length" if truncated else "content_filter"
+                if review == "reasoning-checkpoint":
+                    choice["message"].update(content=None, reasoning_content=report)
                 return http_response(request, 200, json=payload)
             return response
         results = {row["tool_call_id"]: row["content"] for row in body["messages"] if row["role"] == "tool"}
@@ -122,9 +131,11 @@ async def test_team_retains_accepted_child_report_with_checkpoint_error(tmp_path
             assert len(failed_checkpoints) == 1
             assert error == f"Error: OSError: {checkpoint_error}"
             assert result.status == "failed" and "session persistence failed" in result.reason
+        elif review == "truncated":
+            assert error == "Error: agent stopped: output truncated: provider reached its generation limit"
         else:
             assert "503" in error
-        if review == "checkpoint-failure":
+        if expect_report:
             assert message == f"{error}\n\n[Partial response]\n{report}"
             snapshot_path, = artifacts.glob("agent_1_*.json")
             snapshot = client.read_session_snapshot(snapshot_path)
@@ -135,5 +146,5 @@ async def test_team_retains_accepted_child_report_with_checkpoint_error(tmp_path
                 snapshot_path, = artifacts.glob("agent_1_*.json")
                 snapshot = client.read_session_snapshot(snapshot_path)
                 assert any(row.get("tool_calls") and row["content"] == report for row in snapshot["messages"])
-    expected_decision = "review count 42" if review in {"healthy", "checkpoint-failure"} else "review not available"
+    expected_decision = "review count 42" if expect_report else "review not available"
     assert decision.read_text() == expected_decision + "\n"

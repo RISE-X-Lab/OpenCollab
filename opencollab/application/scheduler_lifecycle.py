@@ -486,10 +486,9 @@ class LifecycleMixin:
             terminal_reason = f"{type(exc).__name__}: {exc}"
             phase = scb.state.phase
             checkpoint_failed = any(exc is error for error in getattr(session, "persistence_errors", ()))
-            if phase is SessionPhase.DONE or (
-                phase is SessionPhase.STOPPED
-                and scb.state.terminal_reason in {_FILTERED_OUTPUT_REASON, _TRUNCATED_OUTPUT_REASON}
-            ):
+            stop_reason = scb.state.terminal_reason if phase is SessionPhase.STOPPED else None
+            reply_finished = phase is SessionPhase.DONE or stop_reason == _TRUNCATED_OUTPUT_REASON
+            if reply_finished or stop_reason == _FILTERED_OUTPUT_REASON:
                 self._remember_completed_public_turn_answer(scb, checkpoint_failed=checkpoint_failed)
             if phase is not SessionPhase.DONE and not checkpoint_failed:
                 terminal_reason = scb.state.terminal_reason or terminal_reason
@@ -497,7 +496,7 @@ class LifecycleMixin:
             reason = f"Error: {terminal_reason}"
             failure_result = reason
             if (
-                checkpoint_failed and phase is SessionPhase.DONE
+                checkpoint_failed and reply_finished
                 and scb.parent_aid is not None and run_started_at is not None
                 and not self._discard_shutdown_result(aid)
             ):
