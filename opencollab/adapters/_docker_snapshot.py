@@ -582,7 +582,7 @@ def _registered_submodule(checkout: Path, gitdir: Path) -> bool:
 
 def _add_worktree_metadata(
     archive: tarfile.TarFile, marker: Path, name: PurePosixPath, module_roots: set[Path],
-    workspace: Path, exclude: Callable[[Path], bool],
+    workspace: Path, execution_workspace: PurePosixPath, exclude: Callable[[Path], bool],
     indexed_paths: list[tuple[PurePosixPath, str]],
     git_worktrees: dict[PurePosixPath, PurePosixPath],
 ) -> bool:
@@ -605,12 +605,11 @@ def _add_worktree_metadata(
             any(gitdir.is_relative_to(root) for root in module_roots)
             or (name == PurePosixPath(".git") and _registered_submodule(marker.parent, gitdir))
         ):
-            if (
-                not gitpath.is_absolute() and gitdir.is_relative_to(workspace)
-                and not os.path.lexists(common_pointer) and _registered_submodule(marker.parent, gitdir)
-            ):
-                # An ordinary superproject already archives this submodule's admin directory.
-                git_worktrees[name.parent] = PurePosixPath(gitdir.relative_to(workspace).as_posix())
+            if gitdir.is_relative_to(workspace) and not os.path.lexists(common_pointer):
+                admin = PurePosixPath(gitdir.relative_to(workspace).as_posix())
+                guest_pointer = execution_workspace / name.parent / gitpath.as_posix()
+                if posixpath.normpath(guest_pointer.as_posix()) == (execution_workspace / admin).as_posix():
+                    git_worktrees[name.parent] = admin
             return False
         module_roots.add(gitdir / "modules")
         with _worktree_object_pack(gitdir, marker.parent) as pack:
@@ -708,7 +707,8 @@ def _evaluation_workspace_archive(
                                 folders.remove(name)
                                 continue
                     if _add_worktree_metadata(
-                        archive, source, git_name, module_roots, workspace, omitted, indexed_paths, git_worktrees,
+                        archive, source, git_name, module_roots, workspace, execution_workspace,
+                        omitted, indexed_paths, git_worktrees,
                     ):
                         continue
                 if name == "index" and current in git_directories and _add_evaluation_index(

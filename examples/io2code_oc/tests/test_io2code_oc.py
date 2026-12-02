@@ -1030,7 +1030,7 @@ async def test_sdk_evaluation_workspace_carries_partial_clone_objects(tmp_path, 
     assert f"?{off_cone}" in git(workspace, *missing).splitlines()
 
 
-@pytest.mark.parametrize("layout", ["ordinary", "linked", "split", "nested", "submodule"])
+@pytest.mark.parametrize("layout", ["ordinary", "linked", "split", "nested", "submodule", "separate-git-dir"])
 async def test_sdk_evaluation_workspace_refreshes_private_git_index(tmp_path, monkeypatch, layout) -> None:
     from tests.support.worktree_delivery_support import git, make_repo
 
@@ -1050,6 +1050,9 @@ async def test_sdk_evaluation_workspace_refreshes_private_git_index(tmp_path, mo
     if layout == "linked":
         workspace = checkout = tmp_path / "linked inventory"
         git(repository, "worktree", "add", "--detach", str(checkout))
+    if layout == "separate-git-dir":
+        git(checkout, "init", "--separate-git-dir", str(checkout / ".vcs"))
+        (checkout / ".git").write_text("gitdir: .vcs\n", encoding="utf-8")
     if layout in ("nested", "submodule"):
         workspace = make_repo(tmp_path / "parent")
         checkout = workspace / "regional inventory"
