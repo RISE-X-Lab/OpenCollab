@@ -862,7 +862,9 @@ class Session:
             # A saved step can precede its first response. Restored teammate
             # messages keep their existing recovery order in that case.
             started_user_call = (
-                raw_state.get("phase") in (SessionPhase.CALLING_LLM.value, SessionPhase.IDLE.value)
+                raw_state.get("phase") in (
+                    SessionPhase.AUTOSAVING.value, SessionPhase.CALLING_LLM.value, SessionPhase.IDLE.value,
+                )
                 and restored.step_count > 0
                 and saved_message_count > 0
                 and restored_turn_start == saved_message_count
