@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tarfile
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 
 from opencollab._path_spelling import _directory_entry
@@ -17,6 +18,52 @@ def _candidate_archive_path(
     return PurePosixPath(entry.relative_to(workspace).as_posix())
 
 
+def _indexed_spelling_moves(
+    workspace: Path,
+    indexed: Iterable[tuple[PurePosixPath, str]],
+    members: dict[PurePosixPath, tarfile.TarInfo],
+    folders: set[PurePosixPath],
+    directories: dict[Path, dict[str, Path]],
+) -> tuple[tuple[PurePosixPath, PurePosixPath], ...]:
+    expected: dict[PurePosixPath, set[str]] = {}
+    exact: list[tuple[PurePosixPath, PurePosixPath]] = []
+    for checkout, name in indexed:
+        indexed_name = checkout / name
+        if indexed_name in members:
+            exact.append((checkout, indexed_name))
+            continue
+        parent = checkout
+        entries = []
+        for component in PurePosixPath(name).parts:
+            if parent not in folders:
+                break
+            actual = _directory_entry(workspace / parent / component, directories)
+            entry = PurePosixPath(actual.relative_to(workspace).as_posix())
+            if entry not in members:
+                break
+            entries.append((entry, component))
+            parent = entry
+        else:
+            for entry, component in entries:
+                expected.setdefault(entry, set()).add(component)
+
+    if not expected:
+        return ()
+    for checkout, entry in exact:
+        while entry != checkout:
+            if entry in expected:
+                expected[entry].add(entry.name)
+            entry = entry.parent
+
+    moves = []
+    for entry, spellings in expected.items():
+        if len(spellings) == 1 and entry.name not in spellings:
+            indexed_name = entry.with_name(next(iter(spellings)))
+            if indexed_name not in members:
+                moves.append((entry, indexed_name))
+    return tuple(sorted(moves, key=lambda move: (-len(move[0].parts), move[0])))
+
+
 def _preserve_archive_spellings(
     archive: tarfile.TarFile,
     workspace: Path,
@@ -24,13 +71,21 @@ def _preserve_archive_spellings(
     candidate: PurePosixPath,
     placement: PurePosixPath | None,
     directories: dict[Path, dict[str, Path]],
-) -> PurePosixPath:
+    indexed_paths: tuple[tuple[PurePosixPath, str], ...] = (),
+) -> tuple[PurePosixPath, tuple[tuple[PurePosixPath, PurePosixPath], ...]]:
     links = [
         member for member in archive.getmembers()
         if member.issym() and ".git" not in PurePosixPath(member.name).parts
     ]
     if not links and placement == candidate:
-        return candidate
+        if not indexed_paths:
+            return candidate, ()
+        archived_names = {member.name for member in archive.getmembers()}
+        if all(
+            (f"{checkout.as_posix()}/{name}" if checkout.parts else name) in archived_names
+            for checkout, name in indexed_paths
+        ):
+            return candidate, ()
 
     root = PurePosixPath()
     members = {PurePosixPath(member.name): member for member in archive.getmembers()}
@@ -103,6 +158,13 @@ def _preserve_archive_spellings(
     if destination is not None:
         aliases.update(observed)
 
+    moves = tuple(
+        (entry, indexed) for entry, indexed in _indexed_spelling_moves(
+            workspace, indexed_paths, members, folders, directories,
+        ) if aliases.get(indexed, entry) == entry
+    )
+    aliases.update((indexed, entry) for entry, indexed in moves)
+
     # Recreate only spellings observed on the source filesystem. Tracked link
     # bytes keep pointing to the same document or directory.
     for requested, entry in aliases.items():
@@ -111,4 +173,5 @@ def _preserve_archive_spellings(
         link.mode = 0o777
         link.linkname = entry.name
         archive.addfile(link)
-    return destination if destination is not None and observed else candidate
+    write_candidate = destination if destination is not None and observed else candidate
+    return write_candidate, moves

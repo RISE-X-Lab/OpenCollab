@@ -719,6 +719,90 @@ def test_docker_evaluation_archive_keeps_distinct_directory_entries(tmp_path) ->
             assert archive.getmember("value").linkname == separate.name
 
 
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["indexed-directory", "two-indexed-spellings"])
+def test_evaluation_archive_uses_indexed_spelling_for_a_shared_source_entry(tmp_path, monkeypatch, ambiguous) -> None:
+    from tests.support.worktree_delivery_support import git, make_repo
+
+    workspace = make_repo(tmp_path / "checkout")
+    git(workspace, "config", "core.ignorecase", "true")
+    indexed = workspace / "Rates"
+    indexed.mkdir()
+    (indexed / "Value.txt").write_text("17")
+    git(workspace, "add", "Rates/Value.txt")
+    index_path = workspace / ".git" / "index"
+    temporary = indexed.rename(workspace / "temporary")
+    rates = temporary.rename(workspace / "rates")
+    temporary_file = (rates / "Value.txt").rename(rates / "temporary")
+    physical_file = temporary_file.rename(rates / "value.txt")
+    if ambiguous:
+        stable = rates / "stable.txt"
+        stable.write_text("31")
+        oid = git(workspace, "hash-object", "-w", str(stable)).strip()
+        git(workspace, "update-index", "--add", "--cacheinfo", f"100644,{oid},rates/stable.txt")
+    original_index = index_path.read_bytes()
+    program = tmp_path / "candidate.py"
+    program.write_text("print(42)\n")
+    spellings = {workspace / "Rates": rates, rates / "Value.txt": physical_file}
+    lstat = Path.lstat
+    monkeypatch.setattr(Path, "lstat", lambda path: lstat(spellings.get(path, path)))
+
+    with io.BytesIO() as data:
+        workspace_archive = snapshot._evaluation_workspace_archive(
+            data, workspace, program, PurePosixPath(program.name), execution_workspace=PurePosixPath("/workspace"),
+            exclude=lambda _path: False,
+        )
+        expected = [(PurePosixPath("rates/value.txt"), PurePosixPath("rates/Value.txt"))]
+        if not ambiguous:
+            expected.append((PurePosixPath("rates"), PurePosixPath("Rates")))
+        assert workspace_archive.index_moves == tuple(expected)
+        with tarfile.open(fileobj=data, mode="r:") as archive:
+            assert archive.getmember("rates/Value.txt").linkname == "value.txt"
+            if not ambiguous:
+                assert archive.getmember("Rates").linkname == "rates"
+    assert index_path.read_bytes() == original_index
+    assert physical_file.read_text() == "17"
+
+
+@pytest.mark.parametrize("split_index", [False, True], ids=["ordinary-index", "split-index"])
+def test_evaluation_spelling_reads_the_archived_index_during_a_live_update(tmp_path, monkeypatch, split_index) -> None:
+    from tests.support.worktree_delivery_support import git, make_repo
+
+    workspace = make_repo(tmp_path / "checkout")
+    git(workspace, "config", "core.ignorecase", "true")
+    rates = workspace / "rates"
+    rates.mkdir()
+    (rates / "value.txt").write_text("17")
+    git(workspace, "add", "rates/value.txt")
+    if split_index:
+        git(workspace, "update-index", "--split-index")
+    oid = git(workspace, "rev-parse", ":rates/value.txt").strip()
+    index_path = workspace / ".git" / "index"
+    original_index = index_path.read_bytes()
+    lstat = Path.lstat
+    monkeypatch.setattr(Path, "lstat", lambda path: lstat(rates if path == workspace / "Rates" else path))
+    index_paths = snapshot._evaluation_index_paths
+
+    def read_archived_index(*args, **kwargs):
+        git(workspace, "update-index", "--force-remove", "rates/value.txt")
+        git(workspace, "update-index", "--add", "--cacheinfo", f"100644,{oid},Rates/value.txt")
+        return index_paths(*args, **kwargs)
+
+    monkeypatch.setattr(snapshot, "_evaluation_index_paths", read_archived_index)
+    program = tmp_path / "candidate.py"
+    program.write_text("print(42)\n")
+    with io.BytesIO() as data:
+        workspace_archive = snapshot._evaluation_workspace_archive(
+            data, workspace, program, PurePosixPath(program.name), execution_workspace=PurePosixPath("/workspace"),
+            exclude=lambda _path: False,
+        )
+        assert workspace_archive.index_moves == ()
+        with tarfile.open(fileobj=data, mode="r:") as archive:
+            saved = archive.extractfile(".git/index")
+            assert saved is not None and saved.read() == original_index
+    assert "Rates/value.txt" in git(workspace, "ls-files")
+    assert index_path.read_bytes() != original_index
+
+
 @pytest.mark.parametrize(
     "layout", ["worktree", "bare-origin-worktree", "shared-worktree", "shared-checkout",
                "submodule", "linked-parent-submodule"],

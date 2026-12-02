@@ -133,9 +133,10 @@ were rewritten. Use a private container at the original path when evaluation
 depends on the literal links or the original Git status. This preserves the
 link bytes and resolves the archived candidate within that container. The copy
 includes alternate spellings that the source filesystem resolves for internal
-links and the candidate path. Git can list these additional spellings as
-untracked entries. A linked Git worktree carries its private index and the
-shared repository data into the evaluation container.
+links and the candidate path. When tracked entries resolve under a single
+indexed spelling, the copy stores their content at that spelling. Git can list
+the additional paths as untracked entries. A linked Git worktree carries its
+private index and the shared repository data into the evaluation container.
 An initialized Git submodule can serve as the workspace and carries its own
 repository metadata. When Git metadata is relocated, location conditions retain
 their source checkout decisions. Included files in the archive use their copied
