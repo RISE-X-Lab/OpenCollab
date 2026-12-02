@@ -99,6 +99,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         deferrable_tool_names: frozenset[str] = DEFAULT_DEFERRABLE_TOOLS,
         shaper: ShaperPort | None = None,
         team_budget_exhausted: Callable[[], bool] | None = None,
+        team_budget_remaining: Callable[[], int | None] | None = None,
         is_context_overflow: Callable[[Exception], bool] | None = None,
         is_retryable_provider_error: Callable[[Exception], bool] | None = None,
         per_call_timeout: float | None = None,
@@ -139,6 +140,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         # Inject the aggregate team ceiling without coupling this layer to Scheduler.
         # Standalone sessions use only their own cap.
         self._team_budget_exhausted = team_budget_exhausted
+        self._team_budget_remaining = team_budget_remaining
         # The adapter classifies provider context overflow without provider imports
         # in this layer. An unwired classifier leaves exceptions on the ERROR path.
         self._is_context_overflow = is_context_overflow or (lambda _exc: False)

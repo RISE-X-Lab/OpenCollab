@@ -831,14 +831,12 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
     ) -> int:
         if self._team_budget_exhausted is not None and self._team_budget_exhausted():
             raise _TeamBudgetStop
+        remaining_budget = self._remaining_request_budget()
         max_output_tokens, minimum_output_tokens, reserved_input_tokens = self._request_budget_requirements(
             messages, tools, thinking=thinking, thinking_params=thinking_params,
-            estimate_input=self.max_budget_tokens is not None or (
-                self._run_control is not None and self.hard_budget_tokens is not None
-            ),
+            estimate_input=remaining_budget is not None,
         )
         minimum_output_tokens = max(minimum_output_tokens, required_output_tokens)
-        remaining_budget = self._remaining_request_budget()
         if remaining_budget is not None:
             output_budget = remaining_budget - reserved_input_tokens
             if allow_budget_recovery and self._request_budget_recovery is not None and self._reclaim_output_budget(
@@ -858,8 +856,11 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
     def _remaining_request_budget(self) -> int | None:
         remaining = self.remaining_budget_tokens
         if remaining is not None and self._preserve_submit_reserve and not self.state.wind_down_done:
-            return remaining - self._commit_reserve
-        return remaining
+            remaining -= self._commit_reserve
+        shared = self._team_budget_remaining() if self._team_budget_remaining is not None else None
+        if shared is None:
+            return remaining
+        return shared if remaining is None else min(remaining, shared)
 
     def _budget_recovery_authority(self) -> _RequestBudgetRecovery | None:
         control = self._run_control

@@ -443,6 +443,7 @@ def build_session_runtime(
     seed_system_messages: list[dict[str, Any]] | None = None,
     shaper: ShaperPort | None = None,
     team_budget_exhausted: Callable[[], bool] | None = None,
+    team_budget_remaining: Callable[[], int | None] | None = None,
     agent_profile: Any | None = None,
     context_policy: ContextPolicy | None = None,
     run_id: str | None = None,
@@ -522,6 +523,7 @@ def build_session_runtime(
             max_steps=max_steps,
             shaper=shaper,
             team_budget_exhausted=team_budget_exhausted,
+            team_budget_remaining=team_budget_remaining,
             run_control=run_control,
             run_id=run_id,
             # The context-overflow classifier lives in the adapter layer; injected

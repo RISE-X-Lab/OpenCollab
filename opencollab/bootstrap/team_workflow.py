@@ -101,6 +101,7 @@ class TeamWorkflowTool(Tool):
             kwargs["permission_policy"] = runtime.permission_policy
             kwargs["default_cancel_event"] = cancel_event
             kwargs["team_budget_exhausted"] = parent.runner._team_budget_exhausted
+            kwargs["team_budget_remaining"] = parent.runner._team_budget_remaining
             kwargs["safety_policy"] = (
                 runtime.safety_policy if kwargs["env"] is runtime.environment
                 else build_workspace_safety_policy(kwargs["env"])

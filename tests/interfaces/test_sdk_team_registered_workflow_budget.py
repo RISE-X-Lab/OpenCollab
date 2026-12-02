@@ -134,12 +134,16 @@ async def test_registered_team_workflow_budget_and_top_level_escape(tmp_path, mo
         assert seen["stop_reason"] == "budget_exceeded"
 
 
-@pytest.mark.parametrize("worker_tokens, role_allowances", [
-    pytest.param(9_000, False, id="shared-room"),
-    pytest.param(14_000, False, id="shared-exhausted"),
-    pytest.param(14_000, True, id="independent-allowances"),
+@pytest.mark.parametrize("worker_tokens, role_allowances, follow_up", [
+    pytest.param(9_000, False, "full", id="shared-room"),
+    pytest.param(13_700, False, "limited", id="shared-limited-output"),
+    pytest.param(13_999, False, "stopped", id="shared-one-token-left"),
+    pytest.param(14_000, False, "stopped", id="shared-exhausted"),
+    pytest.param(14_000, True, "full", id="independent-allowances"),
 ])
-async def test_registered_workflow_respects_live_team_budget(tmp_path, monkeypatch, worker_tokens, role_allowances):
+async def test_registered_workflow_respects_live_team_budget(
+    tmp_path, monkeypatch, worker_tokens, role_allowances, follow_up,
+):
     workspace = tmp_path / "workspace"
     workflows = workspace / "workflows"
     workflows.mkdir(parents=True)
@@ -173,6 +177,7 @@ async def inventory(ctx, inputs):
     return outcome
 ''')
     entries = []
+    follow_up_limits = []
     first_child_started = asyncio.Event()
     release = Scheduler._release_leases
 
@@ -206,6 +211,7 @@ async def inventory(ctx, inputs):
         elif "Inventory follow-up." in prompts:
             action = "follow-up"
             text, cost = "Follow-up inventory prepared.", 7
+            follow_up_limits.append(body["max_tokens"])
         elif "peer" not in replies:
             action = "lead-message"
             cost = 2_000
@@ -246,15 +252,21 @@ async def inventory(ctx, inputs):
     assert stage["first"] == "Preliminary inventory prepared."
     assert entries.count("worker") == entries.count("preliminary") == 1
     assert result.tokens == ledger
-    if worker_tokens == 14_000 and not role_allowances:
-        assert "follow-up" not in entries
-        assert stage["status"] == "stopped" and stage["reason"].startswith("team budget exceeded")
+    if follow_up == "stopped":
+        assert not follow_up_limits and "follow-up" not in entries
+        assert stage["status"] == "stopped" and "budget" in stage["reason"]
         assert stage["second"] == "" and stage["spend"] == 2_000
-        assert result.tokens == 20_000
+        assert result.tokens == worker_tokens + 6_000
     else:
         assert stage["status"] == "completed" and stage["second"] == "Follow-up inventory prepared."
         assert entries.count("follow-up") == 1
-        lead_replies = entries.count("lead-final")
-        # The failed peer can wake the lead once more with a stop notice.
-        assert lead_replies in ({1, 2} if role_allowances else {1})
-        assert result.ok and result.tokens == worker_tokens + 6_007 + 4 * lead_replies
+        if follow_up == "limited":
+            limit, = follow_up_limits
+            assert 0 < limit < 128
+            assert result.tokens <= 20_000
+        else:
+            assert follow_up_limits == [128]
+            lead_replies = entries.count("lead-final")
+            # The failed peer can wake the lead once more with a stop notice.
+            assert lead_replies in ({1, 2} if role_allowances else {1})
+            assert result.ok and result.tokens == worker_tokens + 6_007 + 4 * lead_replies

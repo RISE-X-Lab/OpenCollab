@@ -106,6 +106,11 @@ def _team_budget_guard(scheduler: SchedulerPort | None) -> Callable[[], bool] | 
         return None
     return lambda: scheduler.budget_exhausted
 
+def _team_budget_remaining(scheduler: SchedulerPort | None) -> Callable[[], int | None] | None:
+    if scheduler is None:
+        return None
+    return lambda: getattr(scheduler, "remaining_shared_budget_tokens", None)
+
 def agent_save_path(save_dir: str, aid: int, role: str) -> str:
     """Per-agent transcript path within a run folder: ``agent_<aid>_<role>.json``."""
     if isinstance(aid, bool) or not isinstance(aid, int) or aid < 0:
@@ -211,6 +216,7 @@ def build_session(
     seed_system_messages: list[dict[str, Any]] | None = None,
     shaper: ShaperPort | None = None,
     team_budget_exhausted: Callable[[], bool] | None = None,
+    team_budget_remaining: Callable[[], int | None] | None = None,
     agent_profile: Any | None = None,
     context_policy: Any | None = None,
     run_id: str | None = None,
@@ -246,6 +252,7 @@ def build_session(
         seed_system_messages=seed_system_messages,
         shaper=shaper,
         team_budget_exhausted=team_budget_exhausted,
+        team_budget_remaining=team_budget_remaining,
         agent_profile=agent_profile,
         context_policy=context_policy,
         run_id=run_id,
@@ -762,6 +769,7 @@ class DefaultSessionFactory:
             seed_user_messages=plan.startup_user_messages(),
             seed_system_messages=plan.startup_system_messages(),
             team_budget_exhausted=_team_budget_guard(scheduler),
+            team_budget_remaining=_team_budget_remaining(scheduler),
             context_policy=self._team.context,
             agent_profile=self._role_profile(role),
             run_id=self._run_id,
@@ -856,6 +864,7 @@ class DefaultSessionFactory:
                 aid=aid,
                 seed_system_messages=plan.startup_system_messages(),
                 team_budget_exhausted=_team_budget_guard(scheduler),
+                team_budget_remaining=_team_budget_remaining(scheduler),
                 context_policy=self._team.context,
                 agent_profile=self._role_profile(self._team.entry),
                 run_id=self._run_id,
