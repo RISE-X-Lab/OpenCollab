@@ -6,8 +6,11 @@ A logical model name selects an explicit backend through `model_routes`. Each
 route supplies the physical model identifier, provider, endpoint and credentials.
 The runtime resolves the route before selecting model capabilities, reasoning
 controls, token estimators and context limits. Requests and provider usage records
-keep the physical model identifier. `OpenCollab.configuration` exposes the logical
-to physical mapping alongside provider, protocol, context and capacity metadata.
+keep the physical model identifier. `OpenCollab.configuration` describes the
+selected default route, including its physical `model`, provider, protocol,
+context window, request capacity, and endpoint fingerprint. For a routed model,
+`logical_model` retains the name that selected the route. `model_routes` lists the
+configured logical to physical mappings.
 
 ```python
 import os
