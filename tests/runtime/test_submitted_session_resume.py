@@ -17,7 +17,9 @@ from opencollab.environments import local_environment
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 
 
-@pytest.mark.parametrize("scene", ["cancel", "deadline", "completed", "before_submit"])
+@pytest.mark.parametrize("scene", [
+    "cancel", "deadline", "completed", "before_submit", "live_cancel", "live_step_end", "live_before_submit",
+])
 async def test_reopen_accepted_submission_once(tmp_path, monkeypatch, scene):
     monkeypatch.chdir(tmp_path)
     for key in tuple(os.environ):
@@ -31,10 +33,19 @@ async def test_reopen_accepted_submission_once(tmp_path, monkeypatch, scene):
     answer = {"role": "assistant", "content": summary}
     requests = []
     entered, release = asyncio.Event(), asyncio.Event()
-    held_event = "tool_start" if scene == "before_submit" else "tool_end"
+    live = scene.startswith("live_")
+    before_submit = scene in {"before_submit", "live_before_submit"}
+    if before_submit:
+        held_event = "tool_start"
+    elif scene == "live_step_end":
+        held_event = "step_end"
+    else:
+        held_event = "tool_end"
 
     async def observe(event):
-        if scene != "completed" and event.type == held_event and event.data.get("tool") == "submit":
+        if scene != "completed" and event.type == held_event and (
+            held_event == "step_end" or event.data.get("tool") == "submit"
+        ):
             entered.set()
             await release.wait()
 
@@ -107,35 +118,43 @@ async def test_reopen_accepted_submission_once(tmp_path, monkeypatch, scene):
                 assert await asyncio.wait_for(turn, 3) == summary
             else:
                 await asyncio.wait_for(entered.wait(), 10)
-                assert original.state.submitted_summary == (summary if scene == "cancel" else None)
+                assert original.state.submitted_summary == (None if before_submit else summary)
+                assert original.messages.count(answer) == int(scene == "live_step_end")
                 turn.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(turn, 3)
-            await original.aclose()
+            if not live:
+                await original.aclose()
 
         saved = OpenCollab.read_session_snapshot(path)
         saved_state = saved["session_state"]
-        expected_count = int(scene != "before_submit")
+        expected_count = int(not before_submit)
         assert saved_state["used_tokens"] == 5
         assert saved_state["phase"] == ("done" if scene == "completed" else "stopped")
-        for source in (path, path, recovered_path):
+        if live:
+            release.set()
+            active = original
+        else:
+            for source in (path, path, recovered_path):
+                restored = load_session(
+                    str(source), agent=agent(), env=environment,
+                    auto_save_path=str(recovered_path), max_budget_tokens=50_000,
+                )
+                assert restored.used_tokens == 5
+                assert restored.phase.value == saved_state["phase"]
+                assert restored.state.terminal_reason == saved_state["terminal_reason"]
+                assert restored.messages.count(answer) == expected_count
+                await restored.aclose()
+
             restored = load_session(
-                str(source), agent=agent(), env=environment,
+                str(recovered_path), agent=agent(), env=environment,
                 auto_save_path=str(recovered_path), max_budget_tokens=50_000,
             )
-            assert restored.used_tokens == 5
-            assert restored.phase.value == saved_state["phase"]
-            assert restored.state.terminal_reason == saved_state["terminal_reason"]
-            assert restored.messages.count(answer) == expected_count
-            await restored.aclose()
+            active = restored
 
-        restored = load_session(
-            str(recovered_path), agent=agent(), env=environment,
-            auto_save_path=str(recovered_path), max_budget_tokens=50_000,
-        )
-        await restored.add_user_message("Recall the intake audit.")
-        assert await restored.run_loop() == "Follow-up complete."
-        assert restored.used_tokens == 20
+        await active.add_user_message("Recall the intake audit.")
+        assert await active.run_loop() == "Follow-up complete."
+        assert active.used_tokens == 20
         assert len(requests) == 2
         assert requests[-1].count(answer) == expected_count
         results = [row for row in requests[-1] if row["role"] == "tool"]
@@ -145,6 +164,10 @@ async def test_reopen_accepted_submission_once(tmp_path, monkeypatch, scene):
             assert requests[-1][-3:-1] == [results[0], answer]
         else:
             assert "interrupted by session cancellation" in results[0]["content"]
+        final = OpenCollab.read_session_snapshot(active.auto_save_path)
+        assert final["session_state"]["used_tokens"] == 20
+        assert sum(row["role"] == "assistant" and row.get("content") == summary and not row.get("tool_calls")
+                   for row in final["messages"]) == expected_count
         ledger = [json.loads(line)["usage"]["total_tokens"] for line in usage_path.read_text().splitlines()]
         assert ledger == [5, 15]
     finally:

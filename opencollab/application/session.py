@@ -616,8 +616,11 @@ class Session:
         async with self._turn_lock:
             async with self._turn_autosave_access():
                 deferred = not self.state.pending_events.is_empty()
+                submitted = self.state.submitted_summary
+                if not deferred and submitted is not None:
+                    self._append_submission_answer(self.state, submitted)
                 self.state.append_queued_external_user_turn(content, defer=deferred)
-                if deferred and self.state.submitted_summary is not None:
+                if deferred and submitted is not None:
                     # The admission autosave may be reopened before the child reply arrives.
                     self.state.resume_to_idle()
                     self.state.set_phase(SessionPhase.AWAITING_EVENTS)
@@ -851,9 +854,7 @@ class Session:
             SessionPhase.EXECUTING_TOOLS, SessionPhase.AUTOSAVING, SessionPhase.STOPPED,
         } and isinstance(submitted_summary, str):
             # Cancellation may save a stopped turn before its accepted summary enters the transcript.
-            answer = {"role": "assistant", "content": submitted_summary}
-            if not restored.messages or restored.messages[-1] != answer:
-                restored.append_message(answer)
+            self._append_submission_answer(restored, submitted_summary)
             if phase is not SessionPhase.STOPPED:
                 restored.mark_done()
                 restored.terminal_reason = "submitted"
@@ -903,6 +904,12 @@ class Session:
             restored.completed_turn_start_message_index = _restore_active_turn_start(
                 raw_state.get("completed_turn_start_message_index"), restored.messages,
             )
+
+    @staticmethod
+    def _append_submission_answer(state: SessionState, summary: str) -> None:
+        answer = {"role": "assistant", "content": summary}
+        if not state.messages or state.messages[-1] != answer:
+            state.append_message(answer)
 
     def _normalize_forked_state(self, state: SessionState, raw_state: dict[str, Any]) -> None:
         state.pending_events.clear()
