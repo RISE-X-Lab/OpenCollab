@@ -97,6 +97,27 @@ async def test_candidate_allows_distinct_path_components(
         await environment.cleanup()
 
 
+async def _adopt_file_edit(root, target, preserved):
+    async def edit(child, _):
+        destination = Path(child.workspace_root) / target
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text("candidate_change = True\n")
+
+    async def flow(ctx, _):
+        candidate = await ctx.candidate_workflow(edit, {}, label="edit")
+        assert "+candidate_change = True" in candidate.diff
+        try:
+            await ctx.adopt_candidate(candidate, preserve_paths=[preserved])
+        except ValueError as error:
+            assert "preserved path" in str(error)
+            return "preserved"
+        return "applied"
+
+    result = await OpenCollab(root).workflow(flow, trace=False)
+    assert result.ok, result.reason
+    return result.output
+
+
 @pytest.mark.parametrize("target, preserved, protected_file", [
     pytest.param("tests/check.py", "Tests", "Tests/check.py", id="directory-case"),
     pytest.param("tests/check.py", "TESTS/CHECK.PY", "TESTS/CHECK.PY", id="file-case"),
@@ -119,24 +140,39 @@ async def test_public_candidate_preserves_equivalent_worktree_names(
         protected.parent.mkdir(parents=True, exist_ok=True)
         protected.write_text(original)
     index = (root / ".git/index").read_bytes()
-
-    async def edit(child, _):
-        (Path(child.workspace_root) / target).write_text(changed)
-
-    async def flow(ctx, _):
-        candidate = await ctx.candidate_workflow(edit, {}, label="edit")
-        assert "+candidate_change = True" in candidate.diff
-        try:
-            await ctx.adopt_candidate(candidate, preserve_paths=[preserved])
-        except ValueError as error:
-            assert "preserved path" in str(error)
-            return "preserved"
-        return "applied"
-
-    result = await OpenCollab(root).workflow(flow, trace=False)
-    assert result.ok, result.reason
-    assert result.output == ("preserved" if same_entry else "applied")
+    assert await _adopt_file_edit(root, target, preserved) == ("preserved" if same_entry else "applied")
     assert destination.read_text() == (original if same_entry else changed)
     assert protected.read_text() == original
     assert (root / ".git/index").read_bytes() == index
     assert (root / "notes.txt").read_text() == "user notes\n"
+
+
+@pytest.mark.parametrize("target, preserved, witness, alias", [
+    pytest.param("tests/new.py", "TESTS/new.py", "tests/check.py", "TESTS/check.py", id="parent-case"),
+    pytest.param("tests/new.py", "tests/NEW.PY", "tests/check.py", "tests/CHECK.PY", id="leaf-case"),
+    pytest.param("tests/newdir/file.py", "TESTS/NEWDIR", "tests/check.py", "TESTS/CHECK.PY", id="new-directory"),
+    pytest.param(
+        "tests/caf\u00e9.py", "tests/cafe\u0301.py", "tests/Caf\u00e9.txt", "tests/Cafe\u0301.txt", id="unicode",
+    ),
+])
+async def test_public_candidate_preserves_prospective_equivalent_names(
+    tmp_path, monkeypatch, target, preserved, witness, alias,
+):
+    root = _source(tmp_path, monkeypatch)
+    original = root / witness
+    if not original.exists():
+        original.write_text("filesystem spelling witness\n")
+    same_entry = (root / alias).exists() and (root / alias).samefile(original)
+    assert not (root / target).exists()
+    assert not (root / preserved).exists()
+    index = (root / ".git/index").read_bytes()
+
+    outcome = await _adopt_file_edit(root, target, preserved)
+    assert outcome == ("preserved" if same_entry else "applied")
+    assert not (root / preserved).exists()
+    if same_entry:
+        assert not (root / target).exists()
+    else:
+        assert (root / target).read_text() == "candidate_change = True\n"
+    assert not list(root.rglob(".candidate-lookup-*"))
+    assert (root / ".git/index").read_bytes() == index

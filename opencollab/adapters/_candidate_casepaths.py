@@ -15,6 +15,7 @@ from opencollab.adapters._candidate_adoption import _adoption_command
 from opencollab.adapters._env_vm import VMEnvironment
 from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
 from opencollab.adapters.git_patch import _stage_case_rename_command
+from opencollab.application.async_timeout import await_owned_operation
 
 _EXACT_ENTRIES = r'''
 exact_path() (
@@ -118,7 +119,6 @@ def _case_workspace_hint(workspace: str, git: str) -> str:
 
 async def _case_aliases(
     environment: Any, workspace: str, pairs: Sequence[tuple[str, str]], *, repository: bool = True,
-    include_canonical: bool = False,
 ) -> tuple[tuple[str, str], ...]:
     if not pairs:
         return ()
@@ -131,24 +131,76 @@ async def _case_aliases(
     )
     if not paths.isascii():
         # Git can precompose paths even when the directory stores decomposed names.
-        inspect = _with_native_case_entries(environment, f"include_canonical = {include_canonical!r}\n" + r'''
+        inspect = _with_native_case_entries(environment, r'''
 items = iter(sys.argv[1:])
 for old, new in zip(items, items):
-    actual_old = exact_path(old)
-    if actual_old is not None and not include_canonical:
-        continue
-    actual_new = exact_path(new)
-    if actual_new is None or actual_old not in (None, actual_new):
-        continue
-    original = identity(old)
-    if original is not None and original == identity(new):
-        sys.stdout.buffer.write(os.fsencode(old) + b"\0" + os.fsencode(new) + b"\0")
+    if exact_path(old) is None and exact_path(new) is not None:
+        original = identity(old)
+        if original is not None and original == identity(new):
+            sys.stdout.buffer.write(os.fsencode(old) + b"\0" + os.fsencode(new) + b"\0")
 ''', inspect)
     script = f"cd -- {shlex.quote(workspace)} || exit\nset -- {paths}\n{inspect}"
     async with _adoption_command(environment, workspace, script, repository=repository) as command:
         listing = _complete(await environment.exec_cmd(command, timeout=120), "candidate case aliases")
     names = listing.removesuffix("\0").split("\0") if listing else ()
     return tuple(zip(names[::2], names[1::2]))
+
+
+async def _overlapping_worktree_names(
+    environment: Any, workspace: str, pairs: Sequence[tuple[str, str]], *, repository: bool,
+) -> bool:
+    if not pairs:
+        return False
+    paths = shlex.join(path for pair in pairs for path in pair)
+    # Only ambiguous missing names need a disposable lookup in the destination
+    # directory's filesystem. Git's ignorecase setting need not match it.
+    inspect = _EXACT_ENTRIES + r'''
+same_destination() (
+    left=$1; right=$2; prefix=
+    while :; do
+        [ "$left" != "$right" ] || exit 0
+        first=${left%%/*}; second=${right%%/*}
+        a="$prefix$first"; b="$prefix$second"; parent=${prefix:-./}
+        first_id=$(identity "$a") || first_id=
+        second_id=$(identity "$b") || second_id=
+        if [ -z "$first_id" ] && [ -z "$second_id" ]; then
+            probe=$(mktemp -d "${parent}.candidate-lookup-XXXXXXXX") || exit 2
+            trap 'rm -rf -- "$probe"' EXIT
+            trap 'exit 2' HUP INT TERM
+            entry="$probe/$left"
+            mkdir -p -- "${entry%/*}" && : > "$entry" || exit 2
+            status=1
+            if [ "$entry" -ef "$probe/$right" ]; then status=0; fi
+            rm -rf -- "$probe" || exit 2
+            trap - EXIT
+            exit "$status"
+        fi
+        [ -n "$first_id" ] && [ "$first_id" = "$second_id" ] || exit 1
+        if [ "$first" != "$second" ] &&
+           (cd -- "$parent" && exact_path "$first" && exact_path "$second"); then
+            exit 1
+        fi
+        case "$left" in
+            */*) [ -d "$a" ] && [ ! -L "$a" ] || exit 1
+                 prefix="$a/"; left=${left#*/}; right=${right#*/} ;;
+            *) exit 0 ;;
+        esac
+    done
+)
+while [ "$#" -gt 0 ]; do
+    status=0
+    same_destination "$1" "$2" || status=$?
+    case "$status" in
+        0) printf 'overlap'; exit 0 ;;
+        1) shift 2 ;;
+        *) exit 2 ;;
+    esac
+done
+'''
+    script = f"cd -- {shlex.quote(workspace)} || exit\nset -- {paths}\n{inspect}"
+    async with _adoption_command(environment, workspace, script, repository=repository) as command:
+        result = await await_owned_operation(environment.exec_cmd(command, timeout=120), propagate_cancellation=True)
+        return bool(_complete(result, "candidate preserved path inspection").strip())
 
 
 def _case_rename_pairs(old_names: Iterable[str], new_names: Iterable[str]) -> tuple[tuple[str, str], ...]:

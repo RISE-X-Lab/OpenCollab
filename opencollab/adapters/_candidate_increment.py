@@ -18,7 +18,7 @@ from opencollab.adapters._candidate_case_publish import (
     _current_spelling,
     _normalized_case_patch,
 )
-from opencollab.adapters._candidate_casepaths import _case_aliases, _case_key
+from opencollab.adapters._candidate_casepaths import _case_key, _overlapping_worktree_names
 from opencollab.adapters._candidate_physical import _physical_git
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
@@ -54,7 +54,7 @@ def _preserved_alias_pairs(paths: Sequence[str], preserved: Sequence[str]) -> tu
     for ancestor in {name for path in paths for name in _ancestors(path)}:
         for protected in by_name.get(_case_key(ancestor), ()):
             if ancestor != protected:
-                pairs.update(((ancestor, protected), (protected, ancestor)))
+                pairs.add((ancestor, protected))
     return tuple(sorted(pairs))
 
 
@@ -192,9 +192,9 @@ async def _apply_increment(
             environment, workspace, paths, repository=repository, in_place=bool(separator and not summary.strip()),
             read_attributes_file=read_attributes_file if configured_rules else None,
         ) as attributes_file:
-            if preserved and await _case_aliases(
+            if preserved and await _overlapping_worktree_names(
                 environment, workspace, _preserved_alias_pairs(paths, preserved),
-                repository=repository, include_canonical=True,
+                repository=repository,
             ):
                 raise ValueError("candidate patch overlaps a preserved path")
             command = repository_git
