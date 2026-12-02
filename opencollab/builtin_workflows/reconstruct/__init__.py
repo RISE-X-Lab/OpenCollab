@@ -358,7 +358,20 @@ def _project_git_objects(source: Path, destination: Path) -> None:
     (info / "alternates").write_bytes(b"\n".join([*alternates, b".source", b""]))
 
 
-def _project_git_entries(gitdir: Path, staged: Path, projected: Path) -> None:
+def _project_worktree_info(source: Path, destination: Path) -> None:
+    destination.mkdir()
+    patterns = source / "sparse-checkout"
+    if patterns.is_file():
+        shutil.copy2(patterns, destination / patterns.name)
+    for entry in source.iterdir():
+        if entry.name in {"sparse-checkout", "sparse-checkout.lock"}:
+            continue
+        (destination / entry.name).symlink_to(
+            os.path.relpath(entry, destination), target_is_directory=entry.is_dir(),
+        )
+
+
+def _project_git_entries(gitdir: Path, staged: Path, projected: Path, *, active_worktree: bool) -> None:
     private_files = {
         "config", "config.worktree", "index", "packed-refs", "shallow",
         "HEAD", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "REBASE_HEAD", "REVERT_HEAD",
@@ -376,6 +389,8 @@ def _project_git_entries(gitdir: Path, staged: Path, projected: Path) -> None:
             shutil.copy2(entry, target, follow_symlinks=entry.name != "HEAD")
         elif entry.name in private_directories and entry.is_dir():
             shutil.copytree(entry, target, ignore=shutil.ignore_patterns("*.lock"))
+        elif active_worktree and entry.name == "info" and entry.is_dir():
+            _project_worktree_info(entry, target)
         elif entry.name == "objects" and entry.is_dir():
             _project_git_objects(entry, target)
         elif entry.name == "gitdir":
@@ -389,13 +404,13 @@ def _project_git_entries(gitdir: Path, staged: Path, projected: Path) -> None:
 def _project_worktree_gitdir(gitdir: Path, source: Path, staged: Path, projected: Path) -> None:
     projected.mkdir(parents=True, exist_ok=True)
     projected = projected.resolve()
-    _project_git_entries(gitdir, staged, projected)
+    _project_git_entries(gitdir, staged, projected, active_worktree=True)
     admins = [(gitdir, projected)]
     common = gitdir / "commondir"
     if common.is_file():
         source_common = (gitdir / os.fsdecode(common.read_bytes().rstrip(b"\r\n"))).resolve()
         projected_common = Path(mkdtemp(dir=projected, prefix="common-"))
-        _project_git_entries(source_common, staged, projected_common)
+        _project_git_entries(source_common, staged, projected_common, active_worktree=False)
         (projected / common.name).write_bytes(os.fsencode(projected_common.name) + b"\n")
         admins.append((source_common, projected_common))
     project_git_configurations(admins, source, str(staged.resolve()))

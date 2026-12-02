@@ -1337,6 +1337,102 @@ if __name__ == "__main__":
     assert not list(workspace.rglob("_oc_evaluate_*"))
 
 
+@pytest.mark.parametrize("linked", [False, True], ids=["ordinary", "linked"])
+@pytest.mark.parametrize("update", ["candidate", "source"])
+async def test_reconstruct_evaluation_isolates_sparse_checkout(tmp_path: Path, linked: bool, update: str) -> None:
+    repository = make_repo(tmp_path / "repository")
+    for folder in ("visible", "hidden", "spare"):
+        directory = repository / folder
+        directory.mkdir()
+        (directory / "value.txt").write_text(f"{folder}\n", encoding="utf-8")
+    git(repository, "add", ".")
+    git(repository, "commit", "-qm", "Add inventory")
+    info = repository / ".git" / "info"
+    (info / "exclude").write_text("local-report.txt\n", encoding="utf-8")
+    (info / "attributes").write_text("*.txt inventory\n", encoding="utf-8")
+
+    workspace = repository
+    if linked:
+        git(repository, "sparse-checkout", "set", "--cone", "--sparse-index", "spare")
+        workspace = tmp_path / "linked"
+        git(repository, "worktree", "add", "--no-checkout", "--detach", str(workspace))
+    git(workspace, "sparse-checkout", "set", "--cone", "--sparse-index", "visible")
+    git(workspace, "checkout", "--force", "HEAD")
+    patterns = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-path", "info/sparse-checkout").strip())
+    index = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
+    original_patterns = patterns.read_bytes()
+    original_index = index.read_bytes()
+    lock = patterns.with_suffix(".lock")
+    if update == "candidate":
+        lock.write_bytes(b"Uncommitted source patterns\n")
+
+    def sparse_view(checkout: Path) -> tuple[list[str], bool]:
+        return git(checkout, "sparse-checkout", "list").splitlines(), (checkout / "hidden" / "value.txt").is_file()
+
+    observed = []
+
+    async def evaluate(candidate, inputs):
+        staged = candidate.parent
+        assert git(staged, "check-ignore", "local-report.txt").strip() == "local-report.txt"
+        attribute = git(staged, "check-attr", "inventory", "visible/value.txt")
+        assert attribute.strip() == "visible/value.txt: inventory: set"
+        before = sparse_view(staged)
+        if update == "candidate":
+            git(staged, "sparse-checkout", "add", "hidden")
+        elif not observed:
+            git(workspace, "sparse-checkout", "add", "hidden")
+        observed.append((before, sparse_view(staged)))
+        return [{"ok": True, "output": output} for output in await execute(candidate, inputs, workspace)]
+
+    task = ReconstructionTask(
+        input_type="list of integers", input_constraints="Sum the integers.", function_name="solve",
+        workspace=workspace, oracle=sum, evaluate=evaluate, random_inputs=lambda *_: [[1, 2], [4, 5]],
+        tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(workspace, model="scripted-local-model").workflow(
+        "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
+        llm=Model(), budget=60_000, limit_mode="explicit", trace=False,
+    )
+    assert result.ok, result.reason
+    assert result.output["promotions"] == 1
+    initial = (["visible"], False)
+    expanded = (["hidden", "visible"], True)
+    if update == "candidate":
+        assert observed == [(initial, expanded)] * 2
+        assert sparse_view(workspace) == initial
+        assert patterns.read_bytes() == original_patterns
+        assert index.read_bytes() == original_index
+        assert lock.read_bytes() == b"Uncommitted source patterns\n"
+    else:
+        assert observed == [(initial, initial), (expanded, expanded)]
+        assert sparse_view(workspace) == expanded
+    if linked:
+        assert git(repository, "sparse-checkout", "list").strip() == "spare"
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["ordinary", "linked"])
+def test_reconstruct_preserves_optional_git_excludes(tmp_path: Path, linked: bool) -> None:
+    repository = make_repo(tmp_path / "repository")
+    workspace = repository
+    if linked:
+        workspace = tmp_path / "linked"
+        git(repository, "worktree", "add", "--detach", str(workspace))
+    git(workspace, "sparse-checkout", "set", "--cone", "--sparse-index", "visible")
+    exclude = repository / ".git" / "info" / "exclude"
+    exclude.unlink()
+    exclude.symlink_to("../local-excludes")
+    archive = tmp_path / "archive.py"
+    archive.write_text(SOURCE, encoding="utf-8")
+
+    module = importlib.import_module("opencollab.builtin_workflows.reconstruct")
+    with module._evaluation_directory(archive, workspace / "candidate.py", workspace) as staged:
+        checkout = staged.parent
+        (checkout / "local-report.txt").touch()
+        assert "?? local-report.txt" in git(checkout, "status", "--porcelain").splitlines()
+        (repository / ".git" / "local-excludes").write_text("local-report.txt\n", encoding="utf-8")
+        assert git(checkout, "check-ignore", "local-report.txt").strip() == "local-report.txt"
+
+
 @pytest.mark.parametrize("archive_fallback", [False, True], ids=["workspace", "archive"])
 @pytest.mark.parametrize("auto_launch", [False, True], ids=["canonical", "automatic"])
 async def test_reconstruct_evaluates_archived_source_with_canonical_imports(
