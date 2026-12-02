@@ -34,8 +34,7 @@ class WorkflowAgentResult:
 class WorkflowAgentRunMixin:
     """Run a normal profile session through the context's owned leases."""
 
-    async def _settle_agent_run(self, lease: Any, timeout: float) -> bool:
-        deadline = time.monotonic() + timeout
+    async def _settle_agent_run(self, lease: Any, deadline: float) -> bool:
         saw_empty = False
         while True:
             pending = self._lease_cleanup_tasks(lease)
@@ -52,6 +51,18 @@ class WorkflowAgentRunMixin:
             _done, active = await asyncio.wait(pending, timeout=remaining)
             if active:
                 return False
+
+    async def _close_agent_run(self, lease: Any, session: Any, deadline: float) -> bool:
+        if not await self._settle_agent_run(lease, deadline):
+            return False
+        close = getattr(session, "aclose", None)
+        if not callable(close):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        await self._run_with_timeout(await_owned_operation(close()), remaining)
+        return await self._settle_agent_run(lease, deadline)
 
     async def agent_run(
         self,
@@ -107,6 +118,7 @@ class WorkflowAgentRunMixin:
                 session = None
                 output = None
                 quiet = False
+                cleanup_deadline = None
                 status, reason = "completed", None
                 try:
                     self._raise_if_environment_revoked()
@@ -128,7 +140,8 @@ class WorkflowAgentRunMixin:
                             isolation=isolation, label=label, startup_deadline=deadline, **options,
                         )
                     except CallerTimeoutError:
-                        quiet = await self._settle_agent_run(lease, cleanup_timeout)
+                        cleanup_deadline = time.monotonic() + cleanup_timeout
+                        quiet = await self._settle_agent_run(lease, cleanup_deadline)
                         return WorkflowAgentResult(
                             None, "stopped", "timeout", 0, 0, None, lease.total, None,
                             quiet, quiet and not self._agent_run_environment_unsafe
@@ -152,15 +165,12 @@ class WorkflowAgentRunMixin:
                     except Exception as exc:
                         self._record_agent_failure(label, exc)
                         status, reason = "failed", f"run failed: {type(exc).__name__}"
-                    quiet = await self._settle_agent_run(lease, cleanup_timeout)
-                    close = getattr(session, "aclose", None)
-                    if quiet and callable(close):
-                        try:
-                            await self._run_with_timeout(await_owned_operation(close()), cleanup_timeout)
-                            quiet = await self._settle_agent_run(lease, cleanup_timeout)
-                        except (CallerTimeoutError, Exception) as exc:
-                            self._record_agent_failure(label, exc)
-                            quiet = False
+                    cleanup_deadline = time.monotonic() + cleanup_timeout
+                    try:
+                        quiet = await self._close_agent_run(lease, session, cleanup_deadline)
+                    except Exception as exc:
+                        self._record_agent_failure(label, exc)
+                        quiet = False
                     if not quiet:
                         self._agent_run_environment_unsafe = True
                         status, reason = "failed", "cleanup incomplete"
@@ -189,11 +199,9 @@ class WorkflowAgentRunMixin:
                     )
                 except asyncio.CancelledError:
                     try:
-                        quiet = await self._settle_agent_run(lease, cleanup_timeout)
-                        close = getattr(session, "aclose", None)
-                        if quiet and callable(close):
-                            await self._run_with_timeout(await_owned_operation(close()), cleanup_timeout)
-                            quiet = await self._settle_agent_run(lease, cleanup_timeout)
+                        if cleanup_deadline is None:
+                            cleanup_deadline = time.monotonic() + cleanup_timeout
+                        quiet = await self._close_agent_run(lease, session, cleanup_deadline)
                     except BaseException:
                         quiet = False
                     if not quiet:
