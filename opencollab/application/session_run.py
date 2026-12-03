@@ -304,6 +304,8 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         except _RunCancelled:
             await self._stop_for_run_cancellation()
         except asyncio.CancelledError:
+            if self.state.phase is SessionPhase.DONE:
+                self._trace_session_terminal()
             if self.tracer:
                 self.tracer.flush()
             raise
@@ -339,8 +341,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         read_final_answer = entry_phase is SessionPhase.DONE or (
             entry_phase is SessionPhase.STOPPED and self.state.terminal_reason == _FILTERED_OUTPUT_REASON
         )
-        if not read_final_answer:
-            self._session_terminal_traced = False
+        self._session_terminal_traced = read_final_answer
         if entry_phase is SessionPhase.AWAITING_EVENTS:
             self._turn_start_message_index = self.state.active_turn_start_message_index
         elif read_final_answer:
@@ -871,8 +872,15 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
                 self.state.clear_active_turn(retain_answer=True)
                 self._remember_completed_turn_output(response.content)
 
+        normal_stop = response.finish_reason in (None, "stop", "end_turn")
+        requires_tool = bool(self._pending_tool_allowlist) and normal_stop
         if has_content:
-            await self.event_publisher.emit(self.event_factory.text_delta(response.content))
+            try:
+                await self.event_publisher.emit(self.event_factory.text_delta(response.content))
+            except asyncio.CancelledError:
+                if not (truncated or response.tool_calls or requires_tool):
+                    self._complete_answer(response.content)
+                raise
 
         if truncated:
             if use_submit_reserve:
@@ -890,7 +898,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             self.state.transition_to(SessionPhase.EXECUTING_TOOLS)
             return
 
-        if self._pending_tool_allowlist and response.finish_reason in (None, "stop", "end_turn"):
+        if requires_tool:
             if not self._required_tool_retried:
                 self._required_tool_retried = True
                 if self.tracer:
@@ -918,7 +926,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         # Both Chat stop and native end_turn use this route through AUTOSAVING.
         # Budget and step limits still bound the retry.
         empty_stop = not has_content and not response.tool_calls
-        if empty_stop and response.finish_reason in (None, "stop", "end_turn") and not self._empty_stop_retried:
+        if empty_stop and normal_stop and not self._empty_stop_retried:
             self._empty_stop_retried = True
             if self.tracer:
                 self.tracer.log_step(
@@ -940,10 +948,12 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             self.state.transition_to(SessionPhase.AUTOSAVING)
             return
 
-        # Finalize the turn before step_end triggers autosave.
+        self._complete_answer(response.content if has_content else None)
+        await self.finish_step(pending.latency)
+
+    def _complete_answer(self, answer: str | None) -> None:
         self.clear_pending_step()
         self.state.transition_to(SessionPhase.DONE, reason="completed")
         self.state.clear_active_turn()
-        if has_content:
-            self._remember_completed_turn_output(response.content)
-        await self.finish_step(pending.latency)
+        if answer:
+            self._remember_completed_turn_output(answer)
