@@ -12,9 +12,8 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from opencollab.adapters._candidate_adoption import _adoption_command
-from opencollab.adapters._env_process import PROCESS_OUTPUT_CAPTURE_BYTES
 from opencollab.adapters._env_vm import VMEnvironment
-from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
+from opencollab.adapters._git_patch_bytes import _capture_git_output, _complete, _patch_temporary
 from opencollab.adapters.git_patch import _stage_case_rename_command
 from opencollab.application.async_timeout import await_owned_operation
 
@@ -216,29 +215,8 @@ def _case_rename_pairs(old_names: Iterable[str], new_names: Iterable[str]) -> tu
 async def _case_names(
     environment: Any, workspace: str, command: str, operation: str, *, repository: bool,
 ) -> str:
-    result = await environment.exec_cmd(command, timeout=900)
-    if (
-        getattr(result, "returncode", -1) != 0
-        or getattr(result, "stderr_truncated", False)
-        or not getattr(result, "stdout_truncated", False)
-    ):
-        return _complete(result, operation)
-
-    async with _patch_temporary(
-        environment, workspace, "", prefix=".candidate-case-listing-", repository=repository,
-    ) as path:
-        quoted = shlex.quote(path)
-        _complete(await environment.exec_cmd(f"{command} > {quoted}", timeout=900), operation)
-        length = int(_complete(await environment.exec_cmd(f"wc -c < {quoted}", timeout=900), operation))
-        # Hex pages preserve split UTF-8 names. Account for od's indentation and byte spacing.
-        block_size = PROCESS_OUTPUT_CAPTURE_BYTES // 8
-        listing = bytearray()
-        for offset in range(0, length, block_size):
-            result = await environment.exec_cmd(
-                f"od -A n -t x1 -v -j {offset} -N {block_size} < {quoted}", timeout=900,
-            )
-            listing.extend(bytes.fromhex(_complete(result, operation)))
-        return listing.decode("utf-8", errors="replace")
+    listing = await _capture_git_output(environment, workspace, command, operation, repository=repository)
+    return listing.decode("utf-8", errors="replace")
 
 
 async def _find_case_renames(

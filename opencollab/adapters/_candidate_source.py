@@ -28,7 +28,7 @@ from opencollab.adapters._candidate_physical import (
     _submodule_base_tree,
     _tree_patch,
 )
-from opencollab.adapters._git_patch_bytes import _complete, _complete_patch, _patch_temporary
+from opencollab.adapters._git_patch_bytes import _capture_delivery_patch, _complete, _patch_temporary
 from opencollab.adapters.git_patch import _git_command_and_config_guard, guarded_staged_diff_command
 from opencollab.patches import patch_paths
 
@@ -59,14 +59,15 @@ async def _strict_worktree_patch(
                 environment, workspace, git_at_root, base_revision=revision, worktree_git=worktree_git,
             )
             case_names = await files.enter_async_context(_case_rename_files(environment, workspace, aliases))
-        return await _complete_patch(
-            await environment.exec_cmd(prefix + guarded_staged_diff_command(
+        return await _capture_delivery_patch(
+            environment, workspace,
+            prefix + guarded_staged_diff_command(
                 base_revision=revision,
                 reject_ignored_untracked=reject_ignored_untracked,
                 exclude_untracked_paths=untracked_exclusions,
                 case_rename_files=case_names,
-            ), timeout=timeout),
-            operation, environment, workspace, revision, None, captured_blobs=True,
+            ),
+            operation, revision, timeout=timeout,
         )
 
 

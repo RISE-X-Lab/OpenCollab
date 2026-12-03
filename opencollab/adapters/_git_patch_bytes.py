@@ -9,7 +9,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+from opencollab.adapters._env_base import ENV_FILE_WRITE_LIMIT_BYTES
 from opencollab.adapters._env_local import LocalEnvironment
+from opencollab.adapters._env_process import PROCESS_OUTPUT_CAPTURE_BYTES
 from opencollab.adapters._env_vm import VMEnvironment
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.patches import git_diff_endpoint, git_header_tokens, patch_entries, split_patch_blocks
@@ -120,6 +122,42 @@ async def _patch_temporary(
                 if not cleanup_best_effort:
                     raise
 
+
+async def _capture_git_output(
+    environment: Any, workspace: str, command: str, operation: str, *,
+    timeout: float = _PATCH_GIT_TIMEOUT_SECONDS, repository: bool = True, max_bytes: int | None = None,
+) -> bytes:
+    result = await environment.exec_cmd(command, timeout=timeout)
+    if (
+        getattr(result, "returncode", -1) != 0
+        or getattr(result, "stderr_truncated", False)
+        or not getattr(result, "stdout_truncated", False)
+    ):
+        display = _complete(result, operation)
+        payload = getattr(result, "stdout_bytes", None)
+        return display.encode("utf-8") if payload is None else payload
+
+    async with _patch_temporary(
+        environment, workspace, "", prefix=".candidate-git-output-", repository=repository,
+    ) as path:
+        quoted = shlex.quote(path)
+        _complete(await environment.exec_cmd(f"({command}) > {quoted}", timeout=timeout), operation)
+        length = int(_complete(await environment.exec_cmd(f"wc -c < {quoted}", timeout=timeout), operation))
+        if max_bytes is not None and length > max_bytes:
+            raise RuntimeError(f"{operation} failed: patch exceeds temporary file limit of {max_bytes} bytes")
+        # Hex pages preserve bytes across UTF-8 and process-output boundaries.
+        block_size = PROCESS_OUTPUT_CAPTURE_BYTES // 8
+        payload = bytearray()
+        for offset in range(0, length, block_size):
+            page = await environment.exec_cmd(
+                f"od -A n -t x1 -v -j {offset} -N {block_size} < {quoted}", timeout=timeout,
+            )
+            payload.extend(bytes.fromhex(_complete(page, operation)))
+        if len(payload) != length:
+            raise RuntimeError(f"{operation} failed: incomplete command output file")
+        return bytes(payload)
+
+
 async def _binary_patch_block(
     environment: Any,
     workspace: str,
@@ -215,6 +253,26 @@ async def _complete_patch(
     payload = getattr(result, "stdout_bytes", None)
     if payload is None:
         payload = display.encode("utf-8")
+    return await _decode_patch(
+        payload, environment, workspace, base_revision, index_file,
+        before_directory=before_directory, captured_blobs=captured_blobs,
+    )
+
+
+async def _capture_delivery_patch(
+    environment: Any, workspace: str, command: str, operation: str, base_revision: str,
+    *, timeout: float = 120,
+) -> str:
+    payload = await _capture_git_output(
+        environment, workspace, command, operation, timeout=timeout, max_bytes=ENV_FILE_WRITE_LIMIT_BYTES,
+    )
+    return await _decode_patch(payload, environment, workspace, base_revision, None, captured_blobs=True)
+
+
+async def _decode_patch(
+    payload: bytes, environment: Any, workspace: str, base_revision: str, index_file: str | None, *,
+    before_directory: str | None = None, captured_blobs: bool = False,
+) -> str:
     if before_directory is not None:
         payload = _directory_patch_bytes(payload, before_directory, workspace)
     try:

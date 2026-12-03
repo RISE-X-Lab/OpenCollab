@@ -8,7 +8,7 @@ from typing import Any
 
 from opencollab.adapters._candidate_physical import _has_worktree_conversions
 from opencollab.adapters._candidate_source import _strict_worktree_patch
-from opencollab.adapters._git_patch_bytes import _complete, _complete_patch, _patch_temporary
+from opencollab.adapters._git_patch_bytes import _capture_delivery_patch, _complete, _patch_temporary
 from opencollab.adapters.git_patch import _git_command_and_config_guard
 
 
@@ -125,14 +125,12 @@ class _TeamCandidateEnvironment:
                 trees.append(_complete(
                     await delegate.exec_cmd(command), "completed candidate tree capture",
                 ).strip())
-            result = await delegate.exec_cmd(
+            return await _capture_delivery_patch(
+                delegate, root,
                 f"cd -- {shlex.quote(root)} && {guard}{git} --no-pager diff "
                 "--no-ext-diff --no-textconv --binary --full-index --no-color --unified=3 "
-                f"--src-prefix=a/ --dst-prefix=b/ {shlex.quote(trees[0])} {shlex.quote(trees[1])} --"
-            )
-            return await _complete_patch(
-                result, "completed candidate increment", delegate, root, trees[0], None,
-                captured_blobs=True,
+                f"--src-prefix=a/ --dst-prefix=b/ {shlex.quote(trees[0])} {shlex.quote(trees[1])} --",
+                "completed candidate increment", trees[0],
             )
 
     async def cleanup(self) -> None:

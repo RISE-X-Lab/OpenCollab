@@ -10,7 +10,7 @@ from unicodedata import normalize
 import pytest
 
 from opencollab import OpenCollab
-from opencollab.adapters import _candidate_casepaths
+from opencollab.adapters import _candidate_casepaths, _git_patch_bytes
 from opencollab.adapters.worktree_pool import WorktreePool
 from opencollab.application.workflow_candidates import CandidateWorkspaceTrackingError
 from opencollab.environments import local_environment
@@ -101,7 +101,7 @@ async def test_paged_case_listing_preserves_unicode_with_text_receipts(tmp_path,
     inside_character = next(i for i, byte in enumerate(native) if byte >= 0x80) + 1
     capacity = inside_character * 2
     assert len(native) > capacity
-    monkeypatch.setattr(_candidate_casepaths, "PROCESS_OUTPUT_CAPTURE_BYTES", capacity)
+    monkeypatch.setattr(_git_patch_bytes, "PROCESS_OUTPUT_CAPTURE_BYTES", capacity)
     environment = local_environment(repo)
     execute = environment.exec_cmd
 
