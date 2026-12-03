@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import posixpath
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -349,8 +350,11 @@ async def run_agent(
     agent_profile: SingleAgentProfile | None = None,
     run_id: str | None = None,
     run_control: RunControl | None = None,
+    started_at: float | None = None,
 ) -> ProgrammaticResult:
     """Run the selected single-agent implementation behind the owned lifecycle."""
+    if started_at is None:
+        started_at = time.monotonic()
     # Use one run id across trajectories and the result for joins.
     run_id = run_id if run_id is not None else f"agent-{uuid.uuid4().hex}"
     resolved_profile = agent_profile if agent_profile is not None else resolve_agent_profile(None)
@@ -418,6 +422,7 @@ async def run_agent(
                 agent_profile=resolved_profile,
                 run_id=run_id,
                 run_control=run_control,
+                started_at=started_at,
             )
         except AgentRuntimeLifecycleError as exc:
             raise ProgrammaticLifecycleError(str(exc)) from exc

@@ -7,6 +7,7 @@ import copy
 import hashlib
 import math
 import os
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
@@ -243,6 +244,7 @@ class OpenCollab:
         Base currently selects Single2. Explicit tools and system prompts
         customize the selected implementation for this run.
         """
+        started_at = time.monotonic()
         _non_empty(prompt, "prompt")
         _optional_run_id(run_id)
         if run_control is not None and not isinstance(run_control, RunControl):
@@ -310,6 +312,7 @@ class OpenCollab:
                 agent_profile=agent_profile,
                 run_id=run_id,
                 run_control=run_control,
+                started_at=started_at,
             )
         except ProgrammaticLifecycleError as exc:
             raise RunError(str(exc)) from exc

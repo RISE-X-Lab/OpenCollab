@@ -206,8 +206,12 @@ async def run_agent(
     agent_profile: Any | None = None,
     run_id: str | None = None,
     run_control: RunControl | None = None,
+    started_at: float | None = None,
 ) -> AgentRuntimeResult:
     """Run one Agent and return only after cleanup and final save quiesce."""
+    if started_at is None:
+        started_at = time.monotonic()
+    deadline = None if timeout_seconds is None else started_at + timeout_seconds
     try:
         session = build_session(
             agent=agent,
@@ -234,7 +238,18 @@ async def run_agent(
         raise
     if cleanup_environment and run_control is not None:
         session.runner._defer_run_control_cleanup(True)
-    owner = asyncio.create_task(_run_session(session, prompt))
+
+    turn_finished_at: float | None = None
+
+    async def run_owned_turn() -> str | None:
+        nonlocal turn_finished_at
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        output = await _run_session(session, prompt)
+        turn_finished_at = time.monotonic()
+        return output
+
+    owner = asyncio.create_task(run_owned_turn())
     finalization_task: asyncio.Task[bool] | None = None
     finalization_errors: list[BaseException] = []
     finalization_succeeded = False
@@ -381,8 +396,8 @@ async def run_agent(
         )
 
     try:
-        deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
-        done, pending = await asyncio.wait({owner}, timeout=timeout_seconds)
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        _done, pending = await asyncio.wait({owner}, timeout=remaining)
         if pending:
             abort_failure, terminated, finalized = await stop_once(
                 propagate_cancellation=True
@@ -419,11 +434,12 @@ async def run_agent(
         finish_environment_observation()
         if not finalized:
             raise lifecycle_failure("agent cleanup or persistence did not quiesce")
+        timed_out = deadline is not None and (turn_finished_at is None or turn_finished_at >= deadline)
         return _result(
             session,
-            output=output,
-            outcome="completed",
-            error=None,
+            output=_completed_session_output_before(session, deadline) if timed_out else output,
+            outcome="timed_out" if timed_out else "completed",
+            error=TimeoutError(f"agent exceeded {timeout_seconds:g} seconds") if timed_out else None,
             cleanup_quiesced=True,
             cleanup_environment=cleanup_environment,
         )

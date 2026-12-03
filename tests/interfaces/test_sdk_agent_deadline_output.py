@@ -3,12 +3,16 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
+from collections.abc import Sequence
 
 import pytest
 
 from opencollab import OpenCollab
 from opencollab.adapters.llm.client import LLMClient
+from opencollab.application.run_control import RunControl
 from opencollab.application.session import Session
+from opencollab.bootstrap import agent_runtime
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 
 
@@ -117,3 +121,92 @@ async def test_agent_retains_only_accepted_output_when_the_checkpoint_crosses_de
     assert (public["status"], public["reason"]) == (
         ("completed", None) if scene == "completed" else ("stopped", "timeout")
     )
+
+
+@pytest.mark.parametrize(("entry", "stage", "request_count"), [
+    ("agent", "tools", 0),
+    ("agent2", "construction", 0),
+    ("agent", "combined", 1),
+])
+async def test_agent_timeout_counts_preparation(tmp_path, monkeypatch, entry, stage, request_count):
+    class LoadedTools(Sequence):
+        def __len__(self):
+            return 0
+
+        def __getitem__(self, index):
+            time.sleep(0.45 if stage == "combined" else 0.55 if stage == "tools" else 0)
+            raise IndexError
+
+    original_build = agent_runtime.build_session
+    if stage == "construction":
+        def build_session(**kwargs):
+            time.sleep(0.55)
+            return original_build(**kwargs)
+
+        monkeypatch.setattr(agent_runtime, "build_session", build_session)
+
+    calls = []
+    ledger = tmp_path / "usage.jsonl"
+    artifacts = tmp_path / "artifacts"
+
+    async def respond(request):
+        calls.append(request.url.path)
+        if stage == "combined":
+            await asyncio.sleep(0.55)
+        return completion_http_response(request, text="The intake is confirmed.", output_tokens=5)
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(ledger))
+    app = OpenCollab(
+        tmp_path, model="gpt-4o", provider="openai", api_key=__name__, base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+    result = await getattr(app, entry)(
+        "Verify intake.", tools=LoadedTools(), artifacts=artifacts, trace=False,
+        timeout=0.8 if stage == "combined" else 0.35,
+    )
+
+    assert (result.status, result.reason, result.output, result.tokens) == ("stopped", "timeout", None, 0)
+    assert result.metrics["execution_quiesced"] is True
+    assert calls == ["/v1/chat/completions"] * request_count
+    snapshot = app.read_session_snapshot(artifacts / "agent.json")
+    assert snapshot["session_state"]["used_tokens"] == 0
+    assert all(row["role"] != "assistant" for row in snapshot["messages"])
+    if request_count:
+        row, = [json.loads(line) for line in ledger.read_text().splitlines()]
+        assert (row["status"], row["usage"]["total_tokens"]) == ("error", 0)
+    else:
+        assert not ledger.exists()
+
+
+@pytest.mark.parametrize("event_type", ["usage", "session_stopped"])
+async def test_agent_checks_deadline_after_synchronous_observer(tmp_path, monkeypatch, event_type):
+    answer = "The intake is confirmed."
+    requests, delayed = [], []
+    ledger = tmp_path / "usage.jsonl"
+
+    def respond(request):
+        requests.append(request.url.path)
+        return completion_http_response(request, text=answer, output_tokens=5)
+
+    def observe(event):
+        if event.type == event_type:
+            delayed.append(event.type)
+            time.sleep(0.9)
+
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(ledger))
+    install_sdk_transport(monkeypatch, "openai", respond)
+    app = OpenCollab(
+        tmp_path, provider="openai", model="gpt-4o", api_key=__name__, base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+    result = await app.agent(
+        "Verify the intake.", tools=[], run_control=RunControl(on_event=observe), trace=False, timeout=0.7,
+    )
+
+    assert (result.status, result.reason, result.tokens) == ("stopped", "timeout", 7)
+    assert result.output == (None if event_type == "usage" else answer)
+    assert delayed == [event_type]
+    assert requests == ["/v1/chat/completions"]
+    row, = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert (row["status"], row["usage"]["total_tokens"]) == ("success", 7)
