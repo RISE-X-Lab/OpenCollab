@@ -78,9 +78,7 @@ class WeaveCheck:
 
     @property
     def _can_finish_repair(self) -> bool:
-        return self._completed or (
-            self.executed and self.report.get("timed_out") is not True and bool(self.repair_targets)
-        )
+        return self._completed or (self.executed and bool(self.repair_targets))
 
 
 def _verification_completed(executed: bool, report: object) -> bool:

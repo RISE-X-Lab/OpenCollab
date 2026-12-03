@@ -1327,6 +1327,70 @@ async def test_truncated_pytest_output_keeps_other_failures_repairable(tmp_path)
     assert verified["observable_progress"] and verified["stagnant_rounds"] == 0
 
 
+@pytest.mark.parametrize("resume", [False, True], ids=["same-run", "resume"])
+async def test_confirmed_failure_guides_repair_after_another_check_times_out(tmp_path, resume):
+    (tmp_path / "check_publication.py").write_text(
+        "import time\n"
+        "from pathlib import Path\n"
+        "if Path('result.txt').read_text() == 'partially corrected\\n':\n"
+        "    time.sleep(15)\n"
+        "print('PUBLICATION_READY')\n",
+        encoding="utf-8",
+    )
+    model = FileModel()
+
+    class MixedChecks(FileChecks):
+        def __init__(self):
+            super().__init__(tmp_path)
+            self.check_commands = (*self.check_commands, {
+                "command": f"{shlex.quote(sys.executable)} check_publication.py",
+                "expected_output": "PUBLICATION_READY",
+            })
+
+        def repair_prompt(self, check, state):
+            model.repaired = "partially corrected\n" if len(state.data["repair_rounds"]) == 1 else "correct\n"
+            return super().repair_prompt(check, state)
+
+    adapter = MixedChecks()
+    config = _config(max_repair_rounds=1 if resume else 2, stagnant_round_limit=2, final_check_timeout=1.5)
+
+    async def flow(ctx, args):
+        return await run_weave(
+            ctx, [WeaveGroup("result", "write-stage")], config=config, adapter=adapter,
+            state=WeaveState(args["state"]) if "state" in args else None,
+        )
+
+    options = dict(llm=model, budget=20_000, limit_mode="explicit", trace=False, run_id="mixed-timeout")
+    first = await _client(tmp_path).workflow(flow, **options)
+    assert first.ok
+    mixed = adapter.checks[2]
+    failed, timed_out = mixed.report["checks"]
+    assert failed["executed"] and failed["exit_code"] == 1 and not failed["ok"]
+    assert timed_out["executed"] and timed_out["timed_out"] and not timed_out["ok"]
+    assert mixed.repair_targets == (failed["command"],)
+
+    if resume:
+        assert first.output["status"] == "unverified" and first.tokens == 24
+        assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "partially corrected\n"
+        checkpoint = tmp_path / "weave-state.json"
+        checkpoint.write_text(json.dumps(adapter.saved[-1]), encoding="utf-8")
+        saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+        assert saved["repair_rounds"][0]["status"] == "completed"
+        config.max_repair_rounds = 2
+        adapter = MixedChecks()
+        result = await _client(tmp_path).workflow(flow, {"state": saved}, **options)
+        assert result.tokens == 12
+    else:
+        result = first
+        assert result.tokens == 36
+
+    assert result.ok and result.output["delivery_ok"]
+    assert result.output["total_tokens"] == 36 and len(model.calls) == 6
+    assert [row["status"] for row in result.output["repair_rounds"]] == ["completed", "completed"]
+    assert all(row["executed"] and row["ok"] for row in result.output["verification"]["report"]["checks"])
+    assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "correct\n"
+
+
 async def test_truncated_nonpytest_exit_five_is_repairable(tmp_path):
     adapter = FileChecks(tmp_path)
     (tmp_path / "check_result.py").write_text(

@@ -207,10 +207,12 @@ storage. Supply a saved snapshot as the JSON `state` input or through
 `WeaveState(saved_snapshot)` with `run_weave`. Reuse the saved `run_id`
 when calling the SDK or pass it as `workflow run weave --run-id RUN_ID` through
 the CLI. Generated groups and completed repair sessions continue at
-verification. A repair round stays pending when a verification command is
-skipped or times out. The report records both execution and timeout for a
-command that starts and exceeds its deadline. The next invocation uses the
-pre-repair check to measure progress.
+verification. A repair round stays pending if some verification commands are
+skipped, or if verification is inconclusive and yields no confirmed repair
+targets. When all commands start, a confirmed failure can guide the next repair
+even if another command times out. The report records both execution and timeout
+for a command that starts and exceeds its deadline. The next invocation uses the
+pre-repair check to measure progress for a pending round.
 Checked groups retain their generation results, and started repair rounds
 still count toward the limit. The saved group fields must agree with the
 supplied groups.
