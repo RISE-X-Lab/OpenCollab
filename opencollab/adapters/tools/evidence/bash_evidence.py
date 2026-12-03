@@ -212,7 +212,7 @@ class BashEvidence:
         timed_out = getattr(result, "timed_out", False) is True
         failure_reported = (
             pytest and result.returncode != 0
-            and _pytest_has_failure_report(output, result.returncode)
+            and _pytest_has_failure_report(result.stdout, result.stderr, result.returncode)
         )
         failure_unconfirmed = not timed_out and result.returncode != 0 and (
             result.returncode in {126, 127} or (pytest and (truncated or not failure_reported))

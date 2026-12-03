@@ -409,6 +409,7 @@ async def test_duo_named_sdk_executes_candidates_and_adopts_verified_patch(
     ("failed-assertion", 1, None),
     ("quiet-assertion", 1, None),
     ("quiet-classic", 1, None),
+    ("quiet-verbose-items", 1, None),
     ("quiet-fail-fast", 1, None),
 ])
 async def test_duo_distinguishes_incomplete_public_test_runs_from_failures(
@@ -446,10 +447,12 @@ async def test_duo_distinguishes_incomplete_public_test_runs_from_failures(
     if outcome == "missing-plugin":
         setup["B"] = setup["A"]
         setup["A"] += " && touch local_pytest_plugin.py"
-    if outcome in {"quiet-assertion", "quiet-classic", "quiet-fail-fast"}:
+    if outcome.startswith("quiet-"):
         config = "[pytest]\naddopts = -q --no-summary\n"
         if outcome == "quiet-classic":
             config += "console_output_style = classic\n"
+        if outcome == "quiet-verbose-items":
+            config += "verbosity_test_cases = 1\n"
         setup["B"] = f"printf %s {shlex.quote(config)} > pytest.ini"
     judge = _ScriptedJudge(file_evidence=False)
     values = {"A": 2, "B": 3} if issue_field else {"A": 3, "B": 0}

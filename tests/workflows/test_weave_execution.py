@@ -1269,17 +1269,27 @@ async def test_repair_stays_pending_after_truncated_pytest_output(tmp_path, nois
     assert [kind for kind, _ in adapter.updates].count("repair_finished") == 1
 
 
-async def test_quiet_pytest_count_failure_is_repaired_before_verification_resumes(tmp_path):
+@pytest.mark.parametrize(("reporting", "failure_output"), [
+    pytest.param("-o console_output_style=count", "[2/2]", id="count"),
+    pytest.param("-o verbosity_test_cases=1", "test_delivery.py::test_delivery FAILED", id="named"),
+    pytest.param("-s -o console_output_style=classic", "\n.F\n", id="classic-live"),
+])
+async def test_quiet_pytest_failure_is_repaired_before_verification_resumes(
+    tmp_path, monkeypatch, reporting, failure_output,
+):
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     (tmp_path / "test_delivery.py").write_text(
-        "from pathlib import Path\n"
-        "def test_delivery():\n"
-        "    assert Path('result.txt').read_text() == 'correct\\n'\n"
+        "from pathlib import Path\nimport sys\n"
         "def test_independent():\n"
-        "    assert 6 * 7 == 42\n",
+        "    print('Inventory fixture loaded')\n"
+        "    print('Inventory diagnostics', file=sys.stderr)\n"
+        "    assert 6 * 7 == 42\n"
+        "def test_delivery():\n"
+        "    assert Path('result.txt').read_text() == 'correct\\n'\n",
         encoding="utf-8",
     )
     command = f"{shlex.quote(sys.executable)} -m pytest -p no:cacheprovider --color=no"
-    quiet = f"{command} -qq --tb=no --no-summary -o console_output_style=count test_delivery.py"
+    quiet = f"{command} -qq --tb=no --no-summary {reporting} test_delivery.py"
     adapter = FileChecks(tmp_path)
     adapter.check_commands = (quiet,)
     model = FileModel()
@@ -1291,29 +1301,35 @@ async def test_quiet_pytest_count_failure_is_repaired_before_verification_resume
             state=WeaveState(args["state"]) if "state" in args else None,
         )
 
-    options = dict(llm=model, budget=20_000, limit_mode="explicit", trace=False, run_id="resume-pytest-count")
-    first = await _client(tmp_path).workflow(flow, **options)
+    options = dict(llm=model, budget=20_000, limit_mode="explicit", trace=True, run_id="resume-pytest-quiet")
+    first_artifacts = tmp_path / "first"
+    first = await _client(tmp_path).workflow(flow, artifacts=first_artifacts, **options)
     assert first.ok and first.output["status"] == "unverified"
     failed, = adapter.checks[1].report["checks"]
-    assert failed["exit_code"] == 1 and "[2/2]" in failed["output"]
+    assert failed["exit_code"] == 1 and failure_output in failed["output"]
     assert adapter.checks[1].repair_targets == (quiet,)
     assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "correct\n"
     after_repair, = first.output["verification"]["report"]["checks"]
     assert after_repair["exit_code"] == 0 and after_repair["evidence_incomplete"] is True
     assert first.tokens == 24 and len(model.calls) == 4
+    manifest = json.loads((first_artifacts / "workflow.json").read_text(encoding="utf-8"))
+    assert manifest["tokens_spent"] == first.tokens
 
     saved = json.loads(json.dumps(adapter.saved[-1]))
     pending, = saved["repair_rounds"]
     assert pending["status"] == "running" and pending["result"]["status"] == "completed"
     adapter = FileChecks(tmp_path)
     adapter.check_commands = (f"{command} -q test_delivery.py",)
-    resumed = await _client(tmp_path).workflow(flow, {"state": saved}, **options)
+    resumed_artifacts = tmp_path / "resumed"
+    resumed = await _client(tmp_path).workflow(flow, {"state": saved}, artifacts=resumed_artifacts, **options)
     assert resumed.ok and resumed.output["delivery_ok"] is True
     assert resumed.tokens == 0 and resumed.output["total_tokens"] == 24 and len(model.calls) == 4
     verified, = adapter.checks
     assert verified.report["checks"][0]["test_records"][0]["verified"] is True
     completed, = resumed.output["repair_rounds"]
     assert completed["status"] == "completed" and completed["session_id"] == pending["result"]["session_id"]
+    manifest = json.loads((resumed_artifacts / "workflow.json").read_text(encoding="utf-8"))
+    assert manifest["tokens_spent"] == resumed.tokens
 
 
 async def test_truncated_pytest_output_keeps_other_failures_repairable(tmp_path):
