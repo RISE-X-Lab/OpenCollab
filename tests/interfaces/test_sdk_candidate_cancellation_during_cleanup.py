@@ -228,3 +228,120 @@ async def test_candidate_cancellation_retains_worktree_and_budget_during_pending
         for lease in leases:
             await lease.cleanup()
         await source.cleanup()
+
+
+@pytest.mark.parametrize("stop", ["cancelled", "timeout"])
+async def test_workflow_stop_ends_active_candidate_execution(tmp_path, monkeypatch, stop):
+    repo = _repository(tmp_path)
+    source = LocalEnvironment(str(repo))
+    entered, stopped, reader_closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    leases, aborts, requests, cancellations = [], [], [], []
+    artifacts = tmp_path / "artifacts"
+    usage = tmp_path / "usage.jsonl"
+
+    class CandidateWorkspace(EnvCandidateWorkspace):
+        async def acquire(self, label):
+            lease = await super().acquire(label)
+            leases.append(lease)
+            environment = lease.environment
+            abort = environment.abort
+
+            async def stop_reader():
+                aborts.append(environment.workspace)
+                stopped.set()
+                await abort()
+
+            environment.abort = stop_reader
+            return lease
+
+    class Reader(Tool):
+        name = "read_inventory_transaction"
+        description = "Read inventory while the workspace owns the open transaction."
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute_with_runtime(self, params, runtime):
+            entered.set()
+            while not stopped.is_set():
+                try:
+                    await stopped.wait()
+                except asyncio.CancelledError:
+                    continue
+            reader_closed.set()
+            return "Inventory transaction closed."
+
+    def respond(request):
+        requests.append(request.url.path)
+        response = completion_http_response(request, text="Inventory read.").json()
+        response["choices"][0].update(
+            finish_reason="tool_calls", message={
+                "role": "assistant", "content": None, "tool_calls": [{
+                    "id": "read-inventory", "type": "function", "function": {
+                        "name": "read_inventory_transaction", "arguments": "{}",
+                    },
+                }],
+            },
+        )
+        return http_response(request, 200, json=response)
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage))
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    client = OpenCollab(
+        repo, environment=source, model="inventory-fixture", provider="openai", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+
+    async def candidate(child, _inputs):
+        result = await child.agent_run(
+            "Read inventory.", tools=[Reader()], budget=6_000,
+            cleanup_timeout=0.25, run_control=RunControl(tool_cancellation_cleanup_timeout=5),
+        )
+        return result.output
+
+    async def flow(ctx, _inputs):
+        return await ctx.candidate_workflow(candidate, {}, budget=10_000, label="inventory")
+
+    async def run():
+        try:
+            return await client.workflow(
+                flow, artifacts=artifacts, trace=False, budget=20_000, limit_mode="explicit",
+                candidate_workspace=CandidateWorkspace(source), cleanup_timeout=0.75,
+                timeout=6 if stop == "timeout" else 12,
+            )
+        except asyncio.CancelledError as exc:
+            cancellations.append(exc.args)
+            raise
+
+    initial = _git(repo, "worktree", "list", "--porcelain")
+    operation = asyncio.create_task(run())
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        if stop == "cancelled":
+            operation.cancel("stop inventory workflow")
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(operation), 10)
+            assert cancellations == [("stop inventory workflow",)]
+        else:
+            result = await asyncio.wait_for(asyncio.shield(operation), 10)
+            assert (result.status, result.reason, result.tokens) == ("stopped", "timeout", 4)
+            assert result.metrics["session_quiesced"] is True
+        lease, = leases
+        assert aborts == [lease.environment.workspace] and reader_closed.is_set()
+        assert lease.cleaned and not Path(lease.candidate_workspace).exists()
+        assert not source.revoked and await source.read_file("source.py") == "value = 1\n"
+        assert _git(repo, "worktree", "list", "--porcelain") == initial
+        assert requests == ["/v1/chat/completions"]
+        assert [json.loads(line)["usage"]["total_tokens"] for line in usage.read_text().splitlines()] == [4]
+        manifest = json.loads((artifacts / "workflow.json").read_text())
+        assert (manifest["status"], manifest["reason"]) == ("stopped", stop)
+        assert manifest["evidence_complete"] and manifest["tokens_spent"] == 4
+    finally:
+        stopped.set()
+        if not operation.done():
+            operation.cancel()
+        await asyncio.gather(operation, return_exceptions=True)
+        for lease in leases:
+            await lease.cleanup()
+        await source.cleanup()

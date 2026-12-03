@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 
+from opencollab.adapters.env import LocalEnvironment
 from opencollab.application.async_timeout import consume_task_result
 from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.ports import TracePort
@@ -97,6 +98,8 @@ async def _wait_for_context_cleanup(ctx: WorkflowContext, *, timeout: float) -> 
     while True:
         # Candidate finalizers keep their own worktrees until the close phase.
         pending = set(ctx.pending_cleanup_tasks) - ctx._deferred_candidate_cleanups
+        for session in _executing_candidate_sessions(ctx):
+            pending.update(session.pending_execution_tasks)
         if pending:
             saw_empty = False
             remaining = deadline - loop.time()
@@ -111,10 +114,16 @@ async def _wait_for_context_cleanup(ctx: WorkflowContext, *, timeout: float) -> 
             saw_empty = True
         await asyncio.sleep(0)
 
-def _session_environments(ctx: WorkflowContext) -> tuple[Any, ...]:
+def _executing_candidate_sessions(ctx: WorkflowContext) -> Iterator[Any]:
+    return (
+        session for session in ctx.sessions
+        if id(session) in ctx._candidate_owned_session_ids and getattr(session, "pending_execution_tasks", ())
+    )
+
+def _session_environments(sessions: Iterable[Any]) -> tuple[Any, ...]:
     environments: list[Any] = []
     seen: set[int] = set()
-    for session in _workflow_owned_sessions(ctx):
+    for session in sessions:
         environment = getattr(session, "env", None)
         if environment is None:
             environment = getattr(getattr(session, "tool_execution", None), "environment", None)
@@ -138,16 +147,21 @@ async def _abort_session_environments(ctx: WorkflowContext, *, timeout: float) -
     source = getattr(ctx._factory, "_env", None)
     if not owns_source and source is None:
         return True
-    environments = _session_environments(ctx)
+    environments = _session_environments(_workflow_owned_sessions(ctx))
     if not owns_source or ctx._environment_acquisitions:
         # Borrowed sources and sources still used for checkout stay available.
         environments = tuple(environment for environment in environments if environment is not source)
-    if not environments:
-        return True
-    results = await asyncio.gather(
-        *(revoke_and_abort_environment(environment, timeout) for environment in environments),
-        return_exceptions=True,
-    )
+    aborts = [revoke_and_abort_environment(environment, timeout) for environment in environments]
+    scheduled = {id(environment) for environment in environments}
+    for environment in _session_environments(_executing_candidate_sessions(ctx)):
+        if environment is source or id(environment) in scheduled or getattr(environment, "revoked", False):
+            continue
+        if callable(getattr(environment, "abort_execution", None)):
+            aborts.append(run_environment_hook(environment, "abort_execution", timeout))
+        elif isinstance(environment, LocalEnvironment):
+            # The candidate lease removes the worktree after its local execution has stopped.
+            aborts.append(revoke_and_abort_environment(environment, timeout))
+    results = await asyncio.gather(*aborts, return_exceptions=True)
     return all(result is True for result in results)
 
 async def _quiesce_workflow_context(

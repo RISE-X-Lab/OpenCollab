@@ -663,12 +663,15 @@ class WorkflowCandidatesMixin:
                                 preserve_lease = True
                                 self._deferred_candidate_cleanups.add(cleanup)
                                 cleanup.add_done_callback(consume_task_result)
-                                raise TimeoutError("candidate workflow cleanup exceeded its deadline")
-                            await wait_owned(cleanup)
-                            if cleanup.cancelled():
-                                raise RuntimeError("candidate workflow cleanup was cancelled")
-                            cleanup.result()
-                            cleanup_quiesced = True
+                                # The workflow reports actual cleanup failures when the deferred owner settles.
+                                if not isinstance(failure, asyncio.CancelledError):
+                                    raise TimeoutError("candidate workflow cleanup exceeded its deadline")
+                            else:
+                                await wait_owned(cleanup)
+                                if cleanup.cancelled():
+                                    raise RuntimeError("candidate workflow cleanup was cancelled")
+                                cleanup.result()
+                                cleanup_quiesced = True
                         except Exception as exc:
                             detail = f"{type(exc).__name__}: {exc}"
                             preserve_lease = preserve_lease or bool(
