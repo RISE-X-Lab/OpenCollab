@@ -10,15 +10,18 @@ from unicodedata import normalize
 import pytest
 
 from opencollab import OpenCollab
+from opencollab.adapters import _candidate_casepaths
 from opencollab.adapters.worktree_pool import WorktreePool
 from opencollab.application.workflow_candidates import CandidateWorkspaceTrackingError
+from opencollab.environments import local_environment
 from opencollab.patches import patch_entries
 from opencollab.tools import builtin_tools
 from tests.workflows.test_candidate_workspace_submodules import _partly_initialized_source
 from tests.workflows.test_workflow_candidate_workspace import _git, _repository
 
 
-async def test_candidate_delivers_edits_beside_large_ignored_dependency_tree(tmp_path):
+@pytest.mark.parametrize("listing", ["large", "plain"])
+async def test_candidate_delivers_edits_beside_ignored_dependency_tree(tmp_path, monkeypatch, listing):
     repo = _repository(tmp_path)
     _git(repo, "config", "core.ignorecase", "true")
     (repo / ".gitignore").write_text("/.venv/\n")
@@ -28,12 +31,13 @@ async def test_candidate_delivers_edits_beside_large_ignored_dependency_tree(tmp
     _git(repo, "commit", "-m", "Add inventory fixture")
     cache = repo / ".venv/lib/python3.12/site-packages"
     cache.mkdir(parents=True)
-    for index in range(5_000):
+    file_count = 5_000 if listing == "large" else 8
+    for index in range(file_count):
         package = cache / f"dependency_{index // 100:03d}"
         package.mkdir(exist_ok=True)
         (package / f"resource_{index:05d}_{'data' * 48}.json").touch()
     assert _git(repo, "ls-files", "--others", "--exclude-standard", "-z") == ""
-    assert len(_git(repo, "ls-files", "--others", "-z")) > 1024 * 1024
+    assert (len(_git(repo, "ls-files", "--others", "-z")) > 1024 * 1024) is (listing == "large")
     caller_index = (repo / ".git/index").read_bytes()
     worktrees_before = _git(repo, "worktree", "list", "--porcelain")
     write, bash = builtin_tools("file_write", "bash", headless=False)
@@ -58,9 +62,24 @@ async def test_candidate_delivers_edits_beside_large_ignored_dependency_tree(tmp
         await ctx.adopt_candidate(candidate)
         return candidate.output
 
-    result = await OpenCollab(repo, model="offline").workflow(
-        flow, trace=False, limit_mode="explicit", budget=10_000, timeout=60,
-    )
+    environment = local_environment(repo) if listing == "plain" else None
+    if environment is not None:
+        execute = environment.exec_cmd
+
+        async def plain_command_result(command, *args, **kwargs):
+            receipt = await execute(command, *args, **kwargs)
+            if "ls-files --others -z" in command:
+                return SimpleNamespace(returncode=receipt.returncode, stdout=receipt.stdout, stderr=receipt.stderr)
+            return receipt
+
+        monkeypatch.setattr(environment, "exec_cmd", plain_command_result)
+    try:
+        result = await OpenCollab(repo, model="offline", environment=environment).workflow(
+            flow, trace=False, limit_mode="explicit", budget=10_000, timeout=60,
+        )
+    finally:
+        if environment is not None:
+            await environment.cleanup()
     assert result.ok, repr(result.error)
     assert result.output == "verified inventory"
     assert subprocess.run(
@@ -68,7 +87,40 @@ async def test_candidate_delivers_edits_beside_large_ignored_dependency_tree(tmp
     ).stdout == "42\n"
     assert (repo / ".git/index").read_bytes() == caller_index
     assert _git(repo, "worktree", "list", "--porcelain") == worktrees_before
-    assert sum(path.is_file() for path in cache.glob("*/*")) == 5_000
+    assert sum(path.is_file() for path in cache.glob("*/*")) == file_count
+
+
+async def test_paged_case_listing_preserves_unicode_with_text_receipts(tmp_path, monkeypatch):
+    repo = _repository(tmp_path)
+    (repo / ("a" * 100 + "é.txt")).touch()
+    (repo / ("z" * 160 + ".log")).touch()
+    native = subprocess.run(
+        ["git", "-C", str(repo), "-c", "core.ignorecase=false", "ls-files", "--others", "-z"],
+        check=True, capture_output=True,
+    ).stdout
+    inside_character = next(i for i, byte in enumerate(native) if byte >= 0x80) + 1
+    capacity = inside_character * 2
+    assert len(native) > capacity
+    monkeypatch.setattr(_candidate_casepaths, "PROCESS_OUTPUT_CAPTURE_BYTES", capacity)
+    environment = local_environment(repo)
+    execute = environment.exec_cmd
+
+    async def text_receipt(command, *args, **kwargs):
+        receipt = await execute(command, *args, **kwargs)
+        if command.endswith("ls-files --others -z"):
+            return SimpleNamespace(
+                returncode=receipt.returncode, stdout=native[:capacity].decode(errors="replace"),
+                stderr=receipt.stderr, stdout_truncated=True,
+            )
+        return SimpleNamespace(returncode=receipt.returncode, stdout=receipt.stdout, stderr=receipt.stderr)
+
+    monkeypatch.setattr(environment, "exec_cmd", text_receipt)
+    try:
+        git = f"git -C {shlex.quote(str(repo))}"
+        names = await _candidate_casepaths._untracked_case_names(environment, str(repo), git, repository=True)
+        assert names.encode() == native
+    finally:
+        await environment.cleanup()
 
 
 @pytest.mark.parametrize(

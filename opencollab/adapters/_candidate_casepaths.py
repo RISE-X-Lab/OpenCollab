@@ -9,7 +9,6 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from itertools import count
 from typing import Any
 
 from opencollab.adapters._candidate_adoption import _adoption_command
@@ -218,7 +217,11 @@ async def _untracked_case_names(environment: Any, workspace: str, git: str, *, r
     command = f"{git} -c core.ignorecase=false ls-files --others -z"
     operation = "candidate untracked case names"
     result = await environment.exec_cmd(command, timeout=900)
-    if result.returncode != 0 or result.stderr_truncated or not result.stdout_truncated:
+    if (
+        getattr(result, "returncode", -1) != 0
+        or getattr(result, "stderr_truncated", False)
+        or not getattr(result, "stdout_truncated", False)
+    ):
         return _complete(result, operation)
 
     # Ignored entries can be case-only renames, so retain the entire NUL-delimited listing.
@@ -227,15 +230,16 @@ async def _untracked_case_names(environment: Any, workspace: str, git: str, *, r
     ) as path:
         quoted = shlex.quote(path)
         _complete(await environment.exec_cmd(f"{command} > {quoted}", timeout=900), operation)
-        block_size = PROCESS_OUTPUT_CAPTURE_BYTES // 2
+        length = int(_complete(await environment.exec_cmd(f"wc -c < {quoted}", timeout=900), operation))
+        # Hex pages preserve split UTF-8 names. Account for od's indentation and byte spacing.
+        block_size = PROCESS_OUTPUT_CAPTURE_BYTES // 8
         listing = bytearray()
-        for block in count():
-            result = await environment.exec_cmd(f"dd if={quoted} bs={block_size} skip={block} count=1", timeout=900)
-            output = _complete(result, operation)
-            chunk = result.stdout_bytes if result.stdout_bytes is not None else output.encode("utf-8")
-            listing.extend(chunk)
-            if len(chunk) < block_size:
-                return listing.decode("utf-8", errors="replace")
+        for offset in range(0, length, block_size):
+            result = await environment.exec_cmd(
+                f"od -A n -t x1 -v -j {offset} -N {block_size} < {quoted}", timeout=900,
+            )
+            listing.extend(bytes.fromhex(_complete(result, operation)))
+        return listing.decode("utf-8", errors="replace")
 
 
 async def _find_case_renames(
