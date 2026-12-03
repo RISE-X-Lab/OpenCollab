@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import re
 import time
 from typing import Any
 
@@ -18,7 +17,6 @@ from opencollab.application._session_run_shared import (
     _TRUNCATED_OUTPUT_REASON,
     _last_assistant_answer,
 )
-from opencollab.application.ports import ProviderTerminalEventError
 from opencollab.application.provider_failure import provider_http_failure_metadata
 from opencollab.application.scheduler_types import LaunchSpec
 from opencollab.domain.identity import role_collision_key, validate_role_identity
@@ -474,15 +472,7 @@ class LifecycleMixin:
             raise
         except Exception as exc:
             self._release_leases(aid)
-            if isinstance(exc, ProviderTerminalEventError):
-                code = exc.code
-                if isinstance(code, str) and re.fullmatch(r"[\w.-]{1,128}", code):
-                    scb.provider_error_code = code
-                status_code = getattr(exc, "status_code", None)
-                if type(status_code) is int:
-                    scb.provider_status_code = status_code
-            else:
-                scb.provider_status_code, scb.provider_error_code = provider_http_failure_metadata(exc)
+            scb.provider_status_code, scb.provider_error_code = provider_http_failure_metadata(exc)
             terminal_reason = f"{type(exc).__name__}: {exc}"
             phase = scb.state.phase
             checkpoint_failed = any(exc is error for error in getattr(session, "persistence_errors", ()))

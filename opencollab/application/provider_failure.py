@@ -23,7 +23,7 @@ def provider_http_failure_metadata(exc: Exception) -> tuple[int | None, str | No
     if isinstance(status_code, bool) or not isinstance(status_code, int):
         status_code = None
 
-    error_type = _provider_error_body(exc).get("type")
+    error_type = exc.code if isinstance(exc, ProviderTerminalEventError) else _provider_error_body(exc).get("type")
     if (
         isinstance(error_type, str)
         and 0 < len(error_type) <= 128

@@ -445,8 +445,6 @@ class WorkflowContext(
 
     def _record_agent_failure(self, label: str | None, exc: Exception) -> None:
         status_code, error_type = provider_http_failure_metadata(exc)
-        if self._agent_failure_filtered(exc):
-            error_type = "content_filter"
         record = {
             "label": str(label or "agent")[:240],
             "exception_type": type(exc).__name__[:128],
