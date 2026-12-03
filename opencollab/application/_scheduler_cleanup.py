@@ -288,13 +288,7 @@ class SchedulerCleanupMixin:
                 else "worktree pool release skipped because owned work did not quiesce"
             )
         if failures:
-            entry_pending = self.preserve_entry_changes and any(
-                aid == 0 and task in pending for aid, task in running_execution
-            )
-            continuing_turn = (
-                patch_pending or entry_pending or any(task in pending for _aid, task in running_public_turns)
-            )
-            if abort_pending or (environments_aborted and continuing_turn):
+            if pending and (environments_aborted or abort_pending):
                 self._continue_cleanup_after_turns(pending, timeout=timeout)
             failure = RuntimeError("technical scheduler cleanup failed: " + "; ".join(failures))
             if persistence_errors:
