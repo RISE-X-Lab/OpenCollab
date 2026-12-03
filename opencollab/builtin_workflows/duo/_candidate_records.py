@@ -48,7 +48,7 @@ def _record_key(record: dict[str, Any]) -> tuple[str, str, str]:
         str(record.get("command") or "").strip(),
     )
 
-def _record_state(record: dict[str, Any]) -> str | None:
+def _record_state(record: dict[str, Any], *, unverified_is_incomplete: bool = False) -> str | None:
     if record.get("applicability", "current") != "current":
         return None
     exit_code = record.get("exit_code")
@@ -57,7 +57,9 @@ def _record_state(record: dict[str, Any]) -> str | None:
     if record.get("timed_out") is True or record.get("failure_unconfirmed") is True:
         return "incomplete"
     if exit_code == 0:
-        return "green" if record.get("verified") is True else "incomplete"
+        if record.get("verified") is True:
+            return "green"
+        return "incomplete" if unverified_is_incomplete else None
     if record.get("verified") is False:
         return "red"
     return None
@@ -70,7 +72,7 @@ def _verified_for_budget_fallback(candidate: CandidateRun) -> bool:
     for record in candidate.test_records:
         if not isinstance(record, dict):
             continue
-        state = _record_state(_public_record(record))
+        state = _record_state(_public_record(record), unverified_is_incomplete=True)
         if state is None:
             continue
         if state == "red" or record.get("failure_reported") is True:

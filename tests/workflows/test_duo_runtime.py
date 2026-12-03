@@ -764,6 +764,73 @@ async def test_duo_delivers_current_verified_a_when_budget_refuses_b(
     )
 
 
+async def test_duo_preserves_reported_failure_when_same_check_later_skips(tmp_path, monkeypatch):
+    simulate_candidate_sandbox(monkeypatch)
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    repo = _repository(tmp_path / "repo", both_pass=False)
+    (repo / "test_public.py").write_text(
+        "from pathlib import Path\nimport pytest\nfrom source import value\n\n"
+        "def test_inventory():\n"
+        "    attempted = Path('.dependency-checked')\n"
+        "    if value() != 3 and attempted.exists():\n"
+        "        pytest.skip('Inventory backend suspended checks after its first failed attempt.')\n"
+        "    attempted.touch()\n"
+        "    assert value() == 3\n",
+        encoding="utf-8",
+    )
+    with (repo / ".gitignore").open("a", encoding="utf-8") as ignored:
+        ignored.write(".dependency-checked\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "Add inventory dependency test")
+    index = (repo / ".git/index").read_bytes()
+    worktrees = _git(repo, "worktree", "list", "--porcelain")
+    command = shlex.join([sys.executable, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider", "test_public.py"])
+    judge_calls = []
+
+    class Model:
+        def context_window(self):
+            return 100_000
+
+        async def complete(self, messages, **kwargs):
+            prompt = next(message["content"] for message in messages if message["role"] == "user")
+            role = next((role for role in "AB" if f"You are candidate {role}," in prompt), None)
+            if role is None:
+                judge_calls.append(prompt)
+                raise RuntimeError("Temporary adjudicator outage")
+            step = sum(message["role"] == "tool" for message in messages)
+            if step == 0:
+                value = 3 if role == "A" else 2
+                return _tool_response("file_write", {
+                    "path": "source.py", "mode": "create", "overwrite": True,
+                    "content": f"def value():\n    return {value}\n",
+                }, step)
+            if step in (1, 2):
+                return _tool_response("bash", {"command": command}, step)
+            return LLMResponse(content=f"Candidate {role} finished.", usage=Usage(5, 3))
+
+    result = await OpenCollab(repo, model="local-model").workflow(
+        "duo", {"goal": "Return the verified inventory value 3."}, llm=Model(),
+        budget=20_000, max_steps=8, trace=False, timeout=35, limit_mode="explicit",
+    )
+    assert result.ok and result.output["status"] == "done"
+    records = {role: candidate["public_test_records"] for role, candidate in result.output["candidates"].items()}
+    assert [(row["exit_code"], row["verified"]) for row in records["A"]] == [(0, True), (0, True)]
+    assert [(row["exit_code"], row["verified"]) for row in records["B"]] == [(1, False), (0, False)]
+    assert all(row["applicability"] == "current" for row in records["B"])
+    assert result.output["adopted"] == "A"
+    assert result.output["selection_reason"] == "same-command-public-red" and not judge_calls
+    verified = subprocess.run(
+        [sys.executable, "-B", "-c", "from source import value; assert value() == 3"],
+        cwd=repo, capture_output=True, text=True,
+    )
+    assert verified.returncode == 0, verified.stderr
+    assert (repo / ".git/index").read_bytes() == index
+    assert _git(repo, "worktree", "list", "--porcelain") == worktrees
+    assert not (repo / ".dependency-checked").exists()
+
+
 @pytest.mark.parametrize("attempts,adopts,reported_failure", [
     pytest.param(((1, "test_public.py", -1), (12, "test_public.py", 0)), True, None, id="retry-passed"),
     pytest.param(((12, "test_public.py", 0), (1, "test_public.py", -1)), False, None, id="latest-timeout"),
