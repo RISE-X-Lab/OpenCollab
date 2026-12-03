@@ -7,6 +7,7 @@ import copy
 import inspect
 import logging
 import math
+import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -90,8 +91,12 @@ class _RunControlPolicyError(ValueError):
     """A host budget policy failed or returned an invalid decision."""
 
 class _SessionRunControlMixin:
+    def _run_deadline_expired(self) -> bool:
+        deadline = self.default_deadline_monotonic
+        return deadline is not None and time.monotonic() >= deadline
+
     def _run_cancellation_requested(self) -> bool:
-        return any(
+        return self._run_deadline_expired() or any(
             event is not None and event.is_set()
             for event in (self._run_cancel_event, self.default_cancel_event)
         )
@@ -114,7 +119,10 @@ class _SessionRunControlMixin:
             _request_admission_cancel_signals.reset(token)
 
     async def _stop_for_run_cancellation(self) -> None:
-        await self._stop_precheck("interrupted by user", message="[Session interrupted by user]")
+        if self._run_deadline_expired():
+            await self._stop_precheck("timeout", message="[Session timed out]")
+        else:
+            await self._stop_precheck("interrupted by user", message="[Session interrupted by user]")
 
     def _initialize_run_control(self, control: RunControl | None, run_id: str | None) -> None:
         if control is not None and not isinstance(control, RunControl):
@@ -122,6 +130,7 @@ class _SessionRunControlMixin:
         self._run_control = control
         self._run_event_receiver = None if control is None else control.on_event
         self._run_id = run_id
+        self.default_deadline_monotonic: float | None = None
         self.hard_budget_tokens = self.max_budget_tokens
         self._run_observation_errors: list[str] = []
         self._run_terminal_emitted = False

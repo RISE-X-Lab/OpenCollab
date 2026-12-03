@@ -226,6 +226,7 @@ async def run_agent(
             agent_profile=agent_profile,
             run_id=run_id,
             run_control=run_control,
+            default_deadline_monotonic=deadline,
         )
     except BaseException as exc:
         if cleanup_environment:

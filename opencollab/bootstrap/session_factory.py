@@ -227,6 +227,7 @@ def build_session(
     run_id: str | None = None,
     run_control: RunControl | None = None,
     default_cancel_event: asyncio.Event | None = None,
+    default_deadline_monotonic: float | None = None,
 ) -> Session:
     """Self-wiring ``Session`` factory.
 
@@ -276,6 +277,7 @@ def build_session(
         safety_policy=safety_policy,
         default_cancel_event=default_cancel_event,
     )
+    session.runner.default_deadline_monotonic = default_deadline_monotonic
     return session
 
 def load_session(

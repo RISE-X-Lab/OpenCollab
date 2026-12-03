@@ -10,7 +10,7 @@ import pytest
 
 from opencollab import OpenCollab
 from opencollab.adapters.llm.client import LLMClient
-from opencollab.application.run_control import RunControl
+from opencollab.application.run_control import BudgetDecision, RunControl
 from opencollab.application.session import Session
 from opencollab.bootstrap import agent_runtime
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
@@ -127,14 +127,17 @@ async def test_agent_retains_only_accepted_output_when_the_checkpoint_crosses_de
     ("agent", "tools", 0),
     ("agent2", "construction", 0),
     ("agent", "combined", 1),
+    ("agent", "budget-policy", 0),
 ])
 async def test_agent_timeout_counts_preparation(tmp_path, monkeypatch, entry, stage, request_count):
+    tool_delay = {"tools": 0.55, "combined": 0.45}.get(stage, 0)
+
     class LoadedTools(Sequence):
         def __len__(self):
             return 0
 
         def __getitem__(self, index):
-            time.sleep(0.45 if stage == "combined" else 0.55 if stage == "tools" else 0)
+            time.sleep(tool_delay)
             raise IndexError
 
     original_build = agent_runtime.build_session
@@ -146,8 +149,14 @@ async def test_agent_timeout_counts_preparation(tmp_path, monkeypatch, entry, st
         monkeypatch.setattr(agent_runtime, "build_session", build_session)
 
     calls = []
+    budget_checks = []
     ledger = tmp_path / "usage.jsonl"
     artifacts = tmp_path / "artifacts"
+
+    def decide_budget(snapshot):
+        budget_checks.append(snapshot.reason)
+        time.sleep(0.9)
+        return BudgetDecision(soft_budget_tokens=snapshot.soft_budget_tokens)
 
     async def respond(request):
         calls.append(request.url.path)
@@ -163,14 +172,18 @@ async def test_agent_timeout_counts_preparation(tmp_path, monkeypatch, entry, st
     )
     result = await getattr(app, entry)(
         "Verify intake.", tools=LoadedTools(), artifacts=artifacts, trace=False,
-        timeout=0.8 if stage == "combined" else 0.35,
+        timeout=0.8 if stage in {"combined", "budget-policy"} else 0.35,
+        run_control=RunControl(decide_budget=decide_budget) if stage == "budget-policy" else None,
     )
 
     assert (result.status, result.reason, result.output, result.tokens) == ("stopped", "timeout", None, 0)
     assert result.metrics["execution_quiesced"] is True
     assert calls == ["/v1/chat/completions"] * request_count
+    assert budget_checks == (["precheck"] if stage == "budget-policy" else [])
     snapshot = app.read_session_snapshot(artifacts / "agent.json")
     assert snapshot["session_state"]["used_tokens"] == 0
+    if stage == "budget-policy":
+        assert snapshot["session_state"]["terminal_reason"] == "timeout"
     assert all(row["role"] != "assistant" for row in snapshot["messages"])
     if request_count:
         row, = [json.loads(line) for line in ledger.read_text().splitlines()]
