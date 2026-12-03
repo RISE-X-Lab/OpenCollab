@@ -83,8 +83,18 @@ async def test_cancelled_observer_preserves_the_provider_reply_disposition(tmp_p
         assert after_cancel["session_state"]["phase"] == status
         assert after_cancel["session_state"]["used_tokens"] == 8
         assert sum(row.get("content") == displayed for row in after_cancel["messages"]) == 1
-        observed_phase = "handling_response" if finish_reason in {"stop", "tool_calls"} else "stopped"
+        observed_phase = {"stop": "done", "tool_calls": "handling_response"}.get(finish_reason, "stopped")
         assert before_cancel["session_state"]["phase"] == observed_phase
+        if finish_reason == "stop":
+            working = tmp_path / "working.json"
+            visible = load_session(str(export), **{**options, "auto_save_path": str(working)})
+            try:
+                assert await visible.run_loop() == displayed
+                assert await visible.run_loop() == displayed
+                assert OpenCollab.read_session_snapshot(working)["session_state"]["used_tokens"] == 8
+                assert len(requests) == 2
+            finally:
+                await visible.aclose()
         trace_path = tmp_path / "trajectory.jsonl"
         source_trace = trace_path.read_bytes()
         rows = [json.loads(line) for line in source_trace.splitlines()]

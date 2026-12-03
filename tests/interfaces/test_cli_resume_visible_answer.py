@@ -75,8 +75,8 @@ def test_cli_reopen_recovers_started_turn_and_preserves_visible_final_answer(tmp
     assert started["session_state"]["active_turn_start_message_index"] == len(started["messages"]) == 2
     assert started["messages"][-1]["role"] == "user"
     final = OpenCollab.read_session_snapshot(visible_final)
-    assert final["session_state"]["phase"] == "handling_response"
-    assert final["session_state"]["active_turn_start_message_index"] == 2
+    assert final["session_state"]["phase"] == "done"
+    assert final["session_state"]["completed_turn_start_message_index"] == 2
     assert [row["tool_call_id"] for row in final["messages"] if row["role"] == "tool"] == ["read"]
     assert final["messages"][-1]["content"] == old_answer
 

@@ -874,13 +874,13 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
 
         normal_stop = response.finish_reason in (None, "stop", "end_turn")
         requires_tool = bool(self._pending_tool_allowlist) and normal_stop
+        if has_content and not (truncated or response.tool_calls or requires_tool):
+            self._complete_answer(response.content)
+            await self.event_publisher.emit(self.event_factory.text_delta(response.content))
+            await self.finish_step(pending.latency)
+            return
         if has_content:
-            try:
-                await self.event_publisher.emit(self.event_factory.text_delta(response.content))
-            except asyncio.CancelledError:
-                if not (truncated or response.tool_calls or requires_tool):
-                    self._complete_answer(response.content)
-                raise
+            await self.event_publisher.emit(self.event_factory.text_delta(response.content))
 
         if truncated:
             if use_submit_reserve:
@@ -948,7 +948,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             self.state.transition_to(SessionPhase.AUTOSAVING)
             return
 
-        self._complete_answer(response.content if has_content else None)
+        self._complete_answer(None)
         await self.finish_step(pending.latency)
 
     def _complete_answer(self, answer: str | None) -> None:
