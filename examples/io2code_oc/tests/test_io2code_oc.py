@@ -1030,7 +1030,10 @@ async def test_sdk_evaluation_workspace_carries_partial_clone_objects(tmp_path, 
     assert f"?{off_cone}" in git(workspace, *missing).splitlines()
 
 
-@pytest.mark.parametrize("layout", ["ordinary", "linked", "split", "nested", "submodule", "separate-git-dir"])
+@pytest.mark.parametrize("layout", [
+    "ordinary", "linked", "split", "nested", "submodule", "separate-git-dir", "separate-git-dir-absolute",
+    "separate-git-dir-nested",
+])
 async def test_sdk_evaluation_workspace_refreshes_private_git_index(tmp_path, monkeypatch, layout) -> None:
     from tests.support.worktree_delivery_support import git, make_repo
 
@@ -1050,9 +1053,15 @@ async def test_sdk_evaluation_workspace_refreshes_private_git_index(tmp_path, mo
     if layout == "linked":
         workspace = checkout = tmp_path / "linked inventory"
         git(repository, "worktree", "add", "--detach", str(checkout))
-    if layout == "separate-git-dir":
-        git(checkout, "init", "--separate-git-dir", str(checkout / ".vcs"))
-        (checkout / ".git").write_text("gitdir: .vcs\n", encoding="utf-8")
+    if layout == "separate-git-dir-nested":
+        workspace = tmp_path / "evaluation root"
+        workspace.mkdir()
+        checkout = workspace / "nested inventory"
+        repository.rename(checkout)
+    if layout.startswith("separate-git-dir"):
+        git(checkout, "init", "--separate-git-dir", str(workspace / ".vcs"))
+        if layout == "separate-git-dir":
+            (checkout / ".git").write_text("gitdir: .vcs\n", encoding="utf-8")
     if layout in ("nested", "submodule"):
         workspace = make_repo(tmp_path / "parent")
         checkout = workspace / "regional inventory"
@@ -1093,6 +1102,8 @@ async def test_sdk_evaluation_workspace_refreshes_private_git_index(tmp_path, mo
         assert not hook_calls.exists()
         monkeypatch.delenv("GIT_INDEX_FILE")
         private = guest / checkout.relative_to(workspace)
+        if layout.startswith("separate-git-dir"):
+            assert Path(git(private, "rev-parse", "--absolute-git-dir").strip()) == (guest / ".vcs").resolve()
         sparse = subprocess.run(
             [
                 "git", "-C", str(private), "-c", "filter.fixture.clean=cat",

@@ -605,12 +605,23 @@ def _add_worktree_metadata(
             any(gitdir.is_relative_to(root) for root in module_roots)
             or (name == PurePosixPath(".git") and _registered_submodule(marker.parent, gitdir))
         ):
-            if gitdir.is_relative_to(workspace) and not os.path.lexists(common_pointer):
-                admin = PurePosixPath(gitdir.relative_to(workspace).as_posix())
-                guest_pointer = execution_workspace / name.parent / gitpath.as_posix()
-                if posixpath.normpath(guest_pointer.as_posix()) == (execution_workspace / admin).as_posix():
-                    git_worktrees[name.parent] = admin
-            return False
+            if not gitdir.is_relative_to(workspace) or os.path.lexists(common_pointer):
+                return False
+            admin = PurePosixPath(gitdir.relative_to(workspace).as_posix())
+            if any(exclude(workspace / ancestor) for ancestor in (admin, *admin.parents) if ancestor.parts):
+                return False
+            git_worktrees[name.parent] = admin
+            guest_pointer = execution_workspace / name.parent / gitpath.as_posix()
+            if posixpath.normpath(guest_pointer.as_posix()) == (execution_workspace / admin).as_posix():
+                return False
+            relative = posixpath.relpath(admin.as_posix(), name.parent.as_posix())
+            contents = prefix + os.fsencode(relative) + b"\n"
+            member = archive.gettarinfo(os.fspath(marker), name.as_posix())
+            member.type = tarfile.REGTYPE
+            member.linkname = ""
+            member.size = len(contents)
+            archive.addfile(member, BytesIO(contents))
+            return True
         module_roots.add(gitdir / "modules")
         with _worktree_object_pack(gitdir, marker.parent) as pack:
             _add_checkout_git(
