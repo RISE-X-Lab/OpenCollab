@@ -126,7 +126,9 @@ class Session:
         self.tracer = tracer if tracer is not None else runtime.runner.tracer
         self._permission_policy = permission_policy
         self._safety_policy = safety_policy
-        self._auto_save_path = auto_save_path
+        # Preserve the caller's spelling while binding storage to the session's directory.
+        self._configured_auto_save_path = auto_save_path
+        self._auto_save_path = _bind_snapshot_path(runtime.store, auto_save_path) if auto_save_path else auto_save_path
         self.run_id = runtime.run_id
         self._launch_state = "not_applied"
         self._applied_launch: object | None = None
@@ -264,7 +266,7 @@ class Session:
 
     @property
     def auto_save_path(self) -> str | None:
-        return self._auto_save_path
+        return self._configured_auto_save_path
 
     @property
     def pending_execution_tasks(self) -> tuple[asyncio.Task[Any], ...]:
@@ -1220,6 +1222,7 @@ class Session:
             )
 
     def save(self, path: str) -> None:
+        path = _bind_snapshot_path(self.store, path)
         saving_autosave = _same_snapshot_path(path, self._auto_save_path)
         if not saving_autosave and self.state.phase.is_terminal() and self.runner.pending_cleanup_tasks:
             raise SessionBusyError("cannot export a terminal session while provider requests are still draining")
@@ -1679,6 +1682,10 @@ def _snapshot_extends_completed_transcript(
             for key in ("step_count", "used_tokens")
         )
     )
+
+def _bind_snapshot_path(store: SessionStorePort, path: str) -> str:
+    bind = getattr(store, "bind_snapshot_path", None)
+    return bind(path) if callable(bind) else path
 
 def _same_snapshot_path(left: str | None, right: str | None) -> bool:
     if left is None or right is None:

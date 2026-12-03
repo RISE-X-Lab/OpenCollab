@@ -45,7 +45,12 @@ from opencollab.application.ports import (
 )
 from opencollab.application.run_control import RunControl
 from opencollab.application.scheduler import LaunchSpec
-from opencollab.application.session import Session, _acquire_autosave_writer, _read_session_snapshot
+from opencollab.application.session import (
+    Session,
+    _acquire_autosave_writer,
+    _bind_snapshot_path,
+    _read_session_snapshot,
+)
 from opencollab.bootstrap.agent_profiles import (
     SingleAgentProfile,
     resolve_agent_profile,
@@ -286,15 +291,18 @@ def load_session(
     store = kwargs.get("store")
     if store is None:
         store = SessionStore()
-    target = kwargs.get("auto_save_path")
+    configured_target = kwargs.get("auto_save_path")
+    target = _bind_snapshot_path(store, configured_target) if configured_target else configured_target
+    path = _bind_snapshot_path(store, path)
     session = None
     try:
         with ExitStack() as ownership:
             if target and isinstance(store, AutosaveOwnershipStorePort):
                 ownership.callback(_acquire_autosave_writer(store, target))
             snapshot = _read_session_snapshot(store, path, agent.system_prompt)
-            options = {**_snapshot_identity(snapshot), **kwargs, "store": store}
+            options = {**_snapshot_identity(snapshot), **kwargs, "store": store, "auto_save_path": target}
             session = build_session(agent=agent, **options)
+            session._configured_auto_save_path = configured_target
             session._restore_snapshot(path, snapshot, aid=kwargs.get("aid"))
             return session
     except BaseException as error:

@@ -192,6 +192,12 @@ class SessionStore:
     allowed_roles = {"system", "developer", "user", "assistant", "tool"}
     _autosave_cursor: _AutosaveCursor | None = None
 
+    @staticmethod
+    def bind_snapshot_path(path: str) -> str:
+        """Anchor a filesystem snapshot to the current working directory."""
+        path = os.fspath(path)
+        return os.path.join(os.getcwd(), path) if path and not os.path.isabs(path) else path
+
     def try_autosave_lock(
         self, path: str, *, expected_sequence: int | None = None,
     ) -> Callable[[], None] | None:
