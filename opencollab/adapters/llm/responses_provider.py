@@ -662,7 +662,7 @@ def _parse_stream(
         reasoning=reasoning,
     )
     content_from_commentary = (
-        finish_reason == "max_tokens" and forced_text_tool is None and not tool_calls
+        finish_reason == "max_tokens" and forced_text_tool is None
         and not (content or "").strip() and bool(commentary.strip())
     )
     content_phase = None
@@ -683,6 +683,7 @@ def _parse_stream(
         content_from_reasoning=content_from_reasoning,
         content_from_commentary=content_from_commentary,
         content_phase=content_phase,
+        commentary=(commentary or None) if forced_text_tool is None else None,
         provider_items=state.output_items,
         provider_model=actual_model,
     )

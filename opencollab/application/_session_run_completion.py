@@ -1320,10 +1320,14 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
 
     def _append_visible_assistant_text(self, response: CompletionResponse) -> str | None:
         content = response.content
+        phase = getattr(response, "content_phase", None)
+        if not isinstance(content, str) or not content.strip():
+            content = getattr(response, "commentary", None)
+            phase = "commentary"
         if not isinstance(content, str) or not content.strip():
             return None
         message = {"role": "assistant", "content": content}
-        if (phase := getattr(response, "content_phase", None)) is not None:
+        if phase is not None:
             message["phase"] = phase
         self.state.append_message(message)
         return content

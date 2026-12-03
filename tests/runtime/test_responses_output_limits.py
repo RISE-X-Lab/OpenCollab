@@ -1,11 +1,13 @@
 """Provider output limits preserve terminal status and reported consumption."""
 
+import asyncio
 import json
 
 import pytest
 
 from opencollab import OpenCollab
 from opencollab.adapters.llm.responses_provider import _consume_stream, _parse_stream
+from opencollab.adapters.tools.fs import FileReadTool
 from opencollab.bootstrap import build_session, load_session
 from opencollab.domain.agent import Agent
 from opencollab.domain.session import SessionPhase
@@ -106,15 +108,18 @@ def test_completed_hidden_reasoning_remains_empty_output():
         )
 
 @pytest.mark.parametrize(("model", "streamed"), [("gpt-5.3-codex", True), ("o1-pro", False)])
-@pytest.mark.parametrize(("final_text", "final_phase", "budget_stop"), [
-    (None, None, False),
-    ("The verified count was 42. The next yard", "final_answer", False),
-    ("The verified count was 42. The next yard", None, False),
-    ("The verified count was 42.", "final_answer", True),
-    ("The verified count was 42.", None, True),
-], ids=["commentary-only", "phased-answer", "unphased-answer", "budget-phased", "budget-unphased"])
+@pytest.mark.parametrize(("final_text", "final_phase", "budget_stop", "tool_stop"), [
+    pytest.param(None, None, False, None, id="commentary-only"),
+    pytest.param("The verified count was 42. The next yard", "final_answer", False, None, id="phased-answer"),
+    pytest.param("The verified count was 42. The next yard", None, False, None, id="unphased-answer"),
+    pytest.param("The verified count was 42.", "final_answer", True, None, id="budget-phased"),
+    pytest.param("The verified count was 42.", None, True, None, id="budget-unphased"),
+    pytest.param(None, None, False, "truncated", id="tool-truncated"),
+    pytest.param(None, None, True, "budget", id="tool-budget"),
+    pytest.param(None, None, False, "cancel", id="tool-cancel"),
+])
 async def test_resuming_a_stopped_response_preserves_emitted_text(
-    tmp_path, monkeypatch, local_environment_factory, model, streamed, final_text, final_phase, budget_stop,
+    tmp_path, monkeypatch, local_environment_factory, model, streamed, final_text, final_phase, budget_stop, tool_stop,
 ):
     usage_log = tmp_path / "usage.jsonl"
     monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage_log))
@@ -125,14 +130,23 @@ async def test_resuming_a_stopped_response_preserves_emitted_text(
     first_request = "Measure shipments."
     followup = "What did you verify?"
     requests = []
+    cancel, entered, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    over_budget_input = 4000 if tool_stop else 400
 
-    def handler(request):
+    async def handler(request):
         body = json.loads(request.content)
         requests.append(body)
         initial = len(requests) == 1
-        truncated = initial and not budget_stop
+        if initial and tool_stop == "cancel":
+            entered.set()
+            await release.wait()
+        truncated = initial and not budget_stop and tool_stop != "cancel"
         if initial:
-            items = [{**message_item(commentary), "id": "msg_progress", "phase": "commentary"}] if truncated else []
+            items = []
+            if truncated or tool_stop:
+                items.append({**message_item(commentary), "id": "msg_progress", "phase": "commentary"})
+            if tool_stop:
+                items.append(function_item("read_receipt", "file_read", '{"path":"receipt.txt"}'))
             if final_text is not None:
                 final_item = message_item(final_text)
                 if truncated:
@@ -143,7 +157,7 @@ async def test_resuming_a_stopped_response_preserves_emitted_text(
         else:
             items = [{**message_item(answer), "phase": "final_answer"}]
         status = "incomplete" if truncated else "completed"
-        input_tokens = 400 if initial and budget_stop else 120
+        input_tokens = over_budget_input if initial and budget_stop else 120
         output_tokens = 30 if initial else 6
         response = {
             "id": f"resp_{len(requests)}", "object": "response", "status": status, "model": model,
@@ -167,7 +181,7 @@ async def test_resuming_a_stopped_response_preserves_emitted_text(
     agent = Agent(
         name="inventory", system_prompt="Check shipments.", provider="openai", model=model,
         wire_protocol="responses", api_key=tmp_path.name, base_url="https://fixture.invalid/v1",
-        max_tokens_per_step=30,
+        max_tokens_per_step=30, tools=[FileReadTool()] if tool_stop else [],
     )
     checkpoint = tmp_path / "truncated.json"
     partial = final_text or commentary
@@ -175,11 +189,24 @@ async def test_resuming_a_stopped_response_preserves_emitted_text(
     partial_phase = "commentary" if final_text is None else final_phase
     if partial_phase is not None:
         assistant["phase"] = partial_phase
-    initial_usage = 430 if budget_stop else 150
-    session = build_session(agent=agent, env=env, max_budget_tokens=300 if budget_stop else 1_000_000)
+    initial_usage = over_budget_input + 30 if budget_stop else 150
+    budget = over_budget_input * 3 // 4 if budget_stop else 1_000_000
+    session = build_session(agent=agent, env=env, max_budget_tokens=budget)
     try:
         await session.add_user_message(first_request)
-        assert await session.run_loop() == partial
+        if tool_stop == "cancel":
+            running = asyncio.create_task(session.run_loop(cancel))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                cancel.set()
+                release.set()
+                assert await asyncio.wait_for(running, 5) == partial
+            finally:
+                if not running.done():
+                    running.cancel()
+                    await asyncio.gather(running, return_exceptions=True)
+        else:
+            assert await session.run_loop() == partial
         assert session.phase is SessionPhase.STOPPED
         assert session.used_tokens == initial_usage
         session.save(str(checkpoint))
@@ -188,10 +215,12 @@ async def test_resuming_a_stopped_response_preserves_emitted_text(
 
     saved = OpenCollab.read_session_snapshot(checkpoint)
     state = saved["session_state"]
-    assert state["terminal_reason"] == (
-        "budget exceeded after model call: 430 tokens used" if budget_stop
-        else "output truncated: provider reached its generation limit"
-    )
+    reason = "output truncated: provider reached its generation limit"
+    if budget_stop:
+        reason = f"budget exceeded after model call: {initial_usage} tokens used"
+    if tool_stop == "cancel":
+        reason = "interrupted by user"
+    assert state["terminal_reason"] == reason
     assert state["used_tokens"] == initial_usage
     saved_assistant, = [message for message in saved["messages"] if message["role"] == "assistant"]
     assert {key: value for key, value in saved_assistant.items() if key != "timestamp"} == assistant
