@@ -65,6 +65,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_TOOL_STEP_SAVE_FAILED = "completed tool step could not be persisted"
+_TOOL_STEP_SAVE_MISSING = "completed tool step was not saved"
+
 class SessionBusyError(RuntimeError):
     """Raised when a public operation would interleave an active session turn."""
 
@@ -802,6 +805,11 @@ class Session:
     ) -> None:
         phase = _restore_phase(raw_state.get("phase", SessionPhase.IDLE.value))
         saved_message_count = len(restored.messages)
+        if phase is SessionPhase.ERROR and raw_state.get("terminal_reason") in (
+            f"RuntimeError: {_TOOL_STEP_SAVE_FAILED}", f"RuntimeError: {_TOOL_STEP_SAVE_MISSING}",
+        ):
+            # The terminal save preserved the tool receipt after the step save failed.
+            phase = SessionPhase.AUTOSAVING
         if phase is SessionPhase.AWAITING_EVENTS:
             self._complete_missing_pending_rows(restored)
             if restored_turn_start is None and not restored.pending_events.is_empty():
@@ -874,9 +882,7 @@ class Session:
             # A saved step can precede its first response. Restored teammate
             # messages keep their existing recovery order in that case.
             started_user_call = (
-                raw_state.get("phase") in (
-                    SessionPhase.AUTOSAVING.value, SessionPhase.CALLING_LLM.value, SessionPhase.IDLE.value,
-                )
+                phase in {SessionPhase.AUTOSAVING, SessionPhase.CALLING_LLM, SessionPhase.IDLE}
                 and restored.step_count > 0
                 and saved_message_count > 0
                 and restored_turn_start == saved_message_count
@@ -1584,9 +1590,9 @@ class Session:
             return
         outcome = await subscriber.wait_for_step_save(event)
         if isinstance(outcome, Exception):
-            raise RuntimeError("completed tool step could not be persisted") from outcome
+            raise RuntimeError(_TOOL_STEP_SAVE_FAILED) from outcome
         if not outcome:
-            raise RuntimeError("completed tool step was not saved")
+            raise RuntimeError(_TOOL_STEP_SAVE_MISSING)
 
     async def _checkpoint_autosave(self, description: str, *, finish_on_cancel: bool = False) -> bool:
         subscriber = self._auto_save_subscriber
