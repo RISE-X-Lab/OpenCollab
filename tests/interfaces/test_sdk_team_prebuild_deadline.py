@@ -14,6 +14,7 @@ from opencollab.adapters.worktree_pool import WorktreePool
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.bootstrap import container, programmatic
 from tests.interfaces.test_session_isolation import _repo
+from tests.support.provider_sdk_http import completion_http_response, install_sdk_transport
 
 
 @pytest.mark.parametrize("stop", [
@@ -203,4 +204,62 @@ topology:
             await asyncio.wait_for(setup_done.wait(), 5)
         if "scheduler" in objects:
             await objects["scheduler"].cleanup()
+        await source.cleanup()
+
+
+@pytest.mark.parametrize("timeout", [None, 5])
+async def test_prebuild_backend_timeout_keeps_its_failure_reason(tmp_path, monkeypatch, timeout):
+    workspace = tmp_path / "source"
+    workspace.mkdir()
+    _repo(workspace, dirty=False)
+    team_file = tmp_path / "team.yaml"
+    team_file.write_text(
+        "entry: lead\nroles:\n"
+        "  lead:\n    prompt: Report the inventory.\n    tools: [message_agent]\n"
+        "  worker:\n    prompt: Verify the inventory.\n    tools: []\n    isolation: reports\n"
+        "topology:\n  lead: [worker]\n  worker: []\n",
+        encoding="utf-8",
+    )
+    checkouts = []
+    requests = []
+    detail = "Inventory checkout confirmation timed out."
+
+    class InventoryPool(WorktreePool):
+        async def acquire(self, role, *, source=None):
+            env = await super().acquire(role, source=source)
+            checkouts.append(Path(env.workspace))
+            assert await env.read_file("seed.txt") == "initial"
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=0.02)
+            except asyncio.TimeoutError as exc:
+                raise asyncio.TimeoutError(detail) from exc
+
+    def provider(**options):
+        return InventoryPool(use_worktrees=True, **options)
+
+    def respond(request):
+        requests.append(request)
+        return completion_http_response(request, text="Inventory recorded.")
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    source = LocalEnvironment(str(workspace))
+    client = OpenCollab(
+        workspace, environment=source, environment_providers={"reports": provider},
+        provider="openai", model="gpt-4o", api_key=__name__, base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+    try:
+        result = await client.team(
+            "Verify the inventory.", config=team_file, budget=50_000, prebuild_team=True, use_worktrees=False,
+            timeout=timeout, artifacts=tmp_path / "artifacts", trace=False,
+        )
+        assert (result.status, result.reason, result.output, result.tokens) == ("failed", detail, None, 0)
+        assert isinstance(result.error, asyncio.TimeoutError)
+        assert isinstance(result.error.__cause__, asyncio.TimeoutError)
+        assert await source.read_file("seed.txt") == "initial"
+        checkout, = checkouts
+        assert not checkout.exists()
+        assert requests == []
+    finally:
         await source.cleanup()

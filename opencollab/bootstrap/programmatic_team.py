@@ -283,9 +283,8 @@ async def run_team(
         try:
             remaining = None if deadline is None else deadline - loop.time()
             output = await _run_team_turn(scheduler, prompt, remaining, cleanup_timeout=cleanup_timeout)
-        except asyncio.TimeoutError as exc:
-            if isinstance(exc, _TeamDeadlineExceeded):
-                output = exc.output
+        except _TeamDeadlineExceeded as exc:
+            output = exc.output
             status = "stopped"
             reason = "timeout"
             failure = exc
