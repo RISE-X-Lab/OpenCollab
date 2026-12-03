@@ -134,12 +134,13 @@ async def _abort_session_environments(ctx: WorkflowContext, *, timeout: float) -
     release_tasks = ctx._deferred_candidate_cleanups | ctx._task_slot_release_tasks
     for task in set(ctx.pending_cleanup_tasks) - release_tasks:
         task.cancel()
-    if not getattr(ctx, "_cleanup_environment", True):
+    owns_source = getattr(ctx, "_cleanup_environment", True)
+    source = getattr(ctx._factory, "_env", None)
+    if not owns_source and source is None:
         return True
     environments = _session_environments(ctx)
-    if ctx._environment_acquisitions:
-        # A checkout can still need to read from its shared source.
-        source = getattr(ctx._factory, "_env", None)
+    if not owns_source or ctx._environment_acquisitions:
+        # Borrowed sources and sources still used for checkout stay available.
         environments = tuple(environment for environment in environments if environment is not source)
     if not environments:
         return True

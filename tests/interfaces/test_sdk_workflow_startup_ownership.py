@@ -9,9 +9,12 @@ import pytest
 from opencollab import OpenCollab
 from opencollab.adapters.env import LocalEnvironment
 from opencollab.adapters.llm.types import LLMResponse, Usage
+from opencollab.adapters.tools.base import Tool
 from opencollab.adapters.worktree_pool import WorktreePool
 from opencollab.application.async_timeout import await_owned_operation
+from opencollab.application.run_control import RunControl
 from tests.interfaces.test_session_isolation import _repo
+from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 
 
 @pytest.mark.parametrize("stop,borrow_source,entry", [
@@ -168,5 +171,134 @@ async def test_workflow_retains_ownership_while_an_isolated_agent_is_starting(
         await asyncio.gather(operation, return_exceptions=True)
         if entered.is_set():
             await asyncio.wait_for(pool_released.wait(), 5)
+        if borrowed is not None:
+            await borrowed.cleanup()
+
+
+@pytest.mark.parametrize("borrow_source,isolated", [
+    pytest.param(False, True, id="owned-source"),
+    pytest.param(True, True, id="borrowed-source-owned-checkout"),
+    pytest.param(True, False, id="borrowed-source-shared-tool"),
+])
+async def test_workflow_stop_settles_checkout_with_borrowed_source(tmp_path, monkeypatch, borrow_source, isolated):
+    workspace = tmp_path / "source"
+    workspace.mkdir()
+    _repo(workspace, dirty=False)
+    started, release_reader, reader_finished, pool_released = (asyncio.Event() for _ in range(4))
+    requests, checkout_aborts, cancellations = [], [], []
+    checkout = None
+
+    class Pool(WorktreePool):
+        async def acquire(self, role, *, source=None):
+            nonlocal checkout
+            environment = await super().acquire(role, source=source)
+            checkout = Path(environment.workspace)
+            abort = environment.abort
+
+            async def stop_checkout():
+                checkout_aborts.append(checkout)
+                release_reader.set()
+                await abort()
+
+            environment.abort = stop_checkout
+            return environment
+
+        async def release(self):
+            await super().release()
+            pool_released.set()
+
+    class Inventory(Tool):
+        name = "wait_for_inventory"
+        description = "Wait for the inventory reader to close."
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute_with_runtime(self, params, runtime):
+            started.set()
+            try:
+                while not release_reader.is_set():
+                    try:
+                        await release_reader.wait()
+                    except asyncio.CancelledError:
+                        if not isolated:
+                            raise
+                return "Inventory reader closed."
+            finally:
+                reader_finished.set()
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append(body["model"])
+        response = completion_http_response(request, text="Inventory processed.").json()
+        if body.get("tools"):
+            response["choices"][0].update(
+                finish_reason="tool_calls",
+                message={"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "inventory-read", "type": "function",
+                    "function": {"name": "wait_for_inventory", "arguments": "{}"},
+                }]},
+            )
+        return http_response(request, 200, json=response)
+
+    usage = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage))
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    install_sdk_transport(monkeypatch, "openai", respond)
+    borrowed = LocalEnvironment(str(workspace)) if borrow_source else None
+    client = OpenCollab(
+        workspace, provider="openai", model="inventory-fixture", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1",
+        environment=borrowed, environment_providers={"inventory": lambda **kw: Pool(use_worktrees=True, **kw)},
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+    artifacts = tmp_path / "artifacts"
+
+    async def flow(ctx, _inputs):
+        if borrow_source and isolated:
+            assert await ctx.agent("Check the borrowed workspace.", tools=[], budget=5_000) == "Inventory processed."
+        return await ctx.agent_run(
+            "Read the inventory.", tools=[Inventory()],
+            isolation="inventory" if isolated else "shared", budget=10_000,
+            run_control=RunControl(tool_cancellation_cleanup_timeout=4), cleanup_timeout=0.5,
+        )
+
+    async def run():
+        try:
+            await client.workflow(
+                flow, artifacts=artifacts, trace=False, budget=20_000, limit_mode="explicit", cleanup_timeout=0.75,
+            )
+        except asyncio.CancelledError as exc:
+            cancellations.append(exc.args)
+            raise
+
+    operation = asyncio.create_task(run())
+    try:
+        await asyncio.wait_for(started.wait(), 6)
+        operation.cancel("inventory operation cancelled")
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(operation), 8)
+        assert cancellations == [("inventory operation cancelled",)]
+        assert reader_finished.is_set()
+        if isolated:
+            assert checkout is not None and checkout_aborts == [checkout]
+            assert pool_released.is_set() and not checkout.exists()
+        else:
+            assert not checkout_aborts
+        if borrowed is not None:
+            assert not borrowed.revoked and await borrowed.read_file("seed.txt") == "initial"
+        call_count = 2 if borrow_source and isolated else 1
+        assert requests == ["inventory-fixture"] * call_count
+        ledger = [json.loads(line)["usage"]["total_tokens"] for line in usage.read_text().splitlines()]
+        assert ledger == [4] * call_count
+        saved = json.loads((artifacts / "workflow.json").read_text())
+        assert (saved["status"], saved["reason"]) == ("stopped", "cancelled")
+        assert saved["evidence_complete"] and saved["tokens_spent"] == sum(ledger)
+    finally:
+        release_reader.set()
+        if not operation.done():
+            operation.cancel()
+        await asyncio.gather(operation, return_exceptions=True)
+        if checkout is not None:
+            await asyncio.wait_for(pool_released.wait(), 6)
         if borrowed is not None:
             await borrowed.cleanup()
