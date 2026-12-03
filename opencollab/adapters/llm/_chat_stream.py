@@ -260,29 +260,28 @@ _T = TypeVar("_T")
 async def _wait_for_chat_transport(
     operation: Awaitable[_T],
     timeout: float | None,
-    settle_cancelled: Callable[[_T], Awaitable[object]] | None = None,
+    settle_interrupted: Callable[[_T], Awaitable[object]] | None = None,
     *,
     repeat_cancellation: bool = True,
 ) -> _T:
-    cancellation: asyncio.CancelledError | None = None
+    interruption: _TransportInterruption | None = None
 
-    def observe(interruption: _TransportInterruption) -> None:
-        nonlocal cancellation
-        if isinstance(interruption, asyncio.CancelledError):
-            cancellation = interruption
+    def observe(error: _TransportInterruption) -> None:
+        nonlocal interruption
+        interruption = error
 
     try:
         result = await _wait_for_transport(
             operation, timeout, on_interrupt=observe, repeat_cancellation=repeat_cancellation,
         )
     except (Exception, asyncio.CancelledError) as exc:
-        if cancellation is not None and exc is not cancellation:
-            raise cancellation from exc
+        if interruption is not None and exc is not interruption:
+            raise interruption from exc
         raise
-    if cancellation is not None:
-        if settle_cancelled is not None:
-            await settle_cancelled(result)
-        raise cancellation
+    if interruption is not None:
+        if settle_interrupted is not None:
+            await settle_interrupted(result)
+        raise interruption
     return result
 
 async def _next_chunk(

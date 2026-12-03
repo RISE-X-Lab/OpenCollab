@@ -9,6 +9,7 @@ import pytest
 
 from opencollab import OpenCollab
 from opencollab.adapters.llm.client import LLMClient
+from opencollab.adapters.llm.errors import TransientProviderError
 from tests.support.provider_sdk_http import install_sdk_transport, provider_http
 
 
@@ -192,3 +193,105 @@ async def test_chat_usage_frame_cancel_preserves_allowance_for_another_call(
     assert reports == {"first": [expected_first] if expected_first else [], "second": [42]}
     assert second == ("LLMResponse", "second finished")
     assert ledger_history == [("error", expected_first, "CancelledError"), ("success", 42, None)]
+
+
+@pytest.mark.parametrize(
+    ("stage", "retries"),
+    [("first-chunk", 0), ("stream-idle", 0), ("stream-idle", 1), ("close", 0)],
+)
+async def test_chat_stage_timeout_retains_reported_usage(tmp_path, monkeypatch, stage, retries):
+    usage_path = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage_path))
+    monkeypatch.setenv("OPENCOLLAB_PROVIDER_ERROR_TIME_BUDGET", "0")
+    monkeypatch.delenv("OPENCOLLAB_EXTERNAL_PROVIDER_ISOLATION", raising=False)
+    http = provider_http("openai")
+    requests, interrupted, closed, charged = [], [], [], []
+    timeout = 0.25
+
+    async def wait_for_timeout(phase):
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            interrupted.append(phase)
+
+    class ChatStream(http.AsyncByteStream):
+        def __init__(self, attempt):
+            self.attempt = attempt
+
+        async def __aiter__(self):
+            common = {
+                "id": f"chatcmpl-inventory-{self.attempt}",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gpt-4o",
+                "choices": [],
+            }
+            first = self.attempt == 1
+            text = "Initial inventory" if first else "Recounted inventory"
+            content = {
+                **common,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+            }
+            tokens = 37 if first else 43
+            usage = {"prompt_tokens": tokens - 6, "completion_tokens": 6, "total_tokens": tokens}
+            if first and stage == "first-chunk":
+                await wait_for_timeout(stage)
+                content["usage"] = usage
+            yield f"data: {json.dumps(content)}\n\n".encode()
+            if first and stage == "stream-idle":
+                await wait_for_timeout(stage)
+            if "usage" not in content:
+                yield f"data: {json.dumps({**common, 'usage': usage})}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+        async def aclose(self):
+            closed.append(self.attempt)
+            if self.attempt == 1 and stage == "close":
+                await wait_for_timeout(stage)
+
+    def handle(request):
+        body = json.loads(request.content)
+        requests.append(request.url.path)
+        assert body["stream"] is True
+        return http.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=ChatStream(len(requests)),
+        )
+
+    install_sdk_transport(monkeypatch, "openai", handle)
+    app = OpenCollab(
+        tmp_path, model="gpt-4o", provider="openai", api_key=__name__, base_url="https://fixture.invalid/v1",
+        config={
+            "wire_protocol": "chat_completions",
+            "llm_stream_chat": True,
+            "llm_max_retries": retries,
+            "llm_first_event_timeout": timeout if stage == "first-chunk" else 3,
+            "llm_stream_idle_timeout": timeout,
+        },
+    )
+    async with app.create_model_client() as client:
+        async def complete():
+            return await asyncio.wait_for(
+                client.complete(
+                    [{"role": "user", "content": "Check the inventory."}],
+                    on_usage=lambda usage: charged.append(usage.total_tokens),
+                ),
+                6,
+            )
+
+        if stage == "close" or retries:
+            response = await complete()
+            assert response.content == ("Recounted inventory" if retries else "Initial inventory")
+            status, total_tokens = "success", (80 if retries else 37)
+            assert response.usage.total_tokens == total_tokens
+        else:
+            with pytest.raises(TransientProviderError, match=stage) as error:
+                await complete()
+            status, total_tokens = "error", 37
+            assert error.value.usage.total_tokens == total_tokens
+
+    assert requests == ["/v1/chat/completions"] * (retries + 1)
+    assert interrupted == [stage]
+    assert closed == list(range(1, retries + 2))
+    assert charged == [total_tokens]
+    ledger, = [json.loads(line) for line in usage_path.read_text().splitlines()]
+    assert (ledger["status"], ledger["usage"]["total_tokens"]) == (status, total_tokens)
