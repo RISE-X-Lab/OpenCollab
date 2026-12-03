@@ -195,53 +195,54 @@ async def run_workflow(
         if isinstance(exc, asyncio.CancelledError):
             cancellation = exc
 
-    if on_cleanup_started is not None:
-        on_cleanup_started()
-    cleanup_failure: BaseException | None = None
-    cleanup_succeeded = False
-    startup_pending = not ctx.sessions and bool(ctx._environment_acquisitions)
-    lingering: tuple[asyncio.Future[Any], ...] = ()
-    cleanup_task = asyncio.create_task(
-        _quiesce_and_finalize_workflow_context(ctx, timeout=cleanup_timeout)
-    )
     try:
-        cleanup_result, cleanup_cancellation = await _await_owned_with_cancellation(cleanup_task)
-        cleanup_succeeded = cleanup_result.succeeded
-        lingering = cleanup_result.lingering
-        cleanup_failure = cleanup_result.failure
-        cancellation = cancellation or cleanup_cancellation
-    except BaseException as exc:
-        cleanup_failure = exc
+        if on_cleanup_started is not None:
+            on_cleanup_started()
+        cleanup_failure: BaseException | None = None
+        cleanup_succeeded = False
+        startup_pending = not ctx.sessions and bool(ctx._environment_acquisitions)
+        lingering: tuple[asyncio.Future[Any], ...] = ()
+        cleanup_task = asyncio.create_task(
+            _quiesce_and_finalize_workflow_context(ctx, timeout=cleanup_timeout)
+        )
+        try:
+            cleanup_result, cleanup_cancellation = await _await_owned_with_cancellation(cleanup_task)
+            cleanup_succeeded = cleanup_result.succeeded
+            lingering = cleanup_result.lingering
+            cleanup_failure = cleanup_result.failure
+            cancellation = cancellation or cleanup_cancellation
+        except BaseException as exc:
+            cleanup_failure = exc
+
+        environment_cleanup_owner = None
+        if cleanup_environment:
+            environment_cleanup_owner = _defer_owned_environment_cleanup(env, lingering, timeout=cleanup_timeout)
+        startup_cleanup_deferred = startup_pending and bool(lingering)
+        tracer_failure = _close_tracer_capture(tracer) if owns_tracer else None
+        tracer_write_error, tracer_dropped_steps, inspection_failure = _inspect_tracer(tracer)
+        tracer_failure = _merge_failure(
+            tracer_failure,
+            inspection_failure or _sticky_tracer_failure(
+                tracer_write_error, tracer_dropped_steps, error_number=getattr(tracer, "write_error_errno", None),
+            ),
+            note_prefix="workflow trace also failed",
+        )
+
+        if stop_reason == "budget_exceeded":
+            result["tokens_spent"] = ctx.budget.spent()
+        output_format_failed = False
+        if (
+            format_output is not None and workflow_failure is None and cancellation is None
+            and cleanup_failure is None and cleanup_succeeded and tracer_failure is None
+        ):
+            try:
+                result = format_output(result)
+            except Exception as exc:
+                workflow_failure = exc
+                output_format_failed = True
     finally:
         ctx._workflow_imports = None
         imports.close()
-
-    environment_cleanup_owner = None
-    if cleanup_environment:
-        environment_cleanup_owner = _defer_owned_environment_cleanup(env, lingering, timeout=cleanup_timeout)
-    startup_cleanup_deferred = startup_pending and bool(lingering)
-    tracer_failure = _close_tracer_capture(tracer) if owns_tracer else None
-    tracer_write_error, tracer_dropped_steps, inspection_failure = _inspect_tracer(tracer)
-    tracer_failure = _merge_failure(
-        tracer_failure,
-        inspection_failure or _sticky_tracer_failure(
-            tracer_write_error, tracer_dropped_steps, error_number=getattr(tracer, "write_error_errno", None),
-        ),
-        note_prefix="workflow trace also failed",
-    )
-
-    if stop_reason == "budget_exceeded":
-        result["tokens_spent"] = ctx.budget.spent()
-    output_format_failed = False
-    if (
-        format_output is not None and workflow_failure is None and cancellation is None
-        and cleanup_failure is None and cleanup_succeeded and tracer_failure is None
-    ):
-        try:
-            result = format_output(result)
-        except Exception as exc:
-            workflow_failure = exc
-            output_format_failed = True
 
     timed_out = deadline_expired is not None and deadline_expired.is_set()
     if cancellation is not None or (timed_out and workflow_failure is None):

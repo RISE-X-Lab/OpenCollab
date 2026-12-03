@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from types import SimpleNamespace
 from typing import Any
 
@@ -276,6 +277,41 @@ def test_workflow_run_reports_nonfinite_output(tmp_path, monkeypatch, save):
         assert manifest["status"] == "failed"
         assert manifest["reason"] == "output_format_failed"
         assert manifest["evidence_complete"] is True
+
+
+@pytest.mark.parametrize("save", [False, True], ids=["no-save", "save"])
+def test_workflow_formatting_can_load_sibling_module(tmp_path, monkeypatch, save):
+    workflows = tmp_path / "workflows"
+    workflows.mkdir()
+    (workflows / "_format.py").write_text(
+        'def inventory_summary():\n    return "Inventory has 42 items."\n', encoding="utf-8",
+    )
+    (workflows / "inventory.py").write_text(
+        "from opencollab import workflow\n\n"
+        "class InventoryReport:\n"
+        "    def __str__(self):\n"
+        "        from ._format import inventory_summary\n"
+        "        return inventory_summary()\n\n"
+        "@workflow\n"
+        "async def inventory(ctx, args):\n"
+        '    return {"summary": InventoryReport()}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENCOLLAB_WORKFLOWS_DIR", "workflows")
+    before = {name for name in sys.modules if name.startswith("_opencollab_workflow_")}
+
+    result = runner.invoke(workflow_cli.app, [
+        "run", "inventory", "--workspace", str(tmp_path), "--provider", "openai",
+        "--api-key", tmp_path.name, "--save" if save else "--no-save", "--no-trace",
+    ])
+
+    assert result.exit_code == 0, (result.stdout, result.exception)
+    assert json.loads(_last_json_block(result.stdout)) == {"summary": "Inventory has 42 items."}
+    assert {name for name in sys.modules if name.startswith("_opencollab_workflow_")} == before
+    if save:
+        manifest, = (tmp_path / ".opencollab/sessions").glob("*/workflow.json")
+        assert json.loads(manifest.read_text())["status"] == "completed"
+
 
 def test_workflow_run_saves_deep_json_inputs(tmp_path):
     workflows = tmp_path / "workflows"
