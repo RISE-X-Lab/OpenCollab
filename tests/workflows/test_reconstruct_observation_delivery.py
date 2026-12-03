@@ -71,6 +71,56 @@ async def execute(candidate, samples, workspace, *, as_module=False):
     return json.loads(stdout)
 
 
+@pytest.mark.parametrize("stage_workspace", [True, False], ids=["staged", "managed"])
+async def test_reconstruct_delivers_after_evaluator_creates_read_only_cache(tmp_path, stage_workspace):
+    workspace = make_repo(tmp_path / "workspace")
+    shared = tmp_path / "shared-cache"
+    shared.mkdir()
+    shared_file = shared / "summary.txt"
+    shared_file.write_text("caller cache\n", encoding="utf-8")
+    shared.chmod(0o500)
+    evaluated = []
+    private_caches = []
+
+    async def evaluate(candidate, inputs):
+        outputs = await execute(candidate, inputs, workspace)
+        evaluated.append(outputs)
+        cache = candidate.parent / "inventory-test-cache"
+        cache.mkdir()
+        (cache / "summary.txt").write_text("evaluation cache\n", encoding="utf-8")
+        (cache / "shared").symlink_to(shared, target_is_directory=True)
+        private_caches.append(cache.resolve())
+        cache.chmod(0o500)
+        return [{"ok": True, "output": output} for output in outputs]
+
+    task = ReconstructionTask(
+        input_type="list of integers", input_constraints="Sum the integers.", function_name="solve",
+        workspace=workspace, oracle=sum, evaluate=evaluate, random_inputs=lambda *_: [[1, 2], [4, 5]],
+        tools=builtin_tools("file_write"), stage_workspace=stage_workspace,
+    )
+    try:
+        result = await OpenCollab(workspace, model="scripted-local-model").workflow(
+            "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
+            llm=Model(), budget=60_000, limit_mode="explicit", trace=False,
+        )
+        assert result.ok, result.error
+        assert evaluated == [[3, 9], [3, 9]]
+        assert result.output["final_program"] == "iter_001.py"
+        archive = workspace / ".oc_candidates" / result.output["final_program"]
+        assert set(archive.parent.iterdir()) == {archive}
+        assert archive.read_text(encoding="utf-8") == SOURCE
+        assert await execute(workspace / "candidate.py", [[7, 11]], workspace) == [18]
+        assert not any(cache.exists() for cache in private_caches)
+        assert not list(workspace.glob("_oc_evaluate_*"))
+        assert stat.S_IMODE(shared.stat().st_mode) == 0o500
+        assert shared_file.read_text(encoding="utf-8") == "caller cache\n"
+    finally:
+        for cache in private_caches:
+            if cache.exists():
+                cache.chmod(0o700)
+        shared.chmod(0o700)
+
+
 @pytest.mark.parametrize("consumer", ["none", "evaluator", "observer"])
 async def test_reconstruct_callbacks_cannot_rewrite_observed_examples(tmp_path: Path, consumer: str) -> None:
     workspace = tmp_path / "workspace"

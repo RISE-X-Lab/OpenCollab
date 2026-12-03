@@ -256,7 +256,17 @@ def _remove_candidate_file(path: Path, kind: str, error: BaseException | None = 
 
 def _remove_evaluation_directory(path: Path, error: BaseException | None) -> bool:
     try:
-        shutil.rmtree(path)
+        try:
+            shutil.rmtree(path)
+        except PermissionError:
+            # Evaluators can leave read-only directories in the private stage.
+            # Directory descriptors keep permissions on linked dependencies intact.
+            for _, _, _, descriptor in os.fwalk(path, follow_symlinks=False):
+                info = os.fstat(descriptor)
+                mode = stat.S_IMODE(info.st_mode)
+                if info.st_uid == os.getuid() and mode & stat.S_IRWXU != stat.S_IRWXU:
+                    os.fchmod(descriptor, mode | stat.S_IRWXU)
+            shutil.rmtree(path)
     except OSError as cleanup_error:
         if error is None:
             raise
