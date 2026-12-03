@@ -147,6 +147,7 @@ async def test_controlled_role_keeps_accepted_report_during_cleanup(tmp_path, mo
     answer = "The inventory contains 42 items."
     accepted = asyncio.Event()
     observer_done = asyncio.Event()
+    release_observer = asyncio.Event()
     requests = []
     build = runtime_session.build_session
 
@@ -160,7 +161,8 @@ async def test_controlled_role_keeps_accepted_report_during_cleanup(tmp_path, mo
             try:
                 await asyncio.Future()
             except asyncio.CancelledError:
-                await asyncio.sleep(0.45 if scene == "slow-cleanup" else 0.02)
+                if scene == "slow-cleanup":
+                    await release_observer.wait()
                 observer_done.set()
 
         session.event_bus.subscribe(observe)
@@ -182,14 +184,22 @@ async def test_controlled_role_keeps_accepted_report_during_cleanup(tmp_path, mo
     install_sdk_transport(monkeypatch, "openai", respond)
 
     async def flow(ctx, _args):
-        result = await ctx.agent_run("Count inventory.", label="report", tools=[], timeout=0.8, cleanup_timeout=0.15)
         slow = scene == "slow-cleanup"
-        assert result.output == (None if scene == "late-answer" else answer)
-        assert result.tokens == 7 and result.cleanup_complete is not slow and result.workspace_ready is not slow
-        assert result.status == ("failed" if slow else "stopped")
-        assert result.reason == ("cleanup incomplete" if slow else "timeout")
-        if slow:
-            assert not observer_done.is_set()
+        try:
+            result = await ctx.agent_run(
+                "Count inventory.", label="report", tools=[], timeout=0.8,
+                cleanup_timeout=0.15 if slow else 2,
+            )
+            assert result.output == (None if scene == "late-answer" else answer)
+            assert result.tokens == 7
+            assert result.cleanup_complete is (not slow)
+            assert result.workspace_ready is (not slow)
+            assert result.status == ("failed" if slow else "stopped")
+            assert result.reason == ("cleanup incomplete" if slow else "timeout")
+            if slow:
+                assert not observer_done.is_set()
+        finally:
+            release_observer.set()
         await ctx.wait_for_pending_cleanup()
         return result
 
