@@ -768,6 +768,7 @@ async def test_duo_delivers_current_verified_a_when_budget_refuses_b(
     pytest.param(((1, "test_public.py", -1), (12, "test_public.py", 0)), True, None, id="retry-passed"),
     pytest.param(((12, "test_public.py", 0), (1, "test_public.py", -1)), False, None, id="latest-timeout"),
     pytest.param(((1, "test_other.py", -1), (12, "test_public.py", 0)), False, None, id="unrelated-timeout"),
+    pytest.param(((12, "test_skipped.py", 0), (12, "test_public.py", 0)), False, None, id="all-skipped"),
     pytest.param(((12, "test_other.py", 1), (12, "test_public.py", 0)), False, None, id="confirmed-failure"),
     pytest.param(((12, "test_public.py", 1), (12, "test_public.py", 0)), False, "clipped", id="clipped-failure"),
     pytest.param(
@@ -822,8 +823,12 @@ async def test_duo_budget_fallback_after_a_public_test_retry(tmp_path, monkeypat
         )
     (repo / "test_public.py").write_text(test_source, encoding="utf-8")
     (repo / "test_other.py").write_text(test_source.replace("== 3", "== 4"), encoding="utf-8")
+    (repo / "test_skipped.py").write_text(
+        "import pytest\n\ndef test_export():\n    pytest.skip('Export is unavailable in this build')\n",
+        encoding="utf-8",
+    )
     _git(repo, "add", ".")
-    _git(repo, "commit", "-qm", "Add two public checks")
+    _git(repo, "commit", "-qm", "Add public checks")
     worktrees = _git(repo, "worktree", "list", "--porcelain")
     command = [sys.executable, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider"]
     if reported_failure is not None:
@@ -869,6 +874,8 @@ async def test_duo_budget_fallback_after_a_public_test_retry(tmp_path, monkeypat
     expected_exit = [status for _, _, status in attempts]
     assert [text.splitlines()[0] for text in checks] == [f"Exit code: {status}" for status in expected_exit]
     assert any("1 passed" in text for text in checks)
+    if attempts[0][1] == "test_skipped.py":
+        assert "1 skipped" in checks[0]
     if 1 in expected_exit:
         assert any("1 failed" in text for text in checks)
     if reported_failure == "timeout":

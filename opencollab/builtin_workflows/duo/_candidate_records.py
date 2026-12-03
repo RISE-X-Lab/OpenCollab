@@ -56,9 +56,9 @@ def _record_state(record: dict[str, Any]) -> str | None:
         return None
     if record.get("timed_out") is True or record.get("failure_unconfirmed") is True:
         return "incomplete"
-    if exit_code == 0 and record.get("verified") is True:
-        return "green"
-    if exit_code != 0 and record.get("verified") is False:
+    if exit_code == 0:
+        return "green" if record.get("verified") is True else "incomplete"
+    if record.get("verified") is False:
         return "red"
     return None
 
