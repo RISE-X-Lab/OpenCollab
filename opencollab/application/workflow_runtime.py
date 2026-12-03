@@ -277,12 +277,12 @@ class WorkflowRuntimeMixin:
                 lease.pending_tasks.append(task)
             raise
 
-    @staticmethod
-    def _timeout_deadline(timeout: float | None) -> float | None:
-        timeout_seconds = WorkflowRuntimeMixin._normalize_timeout(timeout)
+    def _timeout_deadline(self, timeout: float | None) -> float | None:
+        timeout_seconds = self._normalize_timeout(timeout)
         if timeout_seconds is None:
-            return None
-        return time.monotonic() + timeout_seconds
+            return self._deadline_monotonic
+        deadline = time.monotonic() + timeout_seconds
+        return deadline if self._deadline_monotonic is None else min(deadline, self._deadline_monotonic)
 
     @staticmethod
     def _remaining_timeout(deadline: float | None) -> float | None:

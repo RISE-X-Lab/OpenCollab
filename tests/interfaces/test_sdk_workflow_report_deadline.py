@@ -3,15 +3,77 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 
 import pytest
 
 from opencollab import OpenCollab
+from opencollab.application.run_control import BudgetDecision, RunControl
 from opencollab.application.session import Session
 from opencollab.bootstrap import _workflow_runtime_session as runtime_session
 from opencollab.tools import builtin_tools
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 from tests.support.worktree_delivery_support import make_repo
+
+
+@pytest.mark.parametrize("case", ["role-budget", "workflow-budget", "usage", "terminal"])
+async def test_workflow_role_observes_wall_deadline_without_artifacts(tmp_path, monkeypatch, case):
+    answer = "The recorded inventory is 42."
+    calls, callbacks, stages = [], [], []
+    ledger = tmp_path / "usage.jsonl"
+
+    def respond(request):
+        calls.append(request.url.path)
+        return completion_http_response(request, text=answer, output_tokens=5)
+
+    def decide(snapshot):
+        if snapshot.reason == "precheck":
+            callbacks.append("budget")
+            time.sleep(0.9)
+        return BudgetDecision(soft_budget_tokens=snapshot.soft_budget_tokens)
+
+    def observe(event):
+        if event.type == ("session_stopped" if case == "terminal" else "usage"):
+            callbacks.append(event.type)
+            time.sleep(0.9)
+
+    async def flow(ctx, _inputs):
+        control = RunControl(decide_budget=decide) if case.endswith("-budget") else RunControl(on_event=observe)
+        stage = await ctx.agent_run(
+            "Record the inventory.", tools=[], budget=12_000,
+            timeout=2 if case == "workflow-budget" else 0.7, run_control=control,
+        )
+        stages.append(stage)
+        return stage.output
+
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(ledger))
+    install_sdk_transport(monkeypatch, "openai", respond)
+    app = OpenCollab(
+        tmp_path, provider="openai", model="gpt-4o", api_key=__name__,
+        base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+    result = await app.workflow(
+        flow, budget=20_000, trace=False, timeout=0.7 if case == "workflow-budget" else 4,
+    )
+
+    if case == "workflow-budget":
+        assert (result.status, result.reason, result.output, result.tokens) == ("stopped", "timeout", None, 0)
+    else:
+        stage, = stages
+        assert (stage.status, stage.reason) == ("stopped", "timeout")
+        assert stage.cleanup_complete and stage.workspace_ready
+        assert result.ok
+        assert stage.output == result.output == (answer if case == "terminal" else None)
+        assert stage.tokens == result.tokens == (0 if case == "role-budget" else 7)
+    if case.endswith("-budget"):
+        assert callbacks == ["budget"]
+        assert calls == [] and not ledger.exists()
+    else:
+        assert callbacks == ["session_stopped" if case == "terminal" else "usage"]
+        assert calls == ["/v1/chat/completions"]
+        row, = [json.loads(line) for line in ledger.read_text().splitlines()]
+        assert (row["status"], row["usage"]["total_tokens"]) == ("success", 7)
 
 
 @pytest.mark.parametrize(("entry", "scene"), [

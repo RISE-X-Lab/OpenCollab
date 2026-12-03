@@ -735,14 +735,21 @@ class WorkflowContext(
         cancel_event: asyncio.Event | None = None,
     ) -> str:
         """Add one user turn and run it within a shared absolute deadline."""
+        runner = getattr(session, "runner", None)
+        if hasattr(runner, "default_deadline_monotonic"):
+            runner.default_deadline_monotonic = deadline
         add_timeout = self._remaining_timeout(deadline)
         await self._run_with_timeout(
             session.add_user_message(prompt),
             add_timeout,
         )
+
+        async def run_turn() -> tuple[str, float]:
+            output = await (session.run_loop() if cancel_event is None else session.run_loop(cancel_event))
+            return output, time.monotonic()
+
         run_timeout = self._remaining_timeout(deadline)
-        run_loop = session.run_loop() if cancel_event is None else session.run_loop(cancel_event)
-        output = await self._run_with_timeout(run_loop, run_timeout)
+        output, finished_at = await self._run_with_timeout(run_turn(), run_timeout)
         if self._agent_output_filtered(session):
             role = str(label or "agent")[:240]
             self._agent_failures.append({
@@ -752,6 +759,8 @@ class WorkflowContext(
                 "provider_error_type": "content_filter",
             })
             self._trace_step("workflow_log", {"message": f"agent stopped ({role}): {_FILTERED_OUTPUT_REASON}"})
+        if deadline is not None and finished_at >= deadline:
+            raise CallerTimeoutError
         return output
 
     def _internal_commit_deadline(self) -> float:
