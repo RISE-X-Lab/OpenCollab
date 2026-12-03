@@ -12,7 +12,8 @@ from tests.support.provider_sdk_http import completion_http_response, http_respo
 from tests.workflows.test_workflow_candidate_workspace import _git, _repository
 
 
-async def test_cancelled_candidate_traces_late_provider_usage(tmp_path, monkeypatch):
+@pytest.mark.parametrize("deferred_cleanup", [False, True], ids=["active", "deferred"])
+async def test_cancelled_candidate_traces_late_provider_usage(tmp_path, monkeypatch, deferred_cleanup):
     repo = _repository(tmp_path)
     worktrees = _git(repo, "worktree", "list", "--porcelain")
     artifacts = tmp_path / "artifacts"
@@ -62,6 +63,11 @@ async def test_cancelled_candidate_traces_late_provider_usage(tmp_path, monkeypa
             await asyncio.wait_for(cancelled.wait(), 5)
             assert not candidate.done()
             assert not sibling_started.is_set()
+            if deferred_cleanup:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(candidate), 5)
+                assert ctx.tokens_remaining() == 0
+                assert not sibling_started.is_set()
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await candidate
@@ -77,7 +83,10 @@ async def test_cancelled_candidate_traces_late_provider_usage(tmp_path, monkeypa
         model="gpt-4o", api_key=tmp_path.name, base_url="https://offline.invalid/v1", max_retries=0,
     ) as llm:
         result = await OpenCollab(repo, model="gpt-4o", config={"max_output_tokens": 128}).workflow(
-            flow, llm=llm, artifacts=artifacts, trace=True, budget=20000, concurrency=1,
+            flow, llm=llm, artifacts=artifacts, trace=True,
+            budget=10_000 if deferred_cleanup else 20_000,
+            concurrency=2 if deferred_cleanup else 1,
+            cleanup_timeout=0.25 if deferred_cleanup else None,
             timeout=25, limit_mode="explicit",
         )
 

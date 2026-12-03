@@ -612,6 +612,9 @@ class WorkflowCandidatesMixin:
                             errors: list[BaseException] = []
                             try:
                                 await child.wait_for_pending_cleanup()
+                                await _wait_for_candidate_cleanup(budget_lease)
+                                # Closers still own the workspace and imports after execution settles.
+                                self.budget.release(budget_lease)
                                 sessions = child.sessions
                                 closed = await close_session_resources(sessions, timeout=None, errors=errors)
                                 await child.wait_for_pending_cleanup()

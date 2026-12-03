@@ -11,6 +11,7 @@ from opencollab import OpenCollab, RunError
 from opencollab.bootstrap import container
 from opencollab.tools import builtin_tools
 from tests.interfaces.test_sdk_candidate_runtime_artifacts import EditingModel
+from tests.support.provider_sdk_http import completion_http_response, install_sdk_transport
 from tests.workflows.test_workflow_candidate_workspace import _git, _repository
 
 
@@ -20,6 +21,70 @@ async def _wait_for_worktree_release(checkout):
             await asyncio.sleep(0.01)
 
     await asyncio.wait_for(released(), 5)
+
+
+async def test_candidate_workflow_returns_unused_budget_while_runtime_closes(tmp_path, monkeypatch):
+    repo = _repository(tmp_path)
+    worktrees = _git(repo, "worktree", "list", "--porcelain")
+    artifacts = tmp_path / "artifacts"
+    usage_log = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage_log))
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    close_started, release_close = asyncio.Event(), asyncio.Event()
+    requests, closed, checkouts = [], [], []
+
+    def respond(request):
+        prompt = json.loads(request.content)["messages"][-1]["content"]
+        requests.append(prompt)
+        return completion_http_response(request, text=prompt, output_tokens=5)
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+
+    async def count_inventory(child, _inputs):
+        answer = await child.agent("Inventory counted.", tools=[], budget=10_000)
+        session, = child.sessions
+        checkouts.append(Path(session.env.workspace))
+
+        async def close_inventory():
+            close_started.set()
+            await release_close.wait()
+            closed.append(await session.env.read_file("source.py"))
+
+        session.own_runtime(close_inventory)
+        return answer
+
+    async def flow(ctx, inputs):
+        try:
+            candidate = await ctx.candidate_workflow(count_inventory, inputs, label="inventory", budget=30_000)
+            assert candidate.output == "Inventory counted."
+            assert close_started.is_set()
+            balance = ctx.tokens_remaining()
+            answer = await ctx.agent("Inventory published.", label="publish", tools=[], budget=10_000)
+            assert checkouts[0].is_dir() and not closed
+            return {"balance": balance, "answer": answer}
+        finally:
+            release_close.set()
+
+    result = await OpenCollab(
+        repo, model="gpt-4o", provider="openai", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    ).workflow(flow, artifacts=artifacts, budget=30_000, timeout=15, cleanup_timeout=0.25,
+               trace=False, limit_mode="explicit")
+
+    assert result.ok and result.output == {"balance": 29_993, "answer": "Inventory published."}
+    assert result.metrics["execution_quiesced"] is True
+    assert requests == ["Inventory counted.", "Inventory published."]
+    assert closed == ["value = 1\n"]
+    checkout, = checkouts
+    assert not checkout.exists()
+    assert _git(repo, "worktree", "list", "--porcelain") == worktrees
+    manifest = json.loads((artifacts / "workflow.json").read_text())
+    assert manifest["evidence_complete"] is True
+    assert result.tokens == manifest["tokens_spent"] == 14
+    usage = [json.loads(line)["usage"]["total_tokens"] for line in usage_log.read_text().splitlines()]
+    assert usage == [7, 7]
 
 
 @pytest.mark.parametrize("close_outcome", ["complete", "failure", "deadline"])
