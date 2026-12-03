@@ -117,6 +117,9 @@ def test_completed_hidden_reasoning_remains_empty_output():
     pytest.param(None, None, False, "truncated", id="tool-truncated"),
     pytest.param(None, None, True, "budget", id="tool-budget"),
     pytest.param(None, None, False, "cancel", id="tool-cancel"),
+    pytest.param("The report is ready.", "final_answer", False, "truncated", id="tool-truncated-with-answer"),
+    pytest.param("The report is ready.", "final_answer", True, "budget", id="tool-budget-with-answer"),
+    pytest.param("The report is ready.", "final_answer", False, "cancel", id="tool-cancel-with-answer"),
 ])
 async def test_resuming_a_stopped_response_preserves_emitted_text(
     tmp_path, monkeypatch, local_environment_factory, model, streamed, final_text, final_phase, budget_stop, tool_stop,
@@ -189,6 +192,9 @@ async def test_resuming_a_stopped_response_preserves_emitted_text(
     partial_phase = "commentary" if final_text is None else final_phase
     if partial_phase is not None:
         assistant["phase"] = partial_phase
+    assistant_history = [assistant]
+    if final_text is not None and (not budget_stop or tool_stop):
+        assistant_history.insert(0, {"role": "assistant", "content": commentary, "phase": "commentary"})
     initial_usage = over_budget_input + 30 if budget_stop else 150
     budget = over_budget_input * 3 // 4 if budget_stop else 1_000_000
     session = build_session(agent=agent, env=env, max_budget_tokens=budget)
@@ -222,8 +228,10 @@ async def test_resuming_a_stopped_response_preserves_emitted_text(
         reason = "interrupted by user"
     assert state["terminal_reason"] == reason
     assert state["used_tokens"] == initial_usage
-    saved_assistant, = [message for message in saved["messages"] if message["role"] == "assistant"]
-    assert {key: value for key, value in saved_assistant.items() if key != "timestamp"} == assistant
+    assert [
+        {key: value for key, value in message.items() if key != "timestamp"}
+        for message in saved["messages"] if message["role"] == "assistant"
+    ] == assistant_history
     resumed = load_session(str(checkpoint), agent, env=env)
     try:
         await resumed.add_user_message(followup)
@@ -238,7 +246,7 @@ async def test_resuming_a_stopped_response_preserves_emitted_text(
     assert first["max_output_tokens"] == later["max_output_tokens"] == 30
     assert later["input"] == [
         {"role": "user", "content": first_request},
-        assistant,
+        *assistant_history,
         {"role": "user", "content": followup},
     ]
     assert [json.loads(line)["usage"]["total_tokens"] for line in usage_log.read_text().splitlines()] == [
