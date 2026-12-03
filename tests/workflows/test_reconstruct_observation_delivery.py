@@ -221,6 +221,60 @@ if __name__ == "__main__":
     assert len(set(sidecars)) == 2 and all(not sidecar.exists() for sidecar in sidecars)
 
 
+@pytest.mark.parametrize("reference", ["relative", "absolute", "external"])
+async def test_reconstruct_uses_evaluation_configuration_through_file_links(tmp_path: Path, reference: str) -> None:
+    workspace = make_repo(tmp_path / "workspace")
+    settings = workspace / "rates.txt"
+    settings.write_text("2\n")
+    external = tmp_path / "external-rate.txt"
+    external.write_text("7\n")
+    link = workspace / "active-rate.txt"
+    target = {"relative": Path(settings.name), "absolute": settings, "external": external}[reference]
+    link.symlink_to(target)
+    git(workspace, "add", settings.name, link.name)
+    git(workspace, "-c", "commit.gpgsign=false", "commit", "-qm", "Add rate configuration")
+    program = '''import json
+import sys
+from pathlib import Path
+
+def solve(value):
+    return value * int(Path("active-rate.txt").read_text())
+
+if __name__ == "__main__":
+    print(json.dumps([solve(value) for value in json.loads(sys.argv[1])]))
+'''
+    observations = []
+    evaluations = []
+
+    async def evaluate(candidate, inputs):
+        staged = candidate.parent
+        (staged / settings.name).write_text("7\n")
+        values = await execute(candidate, inputs, staged)
+        observations.append(values)
+        evaluations.append(staged)
+        assert settings.read_text() == "2\n"
+        return [{"ok": True, "output": value} for value in values]
+
+    task = ReconstructionTask(
+        input_type="integer", input_constraints="Positive integers.", function_name="solve",
+        workspace=workspace, oracle=lambda value: value * 7, evaluate=evaluate,
+        random_inputs=lambda *_: [4, 6], tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(workspace, model="scripted-local-model").workflow(
+        "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
+        llm=Model(sources=[program]), budget=60_000, limit_mode="explicit", trace=False,
+    )
+    assert result.ok, result.reason
+    assert observations == [[28, 42], [28, 42]]
+    assert result.output["promotions"] == 1
+    assert result.output["final_score"] == result.output["events"][-1]["score"] == 0.997
+    assert len(set(evaluations)) == 2 and all(not stage.exists() for stage in evaluations)
+    assert (workspace / "candidate.py").read_text() == program
+    assert settings.read_text() == "2\n"
+    assert external.read_text() == "7\n"
+    assert link.readlink() == target
+
+
 @pytest.mark.parametrize("absolute", [False, True], ids=["relative-directory", "absolute-directory"])
 @pytest.mark.parametrize("fallback", [False, True], ids=["projected-layout", "without-module-alias"])
 def test_reconstruct_stages_one_archived_candidate_through_directory_aliases(

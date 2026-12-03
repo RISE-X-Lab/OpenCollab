@@ -127,7 +127,7 @@ Set `module_path = Path(candidate_file)` when the workspace root is the project'
 Python import root. The subprocess imports the staged file under its usual
 package name, so relative and absolute imports share the same package.
 
-Native staging redirects absolute directory links that target the checkout
+Native staging redirects absolute links that target files or directories in the checkout
 into the staged copy. Git reports changes to tracked links whose targets
 were rewritten. Use a private container at the original path when evaluation
 depends on the literal links or the original Git status. This preserves the

@@ -25,7 +25,7 @@ import subprocess
 import tokenize
 import uuid
 from collections.abc import AsyncIterator, Iterator
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -818,10 +818,12 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                 pointer = Path(pointer_text)
                 absolute = pointer.is_absolute()
                 if absolute or not preserve_relative_pointer(sibling, destination, pointer, is_directory):
-                    relative_target = (
-                        _relative_to_physical_workspace(physical_entry(sibling.resolve()), physical_root)
-                        if is_directory else None
-                    )
+                    relative_target = None
+                    if absolute or is_directory:
+                        with suppress(OSError, RuntimeError):
+                            relative_target = _relative_to_physical_workspace(
+                                physical_entry(sibling.resolve()), physical_root,
+                            )
                     if relative_target is not None:
                         project_target = staged_root / relative_target
                         pointer_text = os.path.relpath(project_target, destination.parent)
