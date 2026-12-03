@@ -100,11 +100,11 @@ class WorkflowBudget:
         return parent._recovery_room(allocation)
 
     def _collection_recovery_share(self, collection: _CollectionBudget, free: int) -> int:
-        # Reservations held by this collection already count toward its share.
-        reserved = sum(
-            lease.remaining() for lease in self._leases if collection.includes(lease.collection)
+        # The share is a total grant, including spend charged to its active leases.
+        grants = sum(
+            lease.reserved for lease in self._leases if collection.includes(lease.collection)
         )
-        balance = max(collection.entry_balance, free + int(reserved))
+        balance = max(collection.entry_balance, free + grants)
         if collection.parent is not None:
             balance = min(balance, self._collection_recovery_share(collection.parent, free))
         collection.recovered_share = max(collection.recovered_share, balance // collection.size)
