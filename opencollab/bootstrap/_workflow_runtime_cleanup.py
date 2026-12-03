@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from collections.abc import Iterable, Iterator
+import os
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 
@@ -18,8 +19,10 @@ from opencollab.application.workflow import WorkflowContext
 from opencollab.bootstrap._workflow_runtime_manifest import (
     _workflow_manifest_payload,
     _write_workflow_manifest,
+    _write_workflow_timeout_manifest,
 )
 from opencollab.bootstrap.agent_runtime import revoke_and_abort_environment, run_environment_hook
+from opencollab.bootstrap.session_factory import WORKFLOW_MANIFEST_FILENAME
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -323,6 +326,7 @@ def _persist_workflow_manifest(
     failure_type: str | None,
     evidence_complete: bool,
     run_id: str | None = None,
+    check_deadline: Callable[[], bool] | None = None,
 ) -> Exception | None:
     try:
         manifest = _workflow_manifest_payload(
@@ -354,6 +358,8 @@ def _persist_workflow_manifest(
             evidence_complete=evidence_complete,
             manifest=manifest,
         )
+        if check_deadline is not None and check_deadline():
+            _write_workflow_timeout_manifest(os.path.join(save_dir, WORKFLOW_MANIFEST_FILENAME), manifest)
     except Exception as exc:
         return exc
     return None

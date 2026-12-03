@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -112,6 +113,15 @@ def _save_workflow_manifest(path: str | os.PathLike[str], manifest: dict[str, An
     finally:
         _checkpoint_publication.reset(token)
 
+def _write_workflow_timeout_manifest(path: str | os.PathLike[str], published: dict[str, Any]) -> None:
+    stopped = {**published, "status": "stopped", "reason": "timeout", "failure_type": None}
+    try:
+        _save_workflow_manifest(path, stopped)
+    except Exception as failure:
+        if published.get("evidence_complete") is True:
+            _restore_incomplete_workflow_manifest(SessionStore(), os.fspath(path), published, failure)
+        raise
+
 def _settle_workflow_manifest(
     path: Path,
     manifest: dict[str, Any],
@@ -119,6 +129,7 @@ def _settle_workflow_manifest(
     cleanup_succeeded: bool,
     cleanup_failure_type: str | None,
     cleanup_status: Literal["failed", "stopped"] | None = None,
+    check_deadline: Callable[[], bool] | None = None,
 ) -> None:
     if not isinstance(manifest, dict):
         raise OSError("workflow manifest is not a JSON object")
@@ -133,6 +144,8 @@ def _settle_workflow_manifest(
         )
     manifest["evidence_complete"] = cleanup_succeeded
     _save_workflow_manifest(path, manifest)
+    if check_deadline is not None and check_deadline():
+        _write_workflow_timeout_manifest(path, manifest)
 
 def _write_workflow_manifest(
     save_dir: str,

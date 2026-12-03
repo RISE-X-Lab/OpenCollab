@@ -271,6 +271,16 @@ async def run_workflow(
         and cleanup_succeeded
         and tracer_failure is None
     )
+
+    def record_publication_timeout() -> bool:
+        if deadline_expired is None or deadline_monotonic is None or deadline_expired.is_set():
+            return False
+        # Synchronous publication can finish before the waiting timer runs.
+        if asyncio.get_running_loop().time() < deadline_monotonic:
+            return False
+        deadline_expired.set()
+        return True
+
     manifest_error = None
     if (
         requested_manifest
@@ -293,6 +303,10 @@ async def run_workflow(
             evidence_complete=(
                 pre_manifest_evidence_complete
                 and not defer_manifest_completion
+            ),
+            check_deadline=(
+                record_publication_timeout
+                if pre_manifest_evidence_complete and cancellation is None and workflow_failure is None else None
             ),
         )
 

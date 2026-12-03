@@ -212,7 +212,9 @@ async def run_workflow(
         remaining = max(0.0, deadline_monotonic - asyncio.get_running_loop().time())
         done, pending = await _wait_for_owner(owner, timeout=remaining)
         if not pending:
-            return owner.result()
+            finished_result = owner.result()
+            if not deadline_expired.is_set():
+                return finished_result
         deadline_expired.set()
         deadline_cancellation = asyncio.CancelledError(
             "workflow wall-clock deadline expired"

@@ -14,6 +14,7 @@ async def await_owned_operation(
     awaitable: Awaitable[T],
     *,
     propagate_cancellation: bool = False,
+    on_caller_cancellation: Callable[[], None] | None = None,
 ) -> T:
     """Keep a bounded owner alive through repeated caller cancellation."""
     owner = asyncio.ensure_future(awaitable)
@@ -27,6 +28,8 @@ async def await_owned_operation(
                 raise
             if cancellation is None:
                 cancellation = exc
+                if on_caller_cancellation is not None:
+                    on_caller_cancellation()
         except BaseException as exc:
             if cancellation is not None and propagate_cancellation:
                 add_exception_note(
