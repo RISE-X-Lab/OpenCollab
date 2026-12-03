@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import threading
 from pathlib import Path
@@ -204,3 +205,136 @@ async def test_team_delivers_accepted_child_after_deadline_during_save(tmp_path,
         await asyncio.gather(run, return_exceptions=True)
         if caller is not None:
             await caller.cleanup()
+
+
+@pytest.mark.parametrize(("outcome", "finish_reason"), [
+    ("ordinary", "length"),
+    ("timeout", "length"),
+    ("timeout", "content_filter"),
+    ("checkpoint-error", "length"),
+])
+async def test_team_deadline_preserves_terminal_child_reports(tmp_path, monkeypatch, outcome, finish_reason):
+    team = tmp_path / "team.yaml"
+    team.write_text(
+        "entry: lead\nroles:\n"
+        "  lead:\n    model: lead-test\n    prompt: Summarize the reports.\n    tools: [spawn_agent]\n"
+        "  healthy:\n    model: healthy-test\n    prompt: Validate the report.\n    tools: []\n"
+        "  reporter:\n    model: reporter-test\n    prompt: Count the rows.\n    tools: []\n"
+        "  pending:\n    model: pending-test\n    prompt: Verify the rest.\n    tools: []\n"
+        "topology:\n  lead: [healthy, reporter, pending]\n  healthy: []\n  reporter: []\n  pending: []\n",
+        encoding="utf-8",
+    )
+    usage_log = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage_log))
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    monkeypatch.delenv("OPENCOLLAB_WORKFLOWS_DIR", raising=False)
+    deadline = outcome != "ordinary"
+    terminal_save_started = threading.Event()
+    release_save = threading.Event()
+    pending_cancelled = asyncio.Event()
+    report = "The spreadsheet contains 42 inventory rows."
+    healthy_report = "The spreadsheet totals match."
+    requests = []
+    save = Session.save
+
+    def hold_terminal_save(session, path):
+        if (deadline and session.agent.name == "reporter" and session.phase.value == "stopped"
+                and not terminal_save_started.is_set()):
+            terminal_save_started.set()
+            assert release_save.wait(12)
+            if outcome == "checkpoint-error":
+                raise OSError(errno.ENOSPC, "reporter checkpoint is out of space")
+        return save(session, path)
+
+    async def respond(request):
+        body = json.loads(request.content)
+        model = body["model"]
+        requests.append(model)
+        if model == "healthy-test":
+            return completion_http_response(request, text=healthy_report)
+        if model == "reporter-test":
+            reply = completion_http_response(request, text=report).json()
+            reply["choices"][0]["finish_reason"] = finish_reason
+            return http_response(request, 200, json=reply)
+        if model == "pending-test":
+            if deadline:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    pending_cancelled.set()
+            return completion_http_response(request, text="The final row is complete.")
+        assert model == "lead-test"
+        replies = [row for row in body["messages"] if row["role"] == "tool"]
+        if replies:
+            assert [row["tool_call_id"] for row in replies] == ["healthy", "reporter", "pending"]
+            return completion_http_response(request, text="\n".join(row["content"] for row in replies))
+        reply = completion_http_response(request).json()
+        choice, = reply["choices"]
+        choice["finish_reason"] = "tool_calls"
+        choice["message"].update(content=None, tool_calls=[{
+            "id": role, "type": "function", "function": {
+                "name": "spawn_agent", "arguments": json.dumps({"role": role, "task": "Review the spreadsheet."}),
+            },
+        } for role in ("healthy", "reporter", "pending")])
+        return http_response(request, 200, json=reply)
+
+    monkeypatch.setattr(Session, "save", hold_terminal_save)
+    install_sdk_transport(monkeypatch, "openai", respond)
+    client = OpenCollab(
+        tmp_path, provider="openai", model="lead-test", api_key=tmp_path.name, base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+    artifacts = tmp_path / "artifacts"
+    run = asyncio.create_task(client.team(
+        "Summarize the reports.", config=team, artifacts=artifacts, trace=False, budget=100_000,
+        use_worktrees=False, timeout=1.5 if deadline else 8, cleanup_timeout=2,
+    ))
+    try:
+        if deadline:
+            assert await asyncio.to_thread(terminal_save_started.wait, 8)
+            await asyncio.wait_for(pending_cancelled.wait(), 8)
+            release_save.set()
+        result = await asyncio.wait_for(asyncio.shield(run), 8)
+    finally:
+        release_save.set()
+        if not run.done():
+            run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+
+    expected_tokens = 12 if deadline else 20
+    usage = [json.loads(line) for line in usage_log.read_text(encoding="utf-8").splitlines()]
+    assert result.tokens == expected_tokens == sum((row.get("usage") or {}).get("total_tokens", 0) for row in usage)
+    expected_requests = ["healthy-test", "lead-test", "pending-test", "reporter-test"]
+    if not deadline:
+        expected_requests.append("lead-test")
+    assert sorted(requests) == sorted(expected_requests)
+    manifest = json.loads((artifacts / "team.json").read_text(encoding="utf-8"))
+    assert {row["role"]: row["phase"] for row in manifest["agents"]} == {
+        "lead": "stopped" if deadline else "done",
+        "healthy": "done",
+        "reporter": "error" if outcome == "checkpoint-error" else "stopped",
+        "pending": "stopped" if deadline else "done",
+    }
+    saved = client.read_session_snapshot(next(artifacts.glob("agent_0_*.json")))
+    if deadline:
+        assert (result.status, result.reason, result.output) == ("stopped", "timeout", None)
+        assert saved["session_state"]["phase"] == "stopped"
+        healthy, reporter, pending = saved["session_state"]["pending_events"]
+        assert (healthy["status"], healthy["result"]) == ("done", healthy_report)
+        assert (reporter["status"], pending["status"]) == ("failed", "failed")
+        assert "scheduler cleanup cancelled delegated work" in pending["error"]
+        assert report in reporter["result"]
+        if outcome == "checkpoint-error":
+            assert "reporter checkpoint is out of space" in reporter["error"]
+            failure, = [row for row in result.agent_failures if row["label"] == "reporter"]
+            assert failure["exception_type"] == "OSError"
+        elif finish_reason == "content_filter":
+            assert "provider filtered the output" in reporter["error"]
+        else:
+            assert "output truncated" in reporter["error"]
+    else:
+        assert result.status == "completed"
+        assert healthy_report in result.output
+        assert report in result.output
+        assert any(row.get("tool_call_id") == "reporter" and report in row["content"] for row in saved["messages"])

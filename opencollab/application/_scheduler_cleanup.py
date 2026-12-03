@@ -9,6 +9,7 @@ import math
 from enum import Enum
 from typing import Any
 
+from opencollab.application._session_run_shared import _FILTERED_OUTPUT_REASON, _TRUNCATED_OUTPUT_REASON
 from opencollab.application.async_timeout import await_owned_operation, consume_task_result
 from opencollab.application.ports import RecoverableChangesPort
 from opencollab.application.session_lifecycle import close_session_resources
@@ -37,15 +38,19 @@ class SchedulerCleanupMixin:
         if self._shutting_down:
             return
         self._shutting_down = True
-        # A completed turn can own workspace changes even with no final text.
+        # A terminal reply can still own delivery and workspace changes.
         for aid, task in self._tasks.items():
             if aid == 0 or task.done():
                 continue
             scb = self.table.get(aid)
-            if (
-                scb is not None and scb.state.phase is SessionPhase.DONE
-                and scb.state.completed_turn_start_message_index is not None
-            ):
+            if scb is None:
+                continue
+            state = scb.state
+            completed = state.phase is SessionPhase.DONE and state.completed_turn_start_message_index is not None
+            provider_stopped = state.phase is SessionPhase.STOPPED and state.terminal_reason in {
+                _FILTERED_OUTPUT_REASON, _TRUNCATED_OUTPUT_REASON,
+            }
+            if completed or provider_stopped:
                 self._finishing_drivers[aid] = task
 
     def _discard_shutdown_result(self, aid: int) -> bool:
