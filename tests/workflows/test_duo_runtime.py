@@ -408,6 +408,7 @@ async def test_duo_named_sdk_executes_candidates_and_adopts_verified_patch(
     ("missing-plugin", 1, "failure_unconfirmed"),
     ("failed-assertion", 1, None),
     ("quiet-assertion", 1, None),
+    ("quiet-classic", 1, None),
     ("quiet-fail-fast", 1, None),
 ])
 async def test_duo_distinguishes_incomplete_public_test_runs_from_failures(
@@ -421,7 +422,7 @@ async def test_duo_distinguishes_incomplete_public_test_runs_from_failures(
             "def test_public():\n    sleep(1.25)\n    assert value() >= 2\n",
             encoding="utf-8",
         )
-    if outcome == "quiet-fail-fast":
+    if outcome in {"quiet-classic", "quiet-fail-fast"}:
         test_file = repo / "test_public.py"
         with test_file.open("a", encoding="utf-8") as tests:
             tests.write("\ndef test_second():\n    assert value() >= 2\n")
@@ -445,8 +446,11 @@ async def test_duo_distinguishes_incomplete_public_test_runs_from_failures(
     if outcome == "missing-plugin":
         setup["B"] = setup["A"]
         setup["A"] += " && touch local_pytest_plugin.py"
-    if outcome in {"quiet-assertion", "quiet-fail-fast"}:
-        setup["B"] = "printf '[pytest]\\naddopts = -q --no-summary\\n' > pytest.ini"
+    if outcome in {"quiet-assertion", "quiet-classic", "quiet-fail-fast"}:
+        config = "[pytest]\naddopts = -q --no-summary\n"
+        if outcome == "quiet-classic":
+            config += "console_output_style = classic\n"
+        setup["B"] = f"printf %s {shlex.quote(config)} > pytest.ini"
     judge = _ScriptedJudge(file_evidence=False)
     values = {"A": 2, "B": 3} if issue_field else {"A": 3, "B": 0}
 
@@ -479,7 +483,7 @@ async def test_duo_distinguishes_incomplete_public_test_runs_from_failures(
 
     assert result.ok, result.reason
     assert (repo / "source.py").read_text() == "def value():\n    return 3\n"
-    if outcome == "quiet-fail-fast":
+    if outcome in {"quiet-classic", "quiet-fail-fast"}:
         completed = subprocess.run(shlex.split(command), cwd=repo, capture_output=True, text=True)
         assert completed.returncode == 0, completed.stdout + completed.stderr
         assert "2 passed" in completed.stdout

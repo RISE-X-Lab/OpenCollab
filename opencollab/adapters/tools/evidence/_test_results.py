@@ -16,6 +16,7 @@ _PYTEST_STYLE_RE = re.compile(r"\x1b\[[0-9;:]*m")
 _PYTEST_CAPTURE_RE = re.compile(r"-{2,} Captured (?:stdout|stderr|log) (?:setup|call|teardown) -{2,}")
 _PYTEST_SHORT_REPORT_RE = re.compile(r"={2,} short test summary info ={2,}")
 _PYTEST_PROGRESS_RE = re.compile(r"([.FEsxX]+)\s+\[\s*(\d{1,3})%\]")
+_PYTEST_CLASSIC_FAILURE_RE = re.compile(r"[.sxX]*[FE][.FEsxX]*")
 _PYTEST_FAILURE_LIMIT_RE = re.compile(r"!{2,} stopping after [1-9]\d* failures !{2,}")
 
 # Count tokens pytest prints in its final summary line, e.g.
@@ -263,6 +264,9 @@ def _pytest_has_failure_report(output: str, returncode: int) -> bool:
         return True
     # Exit 1 distinguishes a fail-fast test run from a collection interrupt with the same banner.
     if returncode == 1 and any(_PYTEST_FAILURE_LIMIT_RE.fullmatch(line.strip()) for line in lines):
+        return True
+    # Quiet classic output can consist solely of pytest's progress markers.
+    if returncode == 1 and len(lines) == 1 and _PYTEST_CLASSIC_FAILURE_RE.fullmatch(lines[0].strip()):
         return True
     progress = [row.groups() for line in lines if (row := _PYTEST_PROGRESS_RE.fullmatch(line.strip()))]
     return bool(progress and progress[-1][1] == "100" and any("F" in marks or "E" in marks for marks, _ in progress))
