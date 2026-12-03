@@ -211,7 +211,7 @@ class BashEvidence:
         ))
         timed_out = getattr(result, "timed_out", False) is True
         failure_reported = (
-            pytest and not timed_out and result.returncode != 0
+            pytest and result.returncode != 0
             and _pytest_has_failure_report(output, result.returncode)
         )
         failure_unconfirmed = not timed_out and result.returncode != 0 and (
@@ -232,7 +232,7 @@ class BashEvidence:
                 "applicability": "current", "post_test_edits": [],
                 **({"timed_out": True} if timed_out else {}),
                 **({"failure_unconfirmed": True} if failure_unconfirmed else {}),
-                **({"failure_reported": True} if failure_unconfirmed and failure_reported
+                **({"failure_reported": True} if (timed_out or failure_unconfirmed) and failure_reported
                    and spec.provable and result.returncode not in {126, 127} else {}),
             })
             if verified:

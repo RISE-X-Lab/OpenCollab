@@ -24,7 +24,7 @@ from opencollab.bootstrap import _workflow_runtime_session as workflow_session
 from opencollab.bootstrap.single2_prompt import SINGLE2_SYSTEM_PROMPT
 from opencollab.bootstrap.workflow_runtime import run_workflow
 from opencollab.builtin_workflows import duo
-from opencollab.builtin_workflows.duo import _dual_coder, _file_selection
+from opencollab.builtin_workflows.duo import _candidate_records, _dual_coder, _file_selection
 from opencollab.environments import DockerOptions, docker_isolation_provider
 from opencollab.sdk.result import RunError
 from tests.support.duo_sandbox_test_support import simulate_candidate_sandbox
@@ -764,13 +764,17 @@ async def test_duo_delivers_current_verified_a_when_budget_refuses_b(
     )
 
 
-@pytest.mark.parametrize("attempts,adopts", [
-    pytest.param(((1, "test_public.py"), (12, "test_public.py")), True, id="retry-passed"),
-    pytest.param(((12, "test_public.py"), (1, "test_public.py")), False, id="latest-timeout"),
-    pytest.param(((1, "test_other.py"), (12, "test_public.py")), False, id="unrelated-timeout"),
-    pytest.param(((12, "test_other.py"), (12, "test_public.py")), False, id="confirmed-failure"),
+@pytest.mark.parametrize("attempts,adopts,reported_failure", [
+    pytest.param(((1, "test_public.py", -1), (12, "test_public.py", 0)), True, None, id="retry-passed"),
+    pytest.param(((12, "test_public.py", 0), (1, "test_public.py", -1)), False, None, id="latest-timeout"),
+    pytest.param(((1, "test_other.py", -1), (12, "test_public.py", 0)), False, None, id="unrelated-timeout"),
+    pytest.param(((12, "test_other.py", 1), (12, "test_public.py", 0)), False, None, id="confirmed-failure"),
+    pytest.param(((12, "test_public.py", 1), (12, "test_public.py", 0)), False, "clipped", id="clipped-failure"),
+    pytest.param(
+        ((5, "test_public.py", -1), (12, "test_public.py", 0)), False, "timeout", id="reported-before-timeout",
+    ),
 ])
-async def test_duo_budget_fallback_after_a_public_test_retry(tmp_path, monkeypatch, attempts, adopts):
+async def test_duo_budget_fallback_after_a_public_test_retry(tmp_path, monkeypatch, attempts, adopts, reported_failure):
     simulate_candidate_sandbox(monkeypatch)
     monkeypatch.delenv("OPENCOLLAB_UNBOUNDED_LIMITS", raising=False)
     monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
@@ -780,12 +784,52 @@ async def test_duo_budget_fallback_after_a_public_test_retry(tmp_path, monkeypat
         "import time\nfrom source import value\n\n"
         "def test_result():\n    time.sleep(1.4)\n    assert value() == 3\n"
     )
+    raw_records = []
+    if reported_failure is not None:
+        decide = _candidate_records._verified_for_budget_fallback
+
+        def capture(candidate):
+            raw_records.extend(candidate.test_records)
+            return decide(candidate)
+
+        monkeypatch.setattr(_candidate_records, "_verified_for_budget_fallback", capture)
+        diagnostics = (
+            "    if not ready: print('fixture diagnostics ' * 60000)\n"
+            if reported_failure == "clipped" else ""
+        )
+        test_source = (
+            "from pathlib import Path\nfrom source import value\n\n"
+            "def test_result():\n"
+            "    marker = Path('.dependency-warmed')\n"
+            "    ready = marker.exists()\n"
+            "    marker.touch()\n"
+            f"{diagnostics}"
+            "    assert ready, 'Dependency is still warming up.'\n"
+            "    assert value() == 3\n"
+        )
+        with (repo / ".gitignore").open("a", encoding="utf-8") as ignored:
+            ignored.write(".dependency-warmed\n")
+    if reported_failure == "timeout":
+        (repo / "conftest.py").write_text(
+            "import sys\nimport time\nfrom pathlib import Path\n"
+            "def pytest_configure(config):\n"
+            "    config._first_public_check = not Path('.dependency-warmed').exists()\n"
+            "def pytest_unconfigure(config):\n"
+            "    if config._first_public_check:\n"
+            "        sys.stdout.flush()\n"
+            "        time.sleep(8)\n",
+            encoding="utf-8",
+        )
     (repo / "test_public.py").write_text(test_source, encoding="utf-8")
     (repo / "test_other.py").write_text(test_source.replace("== 3", "== 4"), encoding="utf-8")
-    _git(repo, "add", "test_public.py", "test_other.py")
+    _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "Add two public checks")
     worktrees = _git(repo, "worktree", "list", "--porcelain")
     command = [sys.executable, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider"]
+    if reported_failure is not None:
+        command.append("-s")
+    if reported_failure == "timeout":
+        command.insert(1, "-u")
     calls = []
 
     class Model:
@@ -805,7 +849,7 @@ async def test_duo_budget_fallback_after_a_public_test_retry(tmp_path, monkeypat
                     "path": "source.py", "mode": "create", "content": "def value():\n    return 3\n",
                 }, step)
             else:
-                timeout, target = attempts[step - 1]
+                timeout, target, _ = attempts[step - 1]
                 response = _tool_response("bash", {
                     "command": shlex.join([*command, target]), "timeout": timeout,
                 }, step)
@@ -822,11 +866,13 @@ async def test_duo_budget_fallback_after_a_public_test_retry(tmp_path, monkeypat
     trace = [json.loads(line) for line in (artifacts / "orchestration.jsonl").read_text().splitlines()]
     checks = [row["payload"]["result"] for row in trace if row["type"] == "tool_exec"
               and row["payload"]["tool"] == "bash"]
-    expected_exit = [-1 if timeout == 1 else int(target == "test_other.py") for timeout, target in attempts]
+    expected_exit = [status for _, _, status in attempts]
     assert [text.splitlines()[0] for text in checks] == [f"Exit code: {status}" for status in expected_exit]
     assert any("1 passed" in text for text in checks)
     if 1 in expected_exit:
         assert any("1 failed" in text for text in checks)
+    if reported_failure == "timeout":
+        assert "1 failed" in checks[0]
     manifest = json.loads((artifacts / "workflow.json").read_text())
     assert manifest["evidence_complete"] and manifest["tokens_spent"] == result.tokens == 20_000
     assert manifest["status"] == result.status == ("completed" if adopts else "stopped")
@@ -838,9 +884,18 @@ async def test_duo_budget_fallback_after_a_public_test_retry(tmp_path, monkeypat
         assert first["command"] == retried["command"]
     else:
         assert result.reason == "budget_exceeded"
+    if reported_failure is not None:
+        failed, passed = raw_records
+        qualifier = "failure_unconfirmed" if reported_failure == "clipped" else "timed_out"
+        assert failed[qualifier] and failed["failure_reported"]
+        assert failed["applicability"] == "current" and passed["verified"]
+        assert failed["command"] == passed["command"] and failed["workspace"] == passed["workspace"]
     assert _git(repo, "worktree", "list", "--porcelain") == worktrees
-    installed = subprocess.run([*command, "test_public.py"], cwd=repo, capture_output=True, text=True)
-    assert installed.returncode == (0 if adopts else 1), installed.stdout + installed.stderr
+    expected_value = 3 if adopts else 1
+    assert (repo / "source.py").read_text() == f"def value():\n    return {expected_value}\n"
+    if reported_failure is None:
+        installed = subprocess.run([*command, "test_public.py"], cwd=repo, capture_output=True, text=True)
+        assert installed.returncode == (0 if adopts else 1), installed.stdout + installed.stderr
 
 
 async def test_duo_can_start_b_after_a_budget_refusal_and_reservation_release(tmp_path, monkeypatch):

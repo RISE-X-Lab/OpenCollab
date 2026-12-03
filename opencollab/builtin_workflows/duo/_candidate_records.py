@@ -73,7 +73,7 @@ def _verified_for_budget_fallback(candidate: CandidateRun) -> bool:
         state = _record_state(_public_record(record))
         if state is None:
             continue
-        if state == "red":
+        if state == "red" or record.get("failure_reported") is True:
             return False
         key = (*_record_key(record), record.get("workspace"))
         if state == "green":
