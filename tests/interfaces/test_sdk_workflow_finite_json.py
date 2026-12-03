@@ -160,7 +160,8 @@ async def test_workflow_manifest_snapshots_args_before_execution(tmp_path, exter
 async def test_workflow_manifest_preserves_surrogate_escaped_filename(tmp_path):
     filename_bytes = b"measurement-\xff.json"
     filename = os.fsdecode(filename_bytes)
-    inputs = {"files": {filename: "测量"}, "selected": filename}
+    measurement = "\u6d4b\u91cf"
+    inputs = {"files": {filename: measurement}, "selected": filename}
     artifacts = tmp_path / "artifacts"
     receipt = tmp_path / "selected-filename"
 
@@ -170,10 +171,10 @@ async def test_workflow_manifest_preserves_surrogate_escaped_filename(tmp_path):
 
     result = await OpenCollab(tmp_path).workflow(flow, inputs, artifacts=artifacts, trace=True)
 
-    assert result.ok and result.output == "测量"
+    assert result.ok and result.output == measurement
     assert receipt.read_bytes() == filename_bytes
     raw_manifest = (artifacts / "workflow.json").read_text(encoding="utf-8")
-    assert "测量" in raw_manifest
+    assert measurement in raw_manifest
     manifest = json.loads(raw_manifest, parse_constant=_reject_constant)
     assert manifest["args"] == inputs
     assert os.fsencode(manifest["args"]["selected"]) == filename_bytes
