@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from opencollab.application._session_run_shared import _FILTERED_OUTPUT_REASON, _TRUNCATED_OUTPUT_REASON
 from opencollab.application.async_timeout import await_owned_operation, consume_task_result
 from opencollab.application.autosave import AutoSaveSubscriber, SaveOperation
+from opencollab.application.compaction_summary import _with_transcript_recovery_note
 from opencollab.application.event_bus import EventBus
 from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.ports import (
@@ -1070,19 +1071,21 @@ class Session:
                 self._loop_checkpoint_prefix = []
                 self._loop_checkpoint_step = -1
                 self._restore_auto_save_tracking(snapshot)
-                self._restore_history_summary_cache()
+                self._restore_history_summary_cache(source_path)
 
-    def _restore_history_summary_cache(self) -> None:
+    def _restore_history_summary_cache(self, source_path: str) -> None:
         summary = self.state.history_summary
         if summary is None:
             return
+        segment, body = summary
+        recovered = _with_transcript_recovery_note(body, self._auto_save_path or source_path)
         pending = [self.runner.shaper]
         while pending:
             shaper = pending.pop()
             if isinstance(shaper, ShaperPipeline):
                 pending.extend(shaper._shapers)
             elif isinstance(shaper, AutoCompactShaper) and shaper.summarizer is self._context_summarizer:
-                shaper._restore_summary(*summary)
+                shaper._restore_summary(segment, recovered)
 
     def _open_tool_call_ids(
         self,

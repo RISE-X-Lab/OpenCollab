@@ -2,20 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
 
 import pytest
 
 from opencollab import OpenCollab, RunControl
 from opencollab.adapters.env import LocalEnvironment
 from opencollab.adapters.llm.client import LLMClient
+from opencollab.application.compaction_prompt import transcript_recovery_note
 from opencollab.bootstrap import build_session, load_session
 from opencollab.domain.agent import Agent
 from tests.support.provider_sdk_http import http_response, install_sdk_transport
 
 
 @pytest.mark.parametrize("provider, model", [("openai", "gpt-4o"), ("anthropic", "claude-opus-5-5")])
-@pytest.mark.parametrize("entry", ["uninterrupted", "reopened", "historical"])
+@pytest.mark.parametrize("entry", ["uninterrupted", "same-path", "relocated", "historical"])
 async def test_paid_summary_survives_restart_and_a_new_user_turn(monkeypatch, tmp_path, provider, model, entry):
     usage_path = tmp_path / "usage.jsonl"
     monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage_path))
@@ -24,9 +24,15 @@ async def test_paid_summary_survives_restart_and_a_new_user_turn(monkeypatch, tm
     answer_started = asyncio.Event()
     release_answer = asyncio.Event()
     requests = []
+    answer_requests = []
+    source = tmp_path / "source.json"
+    target = tmp_path / "reopened.json" if entry == "relocated" else source
     first_question = "Which archive has the shipping records?"
     next_question = "Which reading room is open?"
-    note = "The shipping records are in the west annex. Reading room 3 is open."
+    note = (
+        "The shipping records are in the west annex. Reading room 3 is open. "
+        f"The sample's original label is {source}."
+    )
     system = "Help with the archive inventory."
     anthropic = provider == "anthropic"
 
@@ -38,7 +44,8 @@ async def test_paid_summary_survives_restart_and_a_new_user_turn(monkeypatch, tm
         if summary:
             text, input_tokens, output_tokens = f"<summary>{note}</summary>", 12_000, 18
         else:
-            assert "Summary:" in json.dumps(body["messages"]) and note in json.dumps(body["messages"])
+            answer_requests.append(json.dumps(body["messages"]))
+            assert "Summary:" in answer_requests[-1] and note in answer_requests[-1]
             if not answer_started.is_set():
                 answer_started.set()
                 await release_answer.wait()
@@ -61,8 +68,6 @@ async def test_paid_summary_survives_restart_and_a_new_user_turn(monkeypatch, tm
         return http_response(request, 200, json=payload)
 
     install_sdk_transport(monkeypatch, provider, peer)
-    source = tmp_path / "source.json"
-    target = tmp_path / "reopened.json"
     env = LocalEnvironment(str(tmp_path))
     agent = Agent(
         name="archive", provider=provider, model=model, system_prompt=system, max_tokens_per_step=512,
@@ -99,16 +104,25 @@ async def test_paid_summary_survives_restart_and_a_new_user_turn(monkeypatch, tm
                 assert saved["session_state"]["used_tokens"] == 12_018
                 refs = saved["session_state"]["history_summary"]["segment"]
                 assert refs and refs == list(range(1, len(refs) + 1))
+                assert saved["session_state"]["history_summary"]["summary"] == f"Summary:\n{note}"
                 assert saved["messages"][1]["content"].startswith(note)
                 assert all(not message.get("compacted") for message in saved["messages"])
-                if entry == "reopened":
-                    for path in (source, source.with_suffix(".json.journal")):
-                        if path.exists():
-                            shutil.copyfile(path, tmp_path / path.name.replace("source", "reopened"))
+                if entry in {"same-path", "relocated"}:
+                    source_files = [source, source.with_suffix(".json.journal")]
+                    captured = {path: path.read_bytes() for path in source_files if path.exists()}
                     running.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await running
                     await session.aclose()
+                    for original, reopened in zip(source_files, [target, target.with_suffix(".json.journal")]):
+                        if entry == "relocated":
+                            original.unlink(missing_ok=True)
+                        if original in captured:
+                            reopened.write_bytes(captured[original])
+                        else:
+                            reopened.unlink(missing_ok=True)
+                    if entry == "relocated":
+                        assert all(not path.exists() for path in source_files)
                     session = load_session(str(target), **options, auto_save_path=str(target))
                     assert session.used_tokens == 12_018
                     assert await session.run_loop() == "West annex."
@@ -130,6 +144,11 @@ async def test_paid_summary_survives_restart_and_a_new_user_turn(monkeypatch, tm
 
     assert sum(summary for summary, _ in requests) == 1
     assert next_question in requests[-1][1] and first_question not in requests[-1][1]
-    assert len(requests) == (4 if entry == "reopened" else 3)
+    assert len(requests) == (4 if entry in {"same-path", "relocated"} else 3)
+    archive_notes = [
+        [str(path) for path in dict.fromkeys((source, target)) if transcript_recovery_note(str(path)) in request]
+        for request in answer_requests
+    ]
+    assert archive_notes == [[str(source)], *([[str(target)]] * (len(answer_requests) - 1))]
     usage = [json.loads(line)["usage"]["total_tokens"] for line in usage_path.read_text().splitlines()]
     assert [tokens for tokens in usage if tokens] == [12_018, 204, 204]
