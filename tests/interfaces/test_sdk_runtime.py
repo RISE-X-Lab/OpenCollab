@@ -107,12 +107,25 @@ async def test_agent_uses_real_hardened_runtime_and_persists_evidence(
 async def test_agent_checkpoint_preserves_surrogate_escaped_filename(tmp_path: Path) -> None:
     artifacts = tmp_path / "agent-run"
     snapshot = artifacts / "agent.json"
+    journal = snapshot.with_suffix(".json.journal")
     filename = os.fsdecode(b"inventory-\xff.csv")
     prompt = f"Read {filename}."
     observed = []
 
+    async def wait_for_prompt_record():
+        while True:
+            try:
+                record = journal.read_bytes()
+            except FileNotFoundError:
+                pass
+            else:
+                if b"\\udcff" in record and record.endswith(b"\n"):
+                    return
+            await asyncio.sleep(0.005)
+
     class InventoryLLM(ReplyLLM):
         async def complete(self, messages, **kwargs):
+            await asyncio.wait_for(wait_for_prompt_record(), 5)
             before_reply = OpenCollab.read_session_snapshot(snapshot)
             recorded = [row["content"] for row in before_reply["messages"] if row["role"] == "user"]
             observed.append((recorded, before_reply["session_state"]["used_tokens"]))
