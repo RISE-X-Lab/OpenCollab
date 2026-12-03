@@ -16,6 +16,7 @@ import pytest
 from opencollab import OpenCollab, RunError, workflow
 from opencollab.adapters import _env_local, _env_vm
 from opencollab.adapters.llm.types import LLMResponse, Usage
+from opencollab.adapters.storage import SessionStore
 from opencollab.adapters.tools.bash import BashTool
 from opencollab.application.workflow import WorkflowBudgetExceeded
 from opencollab.bootstrap import (
@@ -104,28 +105,28 @@ async def test_agent_uses_real_hardened_runtime_and_persists_evidence(
     assert transcript["messages"][-1]["content"] == "finished"
 
 
-async def test_agent_checkpoint_preserves_surrogate_escaped_filename(tmp_path: Path) -> None:
+async def test_agent_checkpoint_preserves_surrogate_escaped_filename(tmp_path: Path, monkeypatch) -> None:
     artifacts = tmp_path / "agent-run"
     snapshot = artifacts / "agent.json"
-    journal = snapshot.with_suffix(".json.journal")
     filename = os.fsdecode(b"inventory-\xff.csv")
     prompt = f"Read {filename}."
     observed = []
+    prompt_saved = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    append = SessionStore.append_snapshot_delta
 
-    async def wait_for_prompt_record():
-        while True:
-            try:
-                record = journal.read_bytes()
-            except FileNotFoundError:
-                pass
-            else:
-                if b"\\udcff" in record and record.endswith(b"\n"):
-                    return
-            await asyncio.sleep(0.005)
+    def record_checkpoint(store, path, *, messages, **kwargs):
+        append(store, path, messages=messages, **kwargs)
+        if Path(path) == snapshot and any(
+            row["role"] == "user" and row["content"] == prompt for row in messages
+        ):
+            loop.call_soon_threadsafe(prompt_saved.set)
+
+    monkeypatch.setattr(SessionStore, "append_snapshot_delta", record_checkpoint)
 
     class InventoryLLM(ReplyLLM):
         async def complete(self, messages, **kwargs):
-            await asyncio.wait_for(wait_for_prompt_record(), 5)
+            await asyncio.wait_for(prompt_saved.wait(), 5)
             before_reply = OpenCollab.read_session_snapshot(snapshot)
             recorded = [row["content"] for row in before_reply["messages"] if row["role"] == "user"]
             observed.append((recorded, before_reply["session_state"]["used_tokens"]))
