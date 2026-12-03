@@ -94,9 +94,12 @@ def _retryable_without_work(result: object, changed_files: object) -> bool:
         return False
     if "retryable_without_work" in result:
         return result["retryable_without_work"] is True
+    if "output" not in result or result["output"] is not None:
+        return False
+    if result.get("status") == "stopped" and result.get("reason") == "timeout":
+        return result.get("steps") == 0 and result.get("tokens") == 0
     return (
         result.get("status") == "failed" and result.get("steps") == 1
-        and "output" in result and result["output"] is None
         and result.get("reason") in (
             "run failed: InternalServerError", "run failed: ResponsesTransientEventError",
             "run failed: RateLimitError", "run failed: ConflictError",

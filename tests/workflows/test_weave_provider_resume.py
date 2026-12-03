@@ -10,6 +10,7 @@ import sys
 import pytest
 
 from opencollab import OpenCollab
+from opencollab.application.session import Session
 from tests.runtime.test_responses_error_usage_http import _payload
 from tests.runtime.test_session_cancelled_dispatch_http import _tool_response
 from tests.support.provider_sdk_http import (
@@ -190,7 +191,7 @@ async def test_weave_resumes_only_generation_without_work(tmp_path, monkeypatch,
 
 @pytest.mark.parametrize("interruption", [
     "generation-deadline", "late-generation-response", "partial-generation-deadline",
-    "repair-deadline", "repair-http-timeout",
+    "repair-deadline", "repair-http-timeout", "legacy-zero-step-deadline",
 ])
 async def test_weave_resumes_after_the_solver_stops_before_first_response(tmp_path, monkeypatch, interruption):
     workspace = tmp_path / "workspace"
@@ -208,6 +209,7 @@ async def test_weave_resumes_after_the_solver_stops_before_first_response(tmp_pa
     repair_interrupted = interruption.startswith("repair-")
     late = interruption == "late-generation-response"
     partial = interruption == "partial-generation-deadline"
+    legacy = interruption == "legacy-zero-step-deadline"
     usage = tmp_path / "usage.jsonl"
     monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage))
     monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
@@ -269,7 +271,16 @@ async def test_weave_resumes_after_the_solver_stops_before_first_response(tmp_pa
         config["repair_timeout"] = 1.25
     else:
         config["agent_seconds"] = 1.75
-    first = await run(config)
+    add_user_message = Session.add_user_message
+
+    async def wait_after_adding_user_message(self, *args, **kwargs):
+        await add_user_message(self, *args, **kwargs)
+        await asyncio.Event().wait()
+
+    with monkeypatch.context() as first_turn:
+        if legacy:
+            first_turn.setattr(Session, "add_user_message", wait_after_adding_user_message)
+        first = await run(config)
     assert first.ok and first.metrics["cleanup_quiesced"] and not first.output["delivery_ok"]
     assert first.tokens == (4 if partial or late else 0)
     if repair_interrupted:
@@ -278,6 +289,12 @@ async def test_weave_resumes_after_the_solver_stops_before_first_response(tmp_pa
         assert repair["reason"] == (
             "run failed: APIStatusError" if interruption == "repair-http-timeout" else "timeout"
         )
+    elif legacy:
+        assert requests == []
+        group = first.output["state"]["groups"]["1"]
+        assert group["result"]["reason"] == "timeout" and group["result"]["steps"] == 0
+        group["status"] = "checked"
+        group["result"].pop("retryable_without_work", None)
     else:
         assert requests == ([(False, False, False), (False, False, True)] if partial else [(False, False, False)])
         assert first.output["groups"]["1"]["result"]["reason"] == "timeout"
