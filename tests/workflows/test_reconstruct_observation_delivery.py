@@ -221,7 +221,7 @@ if __name__ == "__main__":
     assert len(set(sidecars)) == 2 and all(not sidecar.exists() for sidecar in sidecars)
 
 
-@pytest.mark.parametrize("reference", ["relative", "absolute", "external"])
+@pytest.mark.parametrize("reference", ["relative", "absolute", "external", "literal"])
 async def test_reconstruct_uses_evaluation_configuration_through_file_links(tmp_path: Path, reference: str) -> None:
     workspace = make_repo(tmp_path / "workspace")
     settings = workspace / "rates.txt"
@@ -229,10 +229,12 @@ async def test_reconstruct_uses_evaluation_configuration_through_file_links(tmp_
     external = tmp_path / "external-rate.txt"
     external.write_text("7\n")
     link = workspace / "active-rate.txt"
-    target = {"relative": Path(settings.name), "absolute": settings, "external": external}[reference]
+    target = {"relative": Path(settings.name), "absolute": settings, "external": external,
+              "literal": settings}[reference]
     link.symlink_to(target)
     git(workspace, "add", settings.name, link.name)
     git(workspace, "-c", "commit.gpgsign=false", "commit", "-qm", "Add rate configuration")
+    git(workspace, "tag", "inventory-v1")
     program = '''import json
 import sys
 from pathlib import Path
@@ -248,24 +250,30 @@ if __name__ == "__main__":
 
     async def evaluate(candidate, inputs):
         staged = candidate.parent
-        (staged / settings.name).write_text("7\n")
+        if reference == "literal":
+            assert (staged / link.name).readlink() == settings
+            assert git(staged, "describe", "--tags", "--always", "--dirty").strip() == "inventory-v1"
+        else:
+            (staged / settings.name).write_text("7\n")
         values = await execute(candidate, inputs, staged)
         observations.append(values)
         evaluations.append(staged)
         assert settings.read_text() == "2\n"
         return [{"ok": True, "output": value} for value in values]
 
+    rate = 2 if reference == "literal" else 7
     task = ReconstructionTask(
         input_type="integer", input_constraints="Positive integers.", function_name="solve",
-        workspace=workspace, oracle=lambda value: value * 7, evaluate=evaluate,
+        workspace=workspace, oracle=lambda value: value * rate, evaluate=evaluate,
         random_inputs=lambda *_: [4, 6], tools=builtin_tools("file_write"),
+        relocate_absolute_file_links=reference != "literal",
     )
     result = await OpenCollab(workspace, model="scripted-local-model").workflow(
         "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
         llm=Model(sources=[program]), budget=60_000, limit_mode="explicit", trace=False,
     )
     assert result.ok, result.reason
-    assert observations == [[28, 42], [28, 42]]
+    assert observations == [[4 * rate, 6 * rate], [4 * rate, 6 * rate]]
     assert result.output["promotions"] == 1
     assert result.output["final_score"] == result.output["events"][-1]["score"] == 0.997
     assert len(set(evaluations)) == 2 and all(not stage.exists() for stage in evaluations)

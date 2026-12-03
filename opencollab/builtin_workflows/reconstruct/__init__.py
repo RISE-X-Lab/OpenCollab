@@ -145,6 +145,8 @@ class ReconstructionTask:
     Set ``stage_workspace=False`` when the evaluator prepares its own workspace.
     In that mode it receives a detached copy with the candidate filename and mode.
     Execute the copy in the agent's environment, never in the harness process.
+    Set ``relocate_absolute_file_links=True`` when a native evaluator edits a
+    staged file that the candidate reads through an absolute link.
     ``tools`` are handed to every coding session.
     ``random_inputs(k, exclude)`` draws fresh inputs from a source
     independent of the agent (the benchmark's generator); it is required
@@ -170,6 +172,7 @@ class ReconstructionTask:
     hi: float | None = None
     is_float: bool = False
     stage_workspace: bool = True
+    relocate_absolute_file_links: bool = False
 
 
 _REGISTRY: dict[str, ReconstructionTask] = {}
@@ -595,7 +598,9 @@ def _allocate_evaluation_directory(parent: Path) -> tuple[Path, Path]:
 
 
 @contextmanager
-def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iterator[Path]:
+def _evaluation_directory(
+    archive: Path, program: Path, workspace: Path, *, relocate_absolute_file_links: bool = False,
+) -> Iterator[Path]:
     original = Path(os.path.abspath(program))
     source = Path(os.path.abspath(workspace))
     if original.is_relative_to(source):
@@ -819,7 +824,7 @@ def _evaluation_directory(archive: Path, program: Path, workspace: Path) -> Iter
                 absolute = pointer.is_absolute()
                 if absolute or not preserve_relative_pointer(sibling, destination, pointer, is_directory):
                     relative_target = None
-                    if absolute or is_directory:
+                    if is_directory or (absolute and relocate_absolute_file_links):
                         with suppress(OSError, RuntimeError):
                             relative_target = _relative_to_physical_workspace(
                                 physical_entry(sibling.resolve()), physical_root,
@@ -931,8 +936,12 @@ async def _open_candidate_copy(archive: Path, program: Path) -> AsyncIterator[Pa
 
 
 @asynccontextmanager
-async def _open_evaluation_directory(archive: Path, program: Path, workspace: Path) -> AsyncIterator[Path]:
-    stage = _evaluation_directory(archive, program, workspace)
+async def _open_evaluation_directory(
+    archive: Path, program: Path, workspace: Path, *, relocate_absolute_file_links: bool = False,
+) -> AsyncIterator[Path]:
+    stage = _evaluation_directory(
+        archive, program, workspace, relocate_absolute_file_links=relocate_absolute_file_links,
+    )
     path: Path | None = None
 
     async def prepare() -> Path:
@@ -1072,7 +1081,9 @@ async def _run_reconstruction(ctx: Any, args: dict[str, Any], resources: AsyncEx
         if path is None or not path.is_file():
             return [f"{task.candidate_file} is missing"]
         staging = (
-            _open_evaluation_directory(path, program, workspace)
+            _open_evaluation_directory(
+                path, program, workspace, relocate_absolute_file_links=task.relocate_absolute_file_links,
+            )
             if task.stage_workspace else _open_candidate_copy(path, program)
         )
         async with staging as evaluation_path:
