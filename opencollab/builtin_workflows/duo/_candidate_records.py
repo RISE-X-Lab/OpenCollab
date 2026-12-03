@@ -65,8 +65,23 @@ def _record_state(record: dict[str, Any]) -> str | None:
 def _verified_for_budget_fallback(candidate: CandidateRun) -> bool:
     if not candidate.effective_diff.strip() or candidate.lifecycle_errors:
         return False
-    states = {_record_state(record) for record in _candidate_records(candidate)}
-    return "green" in states and states.isdisjoint({"red", "incomplete"})
+    passed = False
+    incomplete: set[tuple[str, str, str, str | None]] = set()
+    for record in candidate.test_records:
+        if not isinstance(record, dict):
+            continue
+        state = _record_state(_public_record(record))
+        if state is None:
+            continue
+        if state == "red":
+            return False
+        key = (*_record_key(record), record.get("workspace"))
+        if state == "green":
+            passed = True
+            incomplete.discard(key)
+        else:
+            incomplete.add(key)
+    return passed and not incomplete
 
 def _public_red_winner(
     candidate_a: CandidateRun,

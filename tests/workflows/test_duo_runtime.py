@@ -764,6 +764,85 @@ async def test_duo_delivers_current_verified_a_when_budget_refuses_b(
     )
 
 
+@pytest.mark.parametrize("attempts,adopts", [
+    pytest.param(((1, "test_public.py"), (12, "test_public.py")), True, id="retry-passed"),
+    pytest.param(((12, "test_public.py"), (1, "test_public.py")), False, id="latest-timeout"),
+    pytest.param(((1, "test_other.py"), (12, "test_public.py")), False, id="unrelated-timeout"),
+    pytest.param(((12, "test_other.py"), (12, "test_public.py")), False, id="confirmed-failure"),
+])
+async def test_duo_budget_fallback_after_a_public_test_retry(tmp_path, monkeypatch, attempts, adopts):
+    simulate_candidate_sandbox(monkeypatch)
+    monkeypatch.delenv("OPENCOLLAB_UNBOUNDED_LIMITS", raising=False)
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    repo = _repository(tmp_path / "repo", both_pass=False)
+    test_source = (
+        "import time\nfrom source import value\n\n"
+        "def test_result():\n    time.sleep(1.4)\n    assert value() == 3\n"
+    )
+    (repo / "test_public.py").write_text(test_source, encoding="utf-8")
+    (repo / "test_other.py").write_text(test_source.replace("== 3", "== 4"), encoding="utf-8")
+    _git(repo, "add", "test_public.py", "test_other.py")
+    _git(repo, "commit", "-qm", "Add two public checks")
+    worktrees = _git(repo, "worktree", "list", "--porcelain")
+    command = [sys.executable, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider"]
+    calls = []
+
+    class Model:
+        def estimate_request_tokens(self, messages, tools, **kwargs):
+            return (3_000, 3_000, 3_000, 10_859)[sum(row["role"] == "tool" for row in messages)]
+
+        async def complete(self, messages, tools=None, **kwargs):
+            prompt = next(message["content"] for message in messages if message["role"] == "user")
+            assert "You are candidate A" in prompt
+            step = sum(row["role"] == "tool" for row in messages)
+            calls.append(step)
+            inputs = self.estimate_request_tokens(messages, tools)
+            if step == 3:
+                return LLMResponse(content="Public tests finished.", usage=Usage(inputs, 21))
+            if step == 0:
+                response = _tool_response("file_write", {
+                    "path": "source.py", "mode": "create", "content": "def value():\n    return 3\n",
+                }, step)
+            else:
+                timeout, target = attempts[step - 1]
+                response = _tool_response("bash", {
+                    "command": shlex.join([*command, target]), "timeout": timeout,
+                }, step)
+            response.usage = Usage(inputs, 40)
+            return response
+
+    artifacts = tmp_path / "artifacts"
+    result = await OpenCollab(repo, model="scripted-local-model", config={"max_output_tokens": 128}).workflow(
+        "duo", {"goal": "Make value() return 3."}, llm=Model(), budget=20_000, max_steps=6,
+        timeout=30, trace=True, artifacts=artifacts, limit_mode="explicit",
+    )
+
+    assert calls == [0, 1, 2, 3]
+    trace = [json.loads(line) for line in (artifacts / "orchestration.jsonl").read_text().splitlines()]
+    checks = [row["payload"]["result"] for row in trace if row["type"] == "tool_exec"
+              and row["payload"]["tool"] == "bash"]
+    expected_exit = [-1 if timeout == 1 else int(target == "test_other.py") for timeout, target in attempts]
+    assert [text.splitlines()[0] for text in checks] == [f"Exit code: {status}" for status in expected_exit]
+    assert any("1 passed" in text for text in checks)
+    if 1 in expected_exit:
+        assert any("1 failed" in text for text in checks)
+    manifest = json.loads((artifacts / "workflow.json").read_text())
+    assert manifest["evidence_complete"] and manifest["tokens_spent"] == result.tokens == 20_000
+    assert manifest["status"] == result.status == ("completed" if adopts else "stopped")
+    if adopts:
+        assert result.output["adopted"] == "A"
+        assert result.output["selection_reason"] == "candidate-b-budget-exhausted"
+        first, retried = result.output["candidates"]["A"]["public_test_records"]
+        assert first["timed_out"] and retried["verified"]
+        assert first["command"] == retried["command"]
+    else:
+        assert result.reason == "budget_exceeded"
+    assert _git(repo, "worktree", "list", "--porcelain") == worktrees
+    installed = subprocess.run([*command, "test_public.py"], cwd=repo, capture_output=True, text=True)
+    assert installed.returncode == (0 if adopts else 1), installed.stdout + installed.stderr
+
+
 async def test_duo_can_start_b_after_a_budget_refusal_and_reservation_release(tmp_path, monkeypatch):
     simulate_candidate_sandbox(monkeypatch)
     monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
