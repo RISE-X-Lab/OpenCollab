@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,10 @@ from opencollab import OpenCollab
 from opencollab.adapters.candidate_workspace import EnvCandidateWorkspace
 from opencollab.adapters.env import LocalEnvironment
 from opencollab.adapters.llm.types import LLMResponse, Usage
+from opencollab.adapters.tools.base import Tool
+from opencollab.application.async_timeout import await_owned_operation
+from opencollab.application.run_control import RunControl
+from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 from tests.workflows.test_workflow_candidate_workspace import _git, _repository
 
 
@@ -114,3 +119,112 @@ async def test_candidate_releases_outer_worktree_when_cancelled_during_cleanup(
         for lease in reversed(candidates):
             await lease.cleanup()
         await environment.cleanup()
+
+
+@pytest.mark.parametrize("slow", [False, True], ids=["settles-in-time", "still-saving"])
+async def test_candidate_cancellation_retains_worktree_and_budget_during_pending_save(tmp_path, monkeypatch, slow):
+    repo = _repository(tmp_path)
+    started, release_save, receipt_saved = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    source = LocalEnvironment(str(repo))
+    usage = tmp_path / "usage.jsonl"
+    leases, requests = [], []
+
+    class CandidateWorkspace(EnvCandidateWorkspace):
+        async def acquire(self, label):
+            lease = await super().acquire(label)
+            leases.append(lease)
+            return lease
+
+    class Report(Tool):
+        name = "write_inventory_receipt"
+        description = "Finish assembling an inventory receipt."
+        parameters = {"type": "object", "properties": {}}
+
+        async def execute_with_runtime(self, params, runtime):
+            async def publish():
+                started.set()
+                await release_save.wait()
+                await runtime.environment.write_file("receipt.txt", "contents saved\n")
+                receipt_saved.set()
+                return "Receipt saved."
+
+            return await await_owned_operation(publish(), propagate_cancellation=True)
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append(body["model"])
+        response = completion_http_response(request, text="Inventory complete.").json()
+        if body.get("tools") and not any(message["role"] == "tool" for message in body["messages"]):
+            response["choices"][0].update(
+                finish_reason="tool_calls", message={
+                    "role": "assistant", "content": None, "tool_calls": [{
+                        "id": "inventory-receipt", "type": "function", "function": {
+                            "name": "write_inventory_receipt", "arguments": "{}",
+                        },
+                    }],
+                },
+            )
+        return http_response(request, 200, json=response)
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage))
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    client = OpenCollab(
+        repo, environment=source, model="inventory-fixture", provider="openai", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+
+    async def candidate(child, _inputs):
+        result = await child.agent_run(
+            "Save an inventory receipt.", tools=[Report()], budget=6_000,
+            cleanup_timeout=0.25, run_control=RunControl(tool_cancellation_cleanup_timeout=6),
+        )
+        return result.output
+
+    async def flow(ctx, _inputs):
+        running = asyncio.create_task(ctx.candidate_workflow(candidate, {}, budget=10_000, label="inventory"))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            running.cancel("cancel only the first candidate")
+            if not slow:
+                release_save.set()
+            done, _ = await asyncio.wait({running}, timeout=2)
+            lease, = leases
+            checkout = Path(lease.candidate_workspace)
+            if slow:
+                assert checkout.exists() and not receipt_saved.is_set()
+                assert ctx.tokens_remaining() == 10_000
+                assert ctx.pending_cleanup_tasks
+            assert running in done
+            with pytest.raises(asyncio.CancelledError):
+                await running
+        finally:
+            release_save.set()
+            await asyncio.gather(running, return_exceptions=True)
+            await ctx.wait_for_pending_cleanup()
+        assert receipt_saved.is_set()
+        assert lease.cleaned and not checkout.exists()
+        assert ctx.tokens_remaining() == 19_996
+        return await ctx.agent("Confirm cancellation processing finished.", tools=[], budget=5_000)
+
+    artifacts = tmp_path / "artifacts"
+    initial = _git(repo, "worktree", "list", "--porcelain")
+    try:
+        result = await client.workflow(
+            flow, artifacts=artifacts, trace=False, budget=20_000, limit_mode="explicit",
+            candidate_workspace=CandidateWorkspace(source), cleanup_timeout=0.25, timeout=12,
+        )
+        assert (result.status, result.output, result.tokens) == ("completed", "Inventory complete.", 8)
+        assert requests == ["inventory-fixture"] * 2
+        assert [json.loads(line)["usage"]["total_tokens"] for line in usage.read_text().splitlines()] == [4, 4]
+        manifest = json.loads((artifacts / "workflow.json").read_text())
+        assert manifest["evidence_complete"] and manifest["tokens_spent"] == 8
+        assert _git(repo, "worktree", "list", "--porcelain") == initial
+        assert not (repo / "receipt.txt").exists()
+    finally:
+        release_save.set()
+        for lease in leases:
+            await lease.cleanup()
+        await source.cleanup()

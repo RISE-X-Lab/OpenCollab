@@ -136,9 +136,10 @@ def _accepts_environment(method: Any) -> bool:
 class _CandidateWorkflowSessionFactory:
     """Bind every child workflow session to one candidate environment."""
 
-    def __init__(self, factory: Any, environment: Any) -> None:
+    def __init__(self, factory: Any, environment: Any, *, candidate_session_ids: set[int] | None = None) -> None:
         self._factory = factory
         self._environment = environment
+        self._candidate_session_ids = candidate_session_ids
         self._isolated_environments: list[tuple[Any, Any]] = []
 
     def model_request_window(self) -> tuple[float | None, float] | None:
@@ -194,7 +195,11 @@ class _CandidateWorkflowSessionFactory:
         environment = kwargs.get("env")
         if environment is None:
             environment = self._environment
-        return self._factory.build_workflow_session(**{**kwargs, "env": environment})
+        session = self._factory.build_workflow_session(**{**kwargs, "env": environment})
+        if self._candidate_session_ids is not None:
+            # The parent counts usage while the candidate owns cleanup.
+            self._candidate_session_ids.add(id(session))
+        return session
 
     async def release_isolated_envs(self, *, environment: Any | None = None) -> None:
         owner = self._environment if environment is None else environment
@@ -502,6 +507,7 @@ class WorkflowCandidatesMixin:
                     _CandidateWorkflowSessionFactory(
                         self._factory,
                         lease.environment,
+                        candidate_session_ids=self._candidate_owned_session_ids,
                     ),
                     event_sink=self._event_sink,
                     tracer=self._tracer,
@@ -605,6 +611,8 @@ class WorkflowCandidatesMixin:
                         async def finish_child() -> None:
                             errors: list[BaseException] = []
                             try:
+                                await child.wait_for_pending_cleanup()
+                                sessions = child.sessions
                                 closed = await close_session_resources(sessions, timeout=None, errors=errors)
                                 await child.wait_for_pending_cleanup()
                                 for session in sessions:
@@ -646,9 +654,6 @@ class WorkflowCandidatesMixin:
                                 for active in active_calls:
                                     if active is not current:
                                         active.cancel()
-                            await wait_owned(child.wait_for_pending_cleanup())
-                            sessions = child.sessions
-                            self._candidate_owned_session_ids.update(map(id, sessions))
                             cleanup = asyncio.create_task(finish_child())
                             timeout = self._candidate_cleanup_timeout
                             if timeout is not None:
