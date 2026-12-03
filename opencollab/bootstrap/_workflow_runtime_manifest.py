@@ -112,6 +112,28 @@ def _save_workflow_manifest(path: str | os.PathLike[str], manifest: dict[str, An
     finally:
         _checkpoint_publication.reset(token)
 
+def _settle_workflow_manifest(
+    path: Path,
+    manifest: dict[str, Any],
+    *,
+    cleanup_succeeded: bool,
+    cleanup_failure_type: str | None,
+    cleanup_status: Literal["failed", "stopped"] | None = None,
+) -> None:
+    if not isinstance(manifest, dict):
+        raise OSError("workflow manifest is not a JSON object")
+    current_status = manifest.get("status")
+    if not cleanup_succeeded and cleanup_status is None and current_status not in {"failed", "stopped"}:
+        cleanup_status = "failed"
+    if cleanup_status is not None and cleanup_status != current_status:
+        manifest.update(
+            status=cleanup_status,
+            reason="cancelled" if cleanup_status == "stopped" else "environment_cleanup_failed",
+            failure_type=cleanup_failure_type,
+        )
+    manifest["evidence_complete"] = cleanup_succeeded
+    _save_workflow_manifest(path, manifest)
+
 def _write_workflow_manifest(
     save_dir: str,
     *,

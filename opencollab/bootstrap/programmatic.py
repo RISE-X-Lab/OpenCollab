@@ -38,7 +38,7 @@ from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.ports import EnvironmentPort
 from opencollab.application.run_control import RunControl
 from opencollab.bootstrap._workflow_runtime_cleanup import _sticky_tracer_failure
-from opencollab.bootstrap._workflow_runtime_manifest import _save_workflow_manifest, _snapshot_workflow_args
+from opencollab.bootstrap._workflow_runtime_manifest import _settle_workflow_manifest, _snapshot_workflow_args
 from opencollab.bootstrap.agent_profiles import SingleAgentProfile, resolve_agent_profile
 from opencollab.bootstrap.agent_runtime import (
     AgentRuntimeLifecycleError,
@@ -238,12 +238,10 @@ def _settle_programmatic_workflow_manifest(
     path = artifacts / "workflow.json"
     try:
         manifest = _require_json_object(path, "workflow manifest")
-        if not cleanup_succeeded and manifest.get("status") not in {"failed", "stopped"}:
-            manifest["status"] = "failed"
-            manifest["reason"] = "environment_cleanup_failed"
-            manifest["failure_type"] = "ProgrammaticLifecycleError"
-        manifest["evidence_complete"] = cleanup_succeeded
-        _save_workflow_manifest(path, manifest)
+        _settle_workflow_manifest(
+            path, manifest, cleanup_succeeded=cleanup_succeeded,
+            cleanup_failure_type=None if cleanup_succeeded else "ProgrammaticLifecycleError",
+        )
     except BaseException as exc:
         return exc
     return None
