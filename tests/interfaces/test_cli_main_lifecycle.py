@@ -401,21 +401,22 @@ async def test_cli_successful_one_shot_settles_then_cleans_up(monkeypatch, tmp_p
     tracer = FakeTracer()
     install_cli_fakes(monkeypatch, Scheduler(), tracer)
     monkeypatch.setattr(tui_mod, "TUI", LifecycleTUI)
-    monkeypatch.setattr(cli_main.sys.stdin, "isatty", lambda: False, raising=False)
 
-    await asyncio.wait_for(
-        cli_main._run(
-            str(tmp_path),
-            config(),
-            None,
-            True,
-            True,
-            False,
-            one_shot_prompt="do work",
-            hold_after_run=hold_after_run,
-        ),
-        timeout=5,
-    )
+    with open(os.devnull, encoding="utf-8") as stdin:
+        monkeypatch.setattr(cli_main.sys, "stdin", stdin)
+        await asyncio.wait_for(
+            cli_main._run(
+                str(tmp_path),
+                config(),
+                None,
+                True,
+                True,
+                False,
+                one_shot_prompt="do work",
+                hold_after_run=hold_after_run,
+            ),
+            timeout=5,
+        )
 
     assert events == ["run", "settle", "cleanup"]
     assert tracer.closed is True

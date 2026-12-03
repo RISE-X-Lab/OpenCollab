@@ -87,7 +87,10 @@ def main_callback(
     hold: bool = typer.Option(
         False,
         "--hold",
-        help="Stay at the prompt after a one-shot run: Tab inspects an agent, q or exit quits",
+        help=(
+            "Accept follow-up messages after the first turn. Type q or exit to quit. "
+            "Use Tab on a terminal to inspect agents."
+        ),
     ),
 ):
     """Interactive team. Agent 0 starts the session and can spawn child agents."""
@@ -246,6 +249,7 @@ async def _read_loop(
     """
     while True:
         if not getattr(prompt, "interactive", True):
+            # The turn reads replies directly from stdin in this mode.
             await queue.drain()
         try:
             line = await prompt.read()
@@ -362,6 +366,8 @@ async def _run(
     # and lines are read straight from stdin.
     has_screen = sys.stdin.isatty() and sys.stdout.isatty()
     prompt = LivePrompt(tui, console=console, interactive=has_screen)
+    one_shot = one_shot_prompt is not None
+    holding = one_shot and hold_after_run
     team = load_team_config(path=team_config_path)
     model_cfg = resolve_model_route(cfg, team.role_for(team.entry).model)
     tui.print_welcome(
@@ -369,7 +375,7 @@ async def _run(
         provider=model_cfg["provider"],
         workspace=workspace,
         budget=cfg.get("budget"),
-        interactive=one_shot_prompt is None or (hold_after_run and has_screen),
+        interactive=not one_shot or holding,
     )
 
     # ``--yolo`` only auto-approves risky commands; a human is still present, so
@@ -425,8 +431,6 @@ async def _run(
         elif lead.auto_save_path:
             _print_hint("session", str(lead.auto_save_path))
 
-        one_shot = one_shot_prompt is not None
-        holding = hold_after_run and has_screen
         one_shot_error = False
 
         async def turn(line: str, target_aid: int, cancel: asyncio.Event) -> None:
@@ -479,16 +483,13 @@ async def _run(
                 queue.submit(one_shot_prompt, 0)
                 if holding:
                     exit_words = _HOLD_EXIT_COMMANDS
-                    _print_hint("hold", "Tab inspects an agent · q quits")
-            # A one-shot run still reads: its agents can ask for permission,
-            # and Ctrl+C has to reach the turn. Only a run with no screen at
-            # all skips the loop and lets the policies read stdin directly.
+                    _print_hint("hold", "Tab inspects an agent · q quits" if has_screen else "q quits")
             reader = (
                 _read_loop(
                     prompt, queue, tui, lead,
                     exit_words=exit_words, accept_turns=not one_shot or holding,
                 )
-                if not one_shot or has_screen
+                if not one_shot or holding or has_screen
                 else None
             )
             await _drive(
