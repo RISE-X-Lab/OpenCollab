@@ -119,6 +119,7 @@ class WorkflowAgentRunMixin:
                 output = None
                 quiet = False
                 cleanup_deadline = None
+                turn_timed_out = False
                 status, reason = "completed", None
                 try:
                     self._raise_if_environment_revoked()
@@ -161,6 +162,7 @@ class WorkflowAgentRunMixin:
                             session, prompt, deadline=deadline, label=label,
                         )
                     except CallerTimeoutError:
+                        turn_timed_out = True
                         status, reason = "stopped", "timeout"
                     except Exception as exc:
                         self._record_agent_failure(label, exc)
@@ -177,7 +179,7 @@ class WorkflowAgentRunMixin:
                     if getattr(session, "persistence_errors", ()):
                         status, reason = "failed", "session persistence failed"
                     runner = getattr(session, "runner", None)
-                    if status == "stopped" and reason == "timeout":
+                    if turn_timed_out:
                         output = _settled_session_output_before(session, deadline)
                     state = getattr(session, "state", None)
                     phase = getattr(getattr(state, "phase", None), "value", None)

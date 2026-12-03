@@ -137,3 +137,72 @@ async def test_workflow_delivers_reports_accepted_before_the_deadline(tmp_path, 
     trace = (artifacts / "orchestration.jsonl").read_text()
     assert ("timed out (inventory)" in trace) == (scene != "fast")
     assert result.output == (None if late else answer)
+
+
+@pytest.mark.parametrize("scene", ["slow-cleanup", "settled-cleanup", "late-answer"])
+async def test_controlled_role_keeps_accepted_report_during_cleanup(tmp_path, monkeypatch, scene):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    artifacts = tmp_path / "artifacts"
+    answer = "The inventory contains 42 items."
+    accepted = asyncio.Event()
+    observer_done = asyncio.Event()
+    requests = []
+    build = runtime_session.build_session
+
+    def observe_session(**kwargs):
+        session = build(**kwargs)
+
+        async def observe(event):
+            if event.type != "step_end" or session.phase.value != "done" or scene == "late-answer":
+                return
+            accepted.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.45 if scene == "slow-cleanup" else 0.02)
+                observer_done.set()
+
+        session.event_bus.subscribe(observe)
+        return session
+
+    async def respond(request):
+        requests.append(json.loads(request.content)["model"])
+        if scene == "late-answer":
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.02)
+        return completion_http_response(request, text=answer, output_tokens=5)
+
+    monkeypatch.setattr(runtime_session, "build_session", observe_session)
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    install_sdk_transport(monkeypatch, "openai", respond)
+
+    async def flow(ctx, _args):
+        result = await ctx.agent_run("Count inventory.", label="report", tools=[], timeout=0.8, cleanup_timeout=0.15)
+        slow = scene == "slow-cleanup"
+        assert result.output == (None if scene == "late-answer" else answer)
+        assert result.tokens == 7 and result.cleanup_complete is not slow and result.workspace_ready is not slow
+        assert result.status == ("failed" if slow else "stopped")
+        assert result.reason == ("cleanup incomplete" if slow else "timeout")
+        if slow:
+            assert not observer_done.is_set()
+        await ctx.wait_for_pending_cleanup()
+        return result
+
+    app = OpenCollab(
+        workspace, provider="openai", model="offline-model", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+    result = await app.workflow(flow, budget=20_000, artifacts=artifacts, trace=False, timeout=8)
+    assert result.ok and result.tokens == 7 and requests == ["offline-model"]
+    assert accepted.is_set() is (scene != "late-answer")
+    assert observer_done.is_set() is (scene != "late-answer")
+    if accepted.is_set():
+        snapshot_path, = artifacts.glob("*_report.json")
+        snapshot = app.read_session_snapshot(snapshot_path)
+        assert any(message.get("content") == answer for message in snapshot["messages"])
