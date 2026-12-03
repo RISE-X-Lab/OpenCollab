@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from opencollab import OpenCollab
 from opencollab.adapters.event_log import JsonlEventSink
 from opencollab.adapters.safe_files import append_regular_text
 from opencollab.adapters.trace import Tracer
@@ -58,6 +59,31 @@ def test_tracer_records_valid_jsonl_and_flushes(tmp_path) -> None:
     assert row["run_id"] == "run"
     assert row["type"] == "tool_exec"
     assert row["metrics"] == {"tokens": 3, "latency_s": 0.25}
+
+async def test_workflow_trace_preserves_byte_filenames_and_unicode(tmp_path) -> None:
+    raw_name = b"inventory-\xff.csv"
+    name = os.fsdecode(raw_name)
+    artifacts = tmp_path / "artifacts"
+
+    async def workflow(context, _arguments):
+        await context.log(f"归档 {name}")
+        await context.log("已完成")
+        return "processed"
+
+    result = await OpenCollab(tmp_path, model="unused", provider="openai").workflow(
+        workflow, {}, artifacts=artifacts, trace=True,
+    )
+
+    assert result.ok and result.output == "processed"
+    trace = (artifacts / "orchestration.jsonl").read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in trace.splitlines()]
+    messages = [row["payload"]["message"] for row in rows if row["type"] == "workflow_log"]
+    assert messages == [f"归档 {name}", "已完成"]
+    assert os.fsencode(messages[0].removeprefix("归档 ")) == raw_name
+    assert "归档" in trace and "已完成" in trace and r"\udcff" in trace
+    manifest = json.loads((artifacts / "workflow.json").read_text(encoding="utf-8"))
+    assert manifest["evidence_complete"] is True
+    assert manifest["tracer_dropped_steps"] == 0
 
 def test_tracer_reopen_continues_step_sequence(tmp_path) -> None:
     first = Tracer("run", output_dir=str(tmp_path))
