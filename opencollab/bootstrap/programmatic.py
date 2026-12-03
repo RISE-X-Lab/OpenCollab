@@ -521,6 +521,7 @@ async def run_workflow(
     limit_mode: str = "environment",
     isolation: str | None = None,
     environment_providers: Mapping[str, Any] | None = None,
+    started_at: float | None = None,
 ) -> ProgrammaticResult:
     """Run one workflow and return its live metrics directly."""
     environment_providers = configured_environment_providers(config, environment_providers, isolation=isolation)
@@ -534,7 +535,9 @@ async def run_workflow(
     )
     workdir, source_root = _environment_paths(resolved_environment, workspace)
     loop = asyncio.get_running_loop()
-    deadline = None if timeout is None else loop.time() + timeout
+    if started_at is None:
+        started_at = loop.time()
+    deadline = None if timeout is None else started_at + timeout
     details: WorkflowRuntimeResult | None = None
     stopped_error: WorkflowDeadlineExceeded | None = None
     failed_error: BaseException | None = None

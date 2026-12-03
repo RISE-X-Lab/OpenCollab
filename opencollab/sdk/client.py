@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import math
@@ -454,6 +455,7 @@ class OpenCollab:
         ``candidate_workspace`` injects an existing candidate workspace port,
         for environments whose result is more than a repository patch.
         """
+        started_at = asyncio.get_running_loop().time()
         _optional_run_id(run_id)
         from opencollab.bootstrap.agent_profiles import resolve_agent_profile
 
@@ -514,6 +516,7 @@ class OpenCollab:
                     else _positive_int(task_concurrency, "task_concurrency")
                 ),
                 timeout=_positive_timeout(timeout, "timeout"),
+                started_at=started_at,
                 max_steps=resolved_max_steps,
                 system_prompt=system_prompt,
                 agent_profile=resolved_agent_profile,

@@ -178,11 +178,15 @@ async def run_workflow(
     cancellation: asyncio.CancelledError | None = None
     imports = ExitStack()
     ctx._workflow_imports = imports
+    loop = asyncio.get_running_loop()
+    expired_before_body = deadline_monotonic is not None and loop.time() >= deadline_monotonic
     try:
-        result = await ctx._run_workflow_body(fn, args)
-        body_returned_before_deadline = (
-            deadline_monotonic is None or asyncio.get_running_loop().time() < deadline_monotonic
-        )
+        if expired_before_body:
+            if deadline_expired is not None:
+                deadline_expired.set()
+        else:
+            result = await ctx._run_workflow_body(fn, args)
+            body_returned_before_deadline = deadline_monotonic is None or loop.time() < deadline_monotonic
     except WorkflowBudgetExceeded as exc:
         stop_reason = "budget_exceeded"
         result = {
@@ -232,7 +236,7 @@ async def run_workflow(
             result["tokens_spent"] = ctx.budget.spent()
         output_format_failed = False
         if (
-            format_output is not None and workflow_failure is None and cancellation is None
+            format_output is not None and not expired_before_body and workflow_failure is None and cancellation is None
             and cleanup_failure is None and cleanup_succeeded and tracer_failure is None
         ):
             try:
@@ -244,7 +248,7 @@ async def run_workflow(
         ctx._workflow_imports = None
         imports.close()
 
-    timed_out = deadline_expired is not None and deadline_expired.is_set()
+    timed_out = expired_before_body or (deadline_expired is not None and deadline_expired.is_set())
     if cancellation is not None or (timed_out and workflow_failure is None):
         terminal_status: Literal["completed", "stopped", "failed"] = "stopped"
         terminal_reason = "timeout" if timed_out else "cancelled"
