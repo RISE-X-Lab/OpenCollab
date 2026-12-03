@@ -874,13 +874,17 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
 
         normal_stop = response.finish_reason in (None, "stop", "end_turn")
         requires_tool = bool(self._pending_tool_allowlist) and normal_stop
-        if has_content and not (truncated or response.tool_calls or requires_tool):
+        completed_answer = has_content and not (truncated or response.tool_calls or requires_tool)
+        if completed_answer:
             self._complete_answer(response.content)
-            await self.event_publisher.emit(self.event_factory.text_delta(response.content))
-            await self.finish_step(pending.latency)
-            return
+        commentary = getattr(response, "commentary", None)
+        if not truncated and isinstance(commentary, str) and commentary.strip():
+            await self.event_publisher.emit(self.event_factory.text_delta(commentary))
         if has_content:
             await self.event_publisher.emit(self.event_factory.text_delta(response.content))
+        if completed_answer:
+            await self.finish_step(pending.latency)
+            return
 
         if truncated:
             if use_submit_reserve:
