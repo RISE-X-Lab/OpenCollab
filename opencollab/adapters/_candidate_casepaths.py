@@ -9,9 +9,11 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
+from itertools import count
 from typing import Any
 
 from opencollab.adapters._candidate_adoption import _adoption_command
+from opencollab.adapters._env_process import PROCESS_OUTPUT_CAPTURE_BYTES
 from opencollab.adapters._env_vm import VMEnvironment
 from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
 from opencollab.adapters.git_patch import _stage_case_rename_command
@@ -212,13 +214,35 @@ def _case_rename_pairs(old_names: Iterable[str], new_names: Iterable[str]) -> tu
     )
 
 
+async def _untracked_case_names(environment: Any, workspace: str, git: str, *, repository: bool) -> str:
+    command = f"{git} -c core.ignorecase=false ls-files --others -z"
+    operation = "candidate untracked case names"
+    result = await environment.exec_cmd(command, timeout=900)
+    if result.returncode != 0 or result.stderr_truncated or not result.stdout_truncated:
+        return _complete(result, operation)
+
+    # Ignored entries can be case-only renames, so retain the entire NUL-delimited listing.
+    async with _patch_temporary(
+        environment, workspace, "", prefix=".candidate-case-untracked-", repository=repository,
+    ) as path:
+        quoted = shlex.quote(path)
+        _complete(await environment.exec_cmd(f"{command} > {quoted}", timeout=900), operation)
+        block_size = PROCESS_OUTPUT_CAPTURE_BYTES // 2
+        listing = bytearray()
+        for block in count():
+            result = await environment.exec_cmd(f"dd if={quoted} bs={block_size} skip={block} count=1", timeout=900)
+            output = _complete(result, operation)
+            chunk = result.stdout_bytes if result.stdout_bytes is not None else output.encode("utf-8")
+            listing.extend(chunk)
+            if len(chunk) < block_size:
+                return listing.decode("utf-8", errors="replace")
+
+
 async def _find_case_renames(
     environment: Any, workspace: str, git: str, *,
     base_revision: str | None = None, worktree_git: str | None = None, repository: bool = True,
 ) -> tuple[tuple[str, str], ...]:
-    untracked = _complete(await environment.exec_cmd(
-        f"{git} -c core.ignorecase=false ls-files --others -z", timeout=900,
-    ), "candidate untracked case names")
+    untracked = await _untracked_case_names(environment, workspace, git, repository=repository)
     staged = ""
     if base_revision is not None:
         staged = _complete(await environment.exec_cmd(

@@ -1,5 +1,8 @@
 """Verify exact source path spelling through public candidate worktree creation."""
 
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unicodedata import normalize
@@ -13,6 +16,59 @@ from opencollab.patches import patch_entries
 from opencollab.tools import builtin_tools
 from tests.workflows.test_candidate_workspace_submodules import _partly_initialized_source
 from tests.workflows.test_workflow_candidate_workspace import _git, _repository
+
+
+async def test_candidate_delivers_edits_beside_large_ignored_dependency_tree(tmp_path):
+    repo = _repository(tmp_path)
+    _git(repo, "config", "core.ignorecase", "true")
+    (repo / ".gitignore").write_text("/.venv/\n")
+    source = repo / "source.py"
+    source.write_text("print(7 * 1)\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "Add inventory fixture")
+    cache = repo / ".venv/lib/python3.12/site-packages"
+    cache.mkdir(parents=True)
+    for index in range(5_000):
+        package = cache / f"dependency_{index // 100:03d}"
+        package.mkdir(exist_ok=True)
+        (package / f"resource_{index:05d}_{'data' * 48}.json").touch()
+    assert _git(repo, "ls-files", "--others", "--exclude-standard", "-z") == ""
+    assert len(_git(repo, "ls-files", "--others", "-z")) > 1024 * 1024
+    caller_index = (repo / ".git/index").read_bytes()
+    worktrees_before = _git(repo, "worktree", "list", "--porcelain")
+    write, bash = builtin_tools("file_write", "bash", headless=False)
+
+    async def verify_candidate(child, _args):
+        workspace = Path(child.workspace_root)
+        assert not (workspace / ".venv").exists()
+        assert (workspace / source.name).read_text() == "print(7 * 1)\n"
+        await child.execute_verification(write, {
+            "path": source.name, "mode": "create", "content": "print(7 * 6)\n",
+        })
+        output = await child.execute_verification(bash, {
+            "command": shlex.join((sys.executable, "-B", source.name)),
+        })
+        assert "42" in output
+        return "verified inventory"
+
+    async def flow(ctx, args):
+        candidate = await ctx.candidate_workflow(verify_candidate, args, label="inventory")
+        assert candidate.output == "verified inventory"
+        assert patch_entries(candidate.diff) == [(source.name, source.name)]
+        await ctx.adopt_candidate(candidate)
+        return candidate.output
+
+    result = await OpenCollab(repo, model="offline").workflow(
+        flow, trace=False, limit_mode="explicit", budget=10_000, timeout=60,
+    )
+    assert result.ok, repr(result.error)
+    assert result.output == "verified inventory"
+    assert subprocess.run(
+        [sys.executable, "-B", source.name], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout == "42\n"
+    assert (repo / ".git/index").read_bytes() == caller_index
+    assert _git(repo, "worktree", "list", "--porcelain") == worktrees_before
+    assert sum(path.is_file() for path in cache.glob("*/*")) == 5_000
 
 
 @pytest.mark.parametrize(
