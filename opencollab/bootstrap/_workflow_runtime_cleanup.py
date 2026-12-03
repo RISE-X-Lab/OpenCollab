@@ -32,6 +32,7 @@ class _WorkflowCleanupResult:
     succeeded: bool
     lingering: tuple[asyncio.Future[Any], ...] = ()
     failure: BaseException | None = None
+    startup_deferred: bool = False
 
 def _add_failure_note(error: BaseException, note: str) -> None:
     add_exception_note(error, note)
@@ -176,7 +177,23 @@ async def _quiesce_workflow_context(
         return True, _session_persistence_succeeded(ctx)
     abort_succeeded = await _abort_session_environments(ctx, timeout=timeout)
     quiesced = await _wait_for_context_cleanup(ctx, timeout=timeout)
-    return quiesced, abort_succeeded and quiesced and _session_persistence_succeeded(ctx)
+    # An unfinished checkout can retain its owner while the run publishes incomplete evidence.
+    can_defer_checkout = not quiesced and _only_checkout_pending(ctx)
+    return quiesced, abort_succeeded and (quiesced or can_defer_checkout) and _session_persistence_succeeded(ctx)
+
+def _only_checkout_pending(ctx: WorkflowContext) -> bool:
+    acquiring = {task for task in ctx._environment_acquisitions if not task.done()}
+    if not acquiring or ctx._active_call_tasks or ctx._active_collection_calls or ctx._candidate_session_close_failed:
+        return False
+    return not (
+        any(not task.done() and task not in acquiring for task in ctx._active_session_tasks)
+        or any(not task.done() for task in ctx._deferred_candidate_cleanups)
+        or any(
+            not task.done()
+            for session in ctx.sessions
+            for task in getattr(session, "pending_cleanup_tasks", ())
+        )
+    )
 
 def _workflow_owned_sessions(ctx: WorkflowContext) -> Iterator[Any]:
     # Candidate sessions remain in the run's evidence after their owner closes them.
@@ -203,7 +220,7 @@ async def _quiesce_and_finalize_workflow_context(
 ) -> _WorkflowCleanupResult:
     quiesced, succeeded = await _quiesce_workflow_context(ctx, timeout=timeout)
     if not quiesced:
-        return _WorkflowCleanupResult(False, (_defer_workspace_release(ctx),))
+        return _WorkflowCleanupResult(False, (_defer_workspace_release(ctx),), startup_deferred=succeeded)
     enqueued = True
     for session in _workflow_owned_sessions(ctx):
         enqueue = getattr(session, "enqueue_auto_save", None)

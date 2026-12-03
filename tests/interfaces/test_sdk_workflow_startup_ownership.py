@@ -17,18 +17,21 @@ from tests.interfaces.test_session_isolation import _repo
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 
 
-@pytest.mark.parametrize("stop,borrow_source,entry", [
-    ("none", False, "managed"),
-    ("stage", False, "managed"),
-    ("deadline", False, "managed"),
-    ("caller", False, "managed"),
-    ("caller", True, "managed"),
-    ("stage", False, "plain"),
-    ("stage", False, "enforced"),
-    ("stage", False, "schema"),
+@pytest.mark.parametrize("stop,borrow_source,entry,completed_first", [
+    ("none", False, "managed", False),
+    ("stage", False, "managed", False),
+    ("deadline", False, "managed", False),
+    ("caller", False, "managed", False),
+    ("caller", True, "managed", False),
+    ("stage", False, "plain", False),
+    ("stage", False, "enforced", False),
+    ("stage", False, "schema", False),
+    ("deadline", False, "managed", True),
+    ("deadline", True, "managed", True),
+    ("caller", True, "managed", True),
 ])
 async def test_workflow_retains_ownership_while_an_isolated_agent_is_starting(
-    tmp_path, monkeypatch, stop, borrow_source, entry,
+    tmp_path, monkeypatch, stop, borrow_source, entry, completed_first,
 ):
     workspace = tmp_path / "source"
     workspace.mkdir()
@@ -73,6 +76,8 @@ async def test_workflow_retains_ownership_while_an_isolated_agent_is_starting(
         return DelayedWorktreePool(use_worktrees=True, **options)
 
     async def flow(ctx, _):
+        if completed_first:
+            assert await ctx.agent("Check the initial inventory.", tools=[], budget=7_000) == "Inventory verified."
         options = dict(label="verifier", tools=[], isolation="inventory", budget=15_000,
                        timeout=.9 if stop == "stage" else 5)
         if entry == "managed":
@@ -131,7 +136,8 @@ async def test_workflow_retains_ownership_while_an_isolated_agent_is_starting(
         else:
             result = await asyncio.wait_for(asyncio.shield(operation), 3)
             if stop == "deadline":
-                assert (result.status, result.reason, result.output, result.tokens) == ("stopped", "timeout", None, 0)
+                assert (result.status, result.reason, result.output) == ("stopped", "timeout", None)
+                assert result.tokens == (5 if completed_first else 0)
                 assert result.metrics["execution_quiesced"] is False
             else:
                 assert (result.status, result.output, result.tokens) == ("completed", "Inventory verified.", 5)
@@ -140,14 +146,20 @@ async def test_workflow_retains_ownership_while_an_isolated_agent_is_starting(
         if stop != "none":
             assert not setup_finished.is_set() and not pool_released.is_set()
             assert checkout.is_dir() and not source.revoked
-            assert not requests
+            assert len(requests) == int(completed_first)
         if stop in {"deadline", "caller"}:
             snapshot = json.loads(manifest.read_text())
             assert (snapshot["status"], snapshot["reason"]) == (
                 "stopped", "timeout" if stop == "deadline" else "cancelled",
             )
-            assert snapshot["sessions"] == snapshot["tokens_spent"] == 0
+            assert snapshot["sessions"] == int(completed_first)
+            assert snapshot["tokens_spent"] == (5 if completed_first else 0)
             assert snapshot["evidence_complete"] is False
+            if completed_first:
+                transcript, = artifacts.glob("[0-9]*.json")
+                saved_session = client.read_session_snapshot(transcript)
+                assert saved_session["session_state"]["used_tokens"] == 5
+                assert saved_session["messages"][-1]["content"] == "Inventory verified."
         continue_setup.set()
         await asyncio.wait_for(setup_finished.wait(), 3)
         assert setup_state["source_text"] == setup_state["checkout_text"] == "initial"
@@ -164,7 +176,7 @@ async def test_workflow_retains_ownership_while_an_isolated_agent_is_starting(
             assert saved["evidence_complete"] is True
             assert saved["status"] == "completed"
             assert saved["sessions"] == (1 if stop == "none" else 0)
-        assert len(requests) == (1 if stop == "none" else 0)
+        assert len(requests) == int(stop == "none" or completed_first)
     finally:
         continue_setup.set()
         return_stage.set()

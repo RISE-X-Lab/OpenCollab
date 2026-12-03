@@ -200,7 +200,7 @@ async def run_workflow(
             on_cleanup_started()
         cleanup_failure: BaseException | None = None
         cleanup_succeeded = False
-        startup_pending = not ctx.sessions and bool(ctx._environment_acquisitions)
+        startup_cleanup_deferred = False
         lingering: tuple[asyncio.Future[Any], ...] = ()
         cleanup_task = asyncio.create_task(
             _quiesce_and_finalize_workflow_context(ctx, timeout=cleanup_timeout)
@@ -210,6 +210,7 @@ async def run_workflow(
             cleanup_succeeded = cleanup_result.succeeded
             lingering = cleanup_result.lingering
             cleanup_failure = cleanup_result.failure
+            startup_cleanup_deferred = cleanup_result.startup_deferred
             cancellation = cancellation or cleanup_cancellation
         except BaseException as exc:
             cleanup_failure = exc
@@ -217,7 +218,6 @@ async def run_workflow(
         environment_cleanup_owner = None
         if cleanup_environment:
             environment_cleanup_owner = _defer_owned_environment_cleanup(env, lingering, timeout=cleanup_timeout)
-        startup_cleanup_deferred = startup_pending and bool(lingering)
         tracer_failure = _close_tracer_capture(tracer) if owns_tracer else None
         tracer_write_error, tracer_dropped_steps, inspection_failure = _inspect_tracer(tracer)
         tracer_failure = _merge_failure(
