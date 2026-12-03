@@ -16,6 +16,7 @@ from opencollab import OpenCollab
 from opencollab.adapters.llm import client as client_module
 from opencollab.adapters.llm import retry
 from opencollab.adapters.llm.client import LLMClient
+from opencollab.adapters.llm.errors import TransientProviderError
 from opencollab.adapters.llm.responses_errors import (
     ResponsesProtocolError,
     ResponsesTerminalEventError,
@@ -853,6 +854,74 @@ async def test_direct_responses_completion_cancellation_keeps_reported_usage(
     assert [usage.total_tokens for usage in reported] == [37]
     record, = _records(usage_log)
     assert record["status"] == "success"
+    assert record["usage"]["total_tokens"] == 37
+
+@pytest.mark.parametrize("stage", ["read", "close"])
+@pytest.mark.parametrize("retry_mode", ["count", "time", "external"])
+async def test_configured_responses_deadline_covers_terminal_read(
+    monkeypatch, tmp_path, usage_log, stage, retry_mode,
+):
+    monkeypatch.setenv("OPENCOLLAB_LLM_TIMEOUT", "0.75")
+    monkeypatch.setenv("OPENCOLLAB_LLM_MAX_RETRIES", "0")
+    monkeypatch.setenv("OPENCOLLAB_PROVIDER_ERROR_TIME_BUDGET", "0" if retry_mode == "count" else "2")
+    if retry_mode == "external":
+        monkeypatch.setenv("OPENCOLLAB_EXTERNAL_PROVIDER_ISOLATION", "1")
+    http = provider_http("openai")
+    requests, interruptions, observed_usage = [], [], []
+
+    class Stream(http.AsyncByteStream):
+        def __init__(self, payload):
+            self.payload = payload
+
+        async def __aiter__(self):
+            if stage == "read":
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    interruptions.append("read")
+            yield self.payload
+
+        async def aclose(self):
+            if stage == "close":
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    interruptions.append("close")
+                    raise
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append((request.url.path, body["model"]))
+        content_type, payload = _payload(body, {"text": "Completed reply."})
+        return http.Response(200, headers={"content-type": content_type}, stream=Stream(payload))
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    client = OpenCollab(tmp_path, model="reader", model_routes={"reader": {
+        "model": "gpt-4o", "base_url": "https://offline.invalid/v1",
+        "api_key": tmp_path.name, "wire_protocol": "responses",
+    }})
+    async with client.create_model_client() as model:
+        async def complete():
+            return await model.complete(
+                [{"role": "user", "content": "Reply briefly."}],
+                on_usage=lambda usage: observed_usage.append(usage.total_tokens),
+            )
+
+        if stage == "read":
+            with pytest.raises(
+                (ResponsesProtocolError, TransientProviderError),
+                match="Responses .*deadline|Responses request timeout",
+            ) as error:
+                await asyncio.wait_for(complete(), 5)
+            assert error.value.usage.total_tokens == 37
+        else:
+            assert (await asyncio.wait_for(complete(), 5)).content == "Completed reply."
+
+    assert interruptions == [stage]
+    assert requests == [("/v1/responses", "gpt-4o")]
+    assert observed_usage == [37]
+    record, = _records(usage_log)
+    assert record["status"] == ("error" if stage == "read" else "success")
     assert record["usage"]["total_tokens"] == 37
 
 async def test_completed_transport_reports_simultaneous_caller_cancellation():

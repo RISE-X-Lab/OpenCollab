@@ -108,6 +108,7 @@ class _StreamState:
     output_items_by_index: dict[int, dict[str, Any]] = field(default_factory=dict)
     argument_fragments: dict[int, list[str]] = field(default_factory=dict)
     completed_response: Any = None
+    terminal_received_at: float | None = None
 
 def _responses_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     try:
@@ -486,6 +487,9 @@ async def _drain_stream(
             if _handle_event(event, state, expected_model):
                 break
     finally:
+        if state.completed_response is not None:
+            # Start closing only after recording when the terminal event arrived.
+            state.terminal_received_at = asyncio.get_running_loop().time()
         await _close_finished_stream(
             stream, terminal_received=state.completed_response is not None, timeout=idle_timeout,
         )
@@ -766,6 +770,7 @@ async def complete_responses(
     capabilities = model_capabilities(model)
     stream = stream and capabilities.supports_responses_streaming
     failed_usages: list[Usage | None] = []
+    loop = asyncio.get_running_loop()
     attempt_usage: Usage | None = None
     callback_timeout: asyncio.TimeoutError | None = None
     round_interruption: _TransportInterruption | None = None
@@ -799,7 +804,7 @@ async def complete_responses(
         if round_interruption is not None:
             raise round_interruption
 
-    async def request_once() -> LLMResponse:
+    async def request_once(deadline: float | None = None) -> LLMResponse:
         nonlocal attempt_usage
         terminal = None
         try:
@@ -807,7 +812,17 @@ async def complete_responses(
                 kwargs["stream"] = False
                 begin_attempt(streamed=False, unavailable_reason=NOT_STREAMED)
                 terminal = await client.responses.create(**kwargs)
-                _check_instructions_echo(terminal, kwargs)
+                received_at = loop.time()
+            else:
+                state = await _create_and_consume_stream(
+                    client, kwargs, first_event_timeout, stream_idle_timeout, model,
+                )
+                terminal = state.completed_response
+                received_at = state.terminal_received_at
+            if deadline is not None and received_at is not None and received_at >= deadline:
+                raise asyncio.TimeoutError
+            _check_instructions_echo(terminal, kwargs)
+            if not stream:
                 return parse_responses_response(
                     terminal,
                     messages,
@@ -816,11 +831,6 @@ async def complete_responses(
                     tools=converted_tools,
                 )
 
-            state = await _create_and_consume_stream(
-                client, kwargs, first_event_timeout, stream_idle_timeout, model,
-            )
-            terminal = state.completed_response
-            _check_instructions_echo(terminal, kwargs)
             return _parse_stream(
                 state,
                 messages,
@@ -839,11 +849,11 @@ async def complete_responses(
             if round_timeout is None:
                 return await request_once()
             try:
-                return await _wait_for_transport(request_once(), round_timeout)
+                return await _wait_for_transport(request_once(loop.time() + round_timeout), round_timeout)
             except asyncio.TimeoutError as exc:
                 raise TransientProviderError(f"Responses request timeout after {round_timeout:g}s") from exc
 
-    async def run() -> LLMResponse:
+    async def run(deadline: float | None) -> LLMResponse:
         if retry_budget is not None:
             return await with_retry(
                 bounded_request_once, max_retries=retry_limit, retry_time_budget=retry_budget,
@@ -851,13 +861,16 @@ async def complete_responses(
                 on_failure=report_failure,
             )
         return await with_retry(
-            request_once, max_retries=retry_limit, before_attempt=prepare_attempt, on_failure=report_failure,
+            lambda: request_once(deadline), max_retries=retry_limit,
+            before_attempt=prepare_attempt, on_failure=report_failure,
         )
 
     try:
         try:
+            timeout = round_timeout if retry_budget is None else None
+            deadline = None if timeout is None else loop.time() + timeout
             response = await _wait_for_transport(
-                run(), round_timeout if retry_budget is None else None, on_interrupt=interrupt_round,
+                run(deadline), timeout, on_interrupt=interrupt_round,
             )
         except asyncio.TimeoutError as exc:
             if exc is callback_timeout or round_timeout is None:
