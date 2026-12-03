@@ -277,7 +277,7 @@ class WorkflowCandidatesMixin:
                 cleanup = lease.close_execution
             if cleanup is not None:
                 try:
-                    await cleanup()
+                    await await_owned_operation(cleanup())
                 except Exception as cleanup_exc:
                     add_exception_note(
                         failure,
@@ -289,7 +289,7 @@ class WorkflowCandidatesMixin:
         if preserve_lease:
             return candidate
         try:
-            await lease.cleanup()
+            await await_owned_operation(lease.cleanup(), propagate_cancellation=True)
         except Exception as exc:
             detail = f"{type(exc).__name__}: {exc}"
             self._record_agent_failure(f"{label}:cleanup", exc)

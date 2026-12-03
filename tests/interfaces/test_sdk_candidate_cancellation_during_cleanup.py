@@ -13,8 +13,151 @@ from opencollab.adapters.llm.types import LLMResponse, Usage
 from opencollab.adapters.tools.base import Tool
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.run_control import RunControl
+from opencollab.application.workflow_candidates import CandidateCaptureError
+from opencollab.tools import builtin_tools
 from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
+from tests.support.session_run_test_support import tool_call
 from tests.workflows.test_workflow_candidate_workspace import _git, _repository
+
+
+@pytest.mark.parametrize("kind", ["agent", "workflow"])
+@pytest.mark.parametrize("mode", ["completed", "cancelled", "capture-error"])
+async def test_candidate_owns_adapter_worktree_release(tmp_path, monkeypatch, kind, mode):
+    repo = _repository(tmp_path)
+    source = LocalEnvironment(str(repo))
+    entered, release, error_cancel_requested = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    leases, requests, cancellations = [], [], []
+    old_worktrees = _git(repo, "worktree", "list", "--porcelain")
+    artifacts = tmp_path / "artifacts"
+    usage = tmp_path / "usage.jsonl"
+
+    class CandidateWorkspace(EnvCandidateWorkspace):
+        async def acquire(self, label):
+            lease = await super().acquire(label)
+            leases.append(lease)
+
+            class ClosingLease:
+                def __getattr__(self, name):
+                    return getattr(lease, name)
+
+                async def capture_changes(self):
+                    if mode == "capture-error":
+                        raise OSError("Inventory patch unavailable.")
+                    return await lease.capture_changes()
+
+                async def close_execution(self):
+                    entered.set()
+                    await release.wait()
+                    await lease.close_execution()
+
+                async def cleanup(self):
+                    entered.set()
+                    await release.wait()
+                    await lease.cleanup()
+
+            return ClosingLease()
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append(body["messages"][-1]["role"])
+        response = completion_http_response(request, text="Recorded 42 units.")
+        if len(requests) == 1:
+            data = response.json()
+            data["choices"][0]["finish_reason"] = "tool_calls"
+            data["choices"][0]["message"].update(content=None, tool_calls=[tool_call(
+                "inventory", "file_write",
+                json.dumps({"path": "source.py", "mode": "create", "content": "value = 42\n", "overwrite": True}),
+            )])
+            return http_response(request, 200, json=data)
+        return response
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage))
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    client = OpenCollab(
+        repo, environment=source, model="inventory-fixture", provider="openai", api_key=__name__,
+        base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+
+    async def edit(child, _inputs):
+        return await child.agent("Update the inventory.", tools=builtin_tools("file_write"))
+
+    async def run_candidate(ctx):
+        if kind == "agent":
+            return await ctx.candidate_agent(
+                "Update the inventory.", label="writer", tools=builtin_tools("file_write"),
+            )
+        return await ctx.candidate_workflow(edit, {}, label="writer")
+
+    async def flow(ctx, _inputs):
+        if mode == "capture-error":
+            candidate_call = asyncio.create_task(run_candidate(ctx))
+            try:
+                await entered.wait()
+                candidate_call.cancel("later inventory operator cancellation")
+                error_cancel_requested.set()
+                with pytest.raises(CandidateCaptureError) as captured:
+                    await candidate_call
+                assert str(captured.value.__cause__) == "Inventory patch unavailable."
+                return "Inventory worktree retained."
+            finally:
+                await asyncio.gather(candidate_call, return_exceptions=True)
+        candidate = await run_candidate(ctx)
+        assert "+value = 42" in candidate.diff
+        await ctx.adopt_candidate(candidate)
+        return candidate.output
+
+    async def run():
+        try:
+            return await client.workflow(
+                flow, candidate_workspace=CandidateWorkspace(source), artifacts=artifacts, trace=False,
+                budget=80_000, limit_mode="explicit", cleanup_timeout=2,
+            )
+        except asyncio.CancelledError as exc:
+            cancellations.append(exc.args)
+            raise
+
+    operation = asyncio.create_task(run())
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        lease, = leases
+        assert (Path(lease.candidate_workspace) / "source.py").read_text() == "value = 42\n"
+        if mode == "cancelled":
+            operation.cancel("inventory operator stopped")
+            done, _ = await asyncio.wait({operation}, timeout=0.08)
+            assert not done
+        elif mode == "capture-error":
+            await asyncio.wait_for(error_cancel_requested.wait(), 5)
+        release.set()
+        if mode == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(operation), 10)
+            assert cancellations == [("inventory operator stopped",)]
+        else:
+            result = await asyncio.wait_for(asyncio.shield(operation), 10)
+            answer = "Inventory worktree retained." if mode == "capture-error" else "Recorded 42 units."
+            assert (result.status, result.output, result.tokens) == ("completed", answer, 8)
+        if mode == "capture-error":
+            assert not lease.cleaned
+            assert (Path(lease.candidate_workspace) / "source.py").read_text() == "value = 42\n"
+        else:
+            assert lease.cleaned and not Path(lease.candidate_workspace).exists()
+            assert _git(repo, "worktree", "list", "--porcelain") == old_worktrees
+        assert (repo / "source.py").read_text() == ("value = 42\n" if mode == "completed" else "value = 1\n")
+        assert requests == ["user", "tool"]
+        assert [json.loads(row)["usage"]["total_tokens"] for row in usage.read_text().splitlines()] == [4, 4]
+        manifest = json.loads((artifacts / "workflow.json").read_text())
+        assert manifest["tokens_spent"] == 8 and manifest["evidence_complete"]
+        expected_state = ("stopped", "cancelled") if mode == "cancelled" else ("completed", None)
+        assert (manifest["status"], manifest["reason"]) == expected_state
+    finally:
+        release.set()
+        await asyncio.gather(operation, return_exceptions=True)
+        for lease in leases:
+            await lease.cleanup()
+        await source.cleanup()
 
 
 @pytest.mark.parametrize("cancel", [False, True])
