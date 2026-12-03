@@ -84,7 +84,9 @@ read-only during evaluation. Each evaluation keeps its own Git references, index
 boundary and newly written objects. Git reads existing objects from the source
 repository through an alternate. Git config
 includes preserve their order and Git directory selection. Branch conditions
-continue to follow the staged checkout's branch. Staging
+continue to follow the staged checkout's branch. When the workspace is a
+subdirectory of a Git checkout, native staging includes the containing checkout
+and preserves the workspace's Git path prefix. Staging
 excludes other evaluations' temporary checkouts and uses the workspace root
 when writable, then the candidate's parent, then the archive directory.
 Run the copy in the agent's execution environment, never in the harness process.

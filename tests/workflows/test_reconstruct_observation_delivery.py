@@ -1713,3 +1713,61 @@ async def test_reconstruct_evaluation_uses_its_own_bytecode_cache(tmp_path: Path
     assert [outputs for outputs, _, _ in observations] == [[4, 5], [4, 5]]
     assert all(distinct and not cache.exists() for _, cache, distinct in observations)
     assert result.output["promotions"] == 1
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["ordinary", "linked-worktree"])
+async def test_reconstruct_preserves_git_prefix_for_workspace_subdirectory(tmp_path: Path, linked: bool) -> None:
+    checkout = make_repo(tmp_path / "checkout")
+    configuration = checkout / "packages" / "invoice" / "src" / "rate_card"
+    configuration.mkdir(parents=True)
+    (configuration / "__init__.py").touch()
+    (configuration / "rate.txt").write_text("7\n", encoding="utf-8")
+    git(checkout, "add", "packages")
+    git(checkout, "commit", "-qm", "Add rate card package")
+    if linked:
+        worktree = tmp_path / "linked"
+        git(checkout, "worktree", "add", "-qb", "invoice-review", str(worktree))
+        checkout = worktree
+    workspace = checkout / "packages" / "invoice"
+    filename = "src/rate_card/candidate.py"
+    resource = workspace / "src" / "rate_card" / "rate.txt"
+    resource.write_text("11\n", encoding="utf-8")
+    git(checkout, "add", str(resource))
+    resource.write_text("13\n", encoding="utf-8")
+    source = """import json
+import subprocess
+import sys
+from importlib.resources import files
+
+rate = int(files(__package__).joinpath("rate.txt").read_text(encoding="utf-8"))
+indexed = int(subprocess.check_output(["git", "show", ":./rate_card/rate.txt"]))
+print(json.dumps([units * 3 + rate + indexed for units in json.loads(sys.argv[1])]))
+"""
+    evaluated = []
+
+    async def evaluate(candidate, inputs):
+        evaluated.append(candidate)
+        outputs = await execute(candidate, inputs, candidate.parents[1], as_module=True)
+        return [{"ok": True, "output": output} for output in outputs]
+
+    task = ReconstructionTask(
+        input_type="integer", input_constraints="Any integer.", function_name="solve",
+        workspace=workspace, candidate_file=filename, oracle=lambda units: units * 3 + 24,
+        evaluate=evaluate, random_inputs=lambda *_: [2, 4], tools=builtin_tools("file_write"),
+    )
+    result = await OpenCollab(workspace, model="scripted-local-model").workflow(
+        "reconstruct", {"task": register_task(task), "random_share": 1, "early_stop": 1, "max_iterations": 1},
+        llm=Model(filename, [source]), budget=60_000, limit_mode="explicit", trace=False,
+    )
+
+    assert result.ok, result.reason
+    assert result.output["promotions"] == 1
+    assert result.output["examples"] == [[2, 30, "random"], [4, 36, "random"]]
+    assert result.output["final_score"] == result.output["events"][-1]["score"]
+    assert len(evaluated) == 2 and all(not path.exists() for path in evaluated)
+    delivered = workspace / filename
+    assert delivered.read_text(encoding="utf-8") == source
+    assert (workspace / ".oc_candidates" / result.output["final_program"]).read_bytes() == delivered.read_bytes()
+    assert await execute(delivered, [5], delivered.parents[1], as_module=True) == [39]
+    assert resource.read_text(encoding="utf-8") == "13\n"
+    assert git(workspace, "show", ":./src/rate_card/rate.txt") == "11\n"

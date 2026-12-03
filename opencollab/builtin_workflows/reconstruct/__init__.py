@@ -597,20 +597,37 @@ def _allocate_evaluation_directory(parent: Path) -> tuple[Path, Path]:
         return directory, owner
 
 
+def _evaluation_source_root(workspace: Path) -> tuple[Path, Path]:
+    physical = workspace.resolve()
+    if (physical / ".git").exists() or not any((parent / ".git").exists() for parent in physical.parents):
+        return workspace, Path()
+    try:
+        top_level = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=workspace, env=_evaluation_git_environment(), stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return workspace, Path()
+    root = Path(os.fsdecode(top_level.removesuffix(b"\n")))
+    prefix = _relative_to_physical_workspace(physical, root)
+    return (root, prefix) if prefix is not None else (workspace, Path())
+
+
 @contextmanager
 def _evaluation_directory(
     archive: Path, program: Path, workspace: Path, *, relocate_absolute_file_links: bool = False,
 ) -> Iterator[Path]:
     original = Path(os.path.abspath(program))
-    source = Path(os.path.abspath(workspace))
+    workspace_source = Path(os.path.abspath(workspace))
+    source = workspace_source
     if original.is_relative_to(source):
-        relative = original.relative_to(source)
+        candidate_relative = original.relative_to(source)
     else:
         source = original.parent
-        relative = Path(original.name)
+        candidate_relative = Path(original.name)
     locations = [workspace, archive.parent]
-    if len(relative.parts) > 1:
-        locations.insert(1, workspace / relative.parent)
+    if len(candidate_relative.parts) > 1:
+        locations.insert(1, workspace / candidate_relative.parent)
     for parent in locations:
         try:
             directory, owner = _allocate_evaluation_directory(parent)
@@ -621,7 +638,11 @@ def _evaluation_directory(
             break
     error = None
     try:
-        source_root = source
+        source_root, workspace_prefix = (source, Path())
+        if source == workspace_source:
+            source_root, workspace_prefix = _evaluation_source_root(source)
+        source = source_root
+        relative = workspace_prefix / candidate_relative
         physical_root = source_root.resolve()
         parent_relative = _relative_to_physical_workspace(original.parent.resolve(), physical_root)
         placement = relative
@@ -651,10 +672,11 @@ def _evaluation_directory(
         except OSError as exc:
             if exc.errno not in {errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}:
                 raise
-            visible = staged = module_path.parent
+            staged = module_path.parent
+            visible = staged / workspace_prefix
         else:
             staged.mkdir(parents=True)
-            visible.symlink_to(staged.relative_to(directory), target_is_directory=True)
+            visible.symlink_to((staged / workspace_prefix).relative_to(directory), target_is_directory=True)
         staged_root = staged
         excluded = {
             directory, owner, Path(os.path.abspath(archive.parent)),
@@ -909,7 +931,7 @@ def _evaluation_directory(
         for worktree, gitdir in worktrees.items():
             _refresh_evaluation_index(worktree, gitdir)
         directory.chmod((parent.stat().st_mode & 0o777) | 0o700)
-        yield parent / visible.relative_to(directory.parent) / relative
+        yield parent / visible.relative_to(directory.parent) / candidate_relative
     except BaseException as exc:
         error = exc
         raise
