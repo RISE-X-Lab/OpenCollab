@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 
 import pytest
 
@@ -153,4 +154,27 @@ async def test_workflow_manifest_snapshots_args_before_execution(tmp_path, exter
     for _ in range(depth):
         recorded, = recorded
     assert recorded == [2.5]
+    assert manifest["evidence_complete"] is True
+
+
+async def test_workflow_manifest_preserves_surrogate_escaped_filename(tmp_path):
+    filename_bytes = b"measurement-\xff.json"
+    filename = os.fsdecode(filename_bytes)
+    inputs = {"files": {filename: "测量"}, "selected": filename}
+    artifacts = tmp_path / "artifacts"
+    receipt = tmp_path / "selected-filename"
+
+    async def flow(_ctx, args):
+        receipt.write_bytes(os.fsencode(args["selected"]))
+        return args["files"][args["selected"]]
+
+    result = await OpenCollab(tmp_path).workflow(flow, inputs, artifacts=artifacts, trace=True)
+
+    assert result.ok and result.output == "测量"
+    assert receipt.read_bytes() == filename_bytes
+    raw_manifest = (artifacts / "workflow.json").read_text(encoding="utf-8")
+    assert "测量" in raw_manifest
+    manifest = json.loads(raw_manifest, parse_constant=_reject_constant)
+    assert manifest["args"] == inputs
+    assert os.fsencode(manifest["args"]["selected"]) == filename_bytes
     assert manifest["evidence_complete"] is True

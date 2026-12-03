@@ -172,7 +172,8 @@ class _BoundedUTF8Writer:
         if not isinstance(text, str):
             raise TypeError("session snapshot writer accepts text only")
         for offset in range(0, len(text), _JSON_WRITE_CHUNK_CHARS):
-            payload = text[offset : offset + _JSON_WRITE_CHUNK_CHARS].encode("utf-8")
+            # Surrogate-escaped filesystem bytes become reversible JSON escapes.
+            payload = text[offset : offset + _JSON_WRITE_CHUNK_CHARS].encode("utf-8", "backslashreplace")
             next_size = self._bytes_written + len(payload)
             if next_size > MAX_SESSION_SNAPSHOT_BYTES:
                 raise SnapshotCapacityError(
@@ -821,7 +822,12 @@ class SessionStore:
     def _append_journal_record_unlocked(self, path: str, record: dict[str, Any]) -> None:
         journal_path = self._journal_path(path)
         payload = self._encode_journal_record(record)
-        payload_size = len(payload.encode("utf-8"))
+        try:
+            payload_size = len(payload.encode("utf-8"))
+        except UnicodeEncodeError:
+            escaped = payload.encode("utf-8", "backslashreplace")
+            payload_size = len(escaped)
+            payload = escaped.decode("utf-8")
         if payload_size > MAX_SESSION_SNAPSHOT_BYTES:
             raise SnapshotCapacityError(
                 "autosave journal record exceeds "

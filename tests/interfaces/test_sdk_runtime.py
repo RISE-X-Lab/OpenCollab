@@ -104,6 +104,34 @@ async def test_agent_uses_real_hardened_runtime_and_persists_evidence(
     assert transcript["messages"][-1]["content"] == "finished"
 
 
+async def test_agent_checkpoint_preserves_surrogate_escaped_filename(tmp_path: Path) -> None:
+    artifacts = tmp_path / "agent-run"
+    snapshot = artifacts / "agent.json"
+    filename = os.fsdecode(b"inventory-\xff.csv")
+    prompt = f"Read {filename}."
+    observed = []
+
+    class InventoryLLM(ReplyLLM):
+        async def complete(self, messages, **kwargs):
+            before_reply = OpenCollab.read_session_snapshot(snapshot)
+            recorded = [row["content"] for row in before_reply["messages"] if row["role"] == "user"]
+            observed.append((recorded, before_reply["session_state"]["used_tokens"]))
+            assert next(row["content"] for row in messages if row["role"] == "user").startswith(prompt)
+            return await super().complete(messages, **kwargs)
+
+    result = await OpenCollab(tmp_path, model="inventory").agent(
+        prompt, tools=[], llm=InventoryLLM(), artifacts=artifacts, trace=False,
+    )
+
+    assert result.ok and result.output == "finished" and result.tokens == 6
+    assert observed == [([prompt], 0)]
+    saved = OpenCollab.read_session_snapshot(snapshot)
+    saved_prompt, = [row["content"] for row in saved["messages"] if row["role"] == "user"]
+    assert saved_prompt.startswith(prompt)
+    assert saved["session_state"]["used_tokens"] == 6
+    assert b"\\udcff" in snapshot.read_bytes()
+
+
 async def test_agent2_persists_string_enum_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     class Prompt(str, Enum):
         FINISH = "finish once"
