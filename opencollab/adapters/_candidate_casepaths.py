@@ -213,9 +213,9 @@ def _case_rename_pairs(old_names: Iterable[str], new_names: Iterable[str]) -> tu
     )
 
 
-async def _untracked_case_names(environment: Any, workspace: str, git: str, *, repository: bool) -> str:
-    command = f"{git} -c core.ignorecase=false ls-files --others -z"
-    operation = "candidate untracked case names"
+async def _case_names(
+    environment: Any, workspace: str, command: str, operation: str, *, repository: bool,
+) -> str:
     result = await environment.exec_cmd(command, timeout=900)
     if (
         getattr(result, "returncode", -1) != 0
@@ -224,9 +224,8 @@ async def _untracked_case_names(environment: Any, workspace: str, git: str, *, r
     ):
         return _complete(result, operation)
 
-    # Ignored entries can be case-only renames, so retain the entire NUL-delimited listing.
     async with _patch_temporary(
-        environment, workspace, "", prefix=".candidate-case-untracked-", repository=repository,
+        environment, workspace, "", prefix=".candidate-case-listing-", repository=repository,
     ) as path:
         quoted = shlex.quote(path)
         _complete(await environment.exec_cmd(f"{command} > {quoted}", timeout=900), operation)
@@ -246,19 +245,25 @@ async def _find_case_renames(
     environment: Any, workspace: str, git: str, *,
     base_revision: str | None = None, worktree_git: str | None = None, repository: bool = True,
 ) -> tuple[tuple[str, str], ...]:
-    untracked = await _untracked_case_names(environment, workspace, git, repository=repository)
+    # Ignored entries can be case-only renames.
+    untracked = await _case_names(
+        environment, workspace, f"{git} -c core.ignorecase=false ls-files --others -z",
+        "candidate untracked case names", repository=repository,
+    )
     staged = ""
     if base_revision is not None:
-        staged = _complete(await environment.exec_cmd(
+        staged = await _case_names(
+            environment, workspace,
             f"{worktree_git or git} diff --cached --no-renames --no-ext-diff --no-textconv "
-            f"--name-only --diff-filter=A -z "
-            f"{shlex.quote(base_revision)} --", timeout=900,
-        ), "candidate staged case names")
+            f"--name-only --diff-filter=A -z {shlex.quote(base_revision)} --",
+            "candidate staged case names", repository=repository,
+        )
     if not untracked and not staged:
         return ()
-    listing = _complete(await environment.exec_cmd(
-        f"{git} ls-files --cached -z", timeout=900,
-    ), "candidate tracked case names")
+    listing = await _case_names(
+        environment, workspace, f"{git} ls-files --cached -z",
+        "candidate tracked case names", repository=repository,
+    )
     others = tuple(filter(None, untracked.split("\0")))
     staged_paths = tuple(filter(None, staged.split("\0")))
     tracked = tuple(dict.fromkeys((*filter(None, listing.split("\0")), *staged_paths)))

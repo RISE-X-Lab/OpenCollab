@@ -117,7 +117,10 @@ async def test_paged_case_listing_preserves_unicode_with_text_receipts(tmp_path,
     monkeypatch.setattr(environment, "exec_cmd", text_receipt)
     try:
         git = f"git -C {shlex.quote(str(repo))}"
-        names = await _candidate_casepaths._untracked_case_names(environment, str(repo), git, repository=True)
+        names = await _candidate_casepaths._case_names(
+            environment, str(repo), f"{git} -c core.ignorecase=false ls-files --others -z",
+            "candidate untracked case names", repository=True,
+        )
         assert names.encode() == native
     finally:
         await environment.cleanup()

@@ -296,6 +296,62 @@ async def test_git_subdirectory_and_local_port_keep_source_index(tmp_path):
     assert (subdir / "module.py").read_text() == "value = 42\n"
     assert (root / "answer.py").read_text() == "def answer():\n    return 1\n"
 
+async def test_linked_team_delivers_increments_beside_ignored_cache_with_large_index(tmp_path):
+    primary = _project(tmp_path / "primary", True)
+    package = primary / "package"
+    package.mkdir()
+    (package / "run.sh").write_text("#!/bin/sh\nprintf 'original\\n'\n")
+    (primary / ".gitignore").write_text("/.build/\n")
+    generated = primary / "vendor" / ("generated_schema_" * 11)
+    generated.mkdir(parents=True)
+    for number in range(2_900):
+        (generated / f"resource_{number:05d}_{'field_' * 30}.json").touch()
+    _git(primary, "add", ".")
+    _git(primary, "commit", "-qm", "Add generated resources and runner")
+    _git(primary, "config", "core.ignorecase", "true")
+    source = tmp_path / "linked"
+    _git(primary, "worktree", "add", "--detach", str(source))
+    assert len(_git(source, "ls-files", "--cached", "-z")) > 1024 * 1024
+
+    cache = source / ".build"
+    cache.mkdir()
+    (cache / "cache.txt").write_text("local build artifact\n")
+    notes = source / "notes.txt"
+    notes.write_text("staged\n")
+    _git(source, "add", "notes.txt")
+    notes.write_text("staged\nunstaged\n")
+    git_directory = Path(os.fsdecode(_git(source, "rev-parse", "--absolute-git-dir").removesuffix(b"\n")))
+    index = (git_directory / "index").read_bytes()
+    worktrees = _git(source, "worktree", "list", "--porcelain")
+    delivered = source / "package/run.sh"
+
+    pool = WorktreePool(str(delivered.parent), use_worktrees=True, enable_adoption=True)
+    try:
+        coder = await pool.acquire("coder")
+        script = Path(coder.workspace) / "run.sh"
+        script.chmod(0o755)
+        execution = await coder.exec_cmd("./run.sh")
+        assert (execution.returncode, execution.stdout) == (0, "original\n")
+        first = await coder.get_diff()
+        assert "old mode 100644\nnew mode 100755" in first
+        await pool.adopt(first)
+        assert subprocess.check_output([str(delivered)], text=True) == execution.stdout
+
+        script.write_text("#!/bin/sh\nprintf 'follow-up\\n'\n")
+        execution = await coder.exec_cmd("./run.sh")
+        assert (execution.returncode, execution.stdout) == (0, "follow-up\n")
+        second = await coder.get_diff()
+        await pool.adopt(await coder.diff_captured(first, second))
+        assert subprocess.check_output([str(delivered)], text=True) == execution.stdout
+    finally:
+        await pool.release()
+
+    assert (git_directory / "index").read_bytes() == index
+    assert _git(source, "worktree", "list", "--porcelain") == worktrees
+    assert notes.read_text() == "staged\nunstaged\n"
+    assert (cache / "cache.txt").read_text() == "local build artifact\n"
+    assert (package / "run.sh").stat().st_mode & 0o111 == 0
+
 @pytest.mark.parametrize("key,value", [
     ("filter.probe.clean", "touch FILTER_EXECUTED; cat"),
     ("diff.probe.textconv", "touch DIFF_EXECUTED; cat"),
