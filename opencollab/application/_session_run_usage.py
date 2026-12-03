@@ -24,6 +24,7 @@ def _own_native_usage() -> Iterator[_UsageOrigin | None]:
         yield origin if _native_usage_observer.get() is not None else None
     finally:
         origin.retry_usage_save = None
+        origin.on_attempt_usage = None
         _native_usage_owner.reset(token)
 
 
@@ -77,9 +78,10 @@ def _same_token_counts(first: Any, second: Any) -> bool:
 
 
 class _UsageOrigin:
-    __slots__ = ("retry_usage_save",)
+    __slots__ = ("on_attempt_usage", "retry_usage_save")
 
     def __init__(self) -> None:
+        self.on_attempt_usage: Callable[[Any], None] | None = None
         self.retry_usage_save: Callable[[], Awaitable[bool]] | None = None
 
     def __deepcopy__(self, _memo: dict[int, Any]) -> _UsageOrigin:
@@ -119,6 +121,12 @@ def _same_serialized_usage(first: Any, second: Any) -> bool:
     first_fields = fields(first)
     return bool(first_fields) and first_fields == fields(second)
 
+def _matches_routed_usage(reported: Any, native: Any) -> bool:
+    raw = getattr(reported, "raw_usage", None)
+    return _same_token_counts(reported, native) and (
+        not raw or _completion_json_value(raw) == _completion_json_value(getattr(native, "raw_usage", None))
+    )
+
 
 @dataclass(eq=False)
 class _UsageSettlement:
@@ -137,7 +145,6 @@ class _ProviderUsageObservation:
     error: BaseException | None
     settlement: _UsageSettlement | None
     task: asyncio.Task[Any] | None
-    revalidated_budget: bool
     prepaid_tokens: int | None = None
 
 
@@ -154,7 +161,6 @@ class _CompletionUsageAccounting:
         self.runner = runner
         self.protected_call = protected_call
         self.tokens = 0
-        self._revalidated_owners: set[object] = set()
         self._attempt_tokens: dict[object | None, int] = {}
         self._callback_usages: dict[object, _UsageSettlement] = {}
         self._native_usages: list[_ProviderUsageObservation] = []
@@ -182,7 +188,7 @@ class _CompletionUsageAccounting:
     def mark_request_revalidated(self) -> None:
         owner = _native_usage_owner.get()
         if owner is not None:
-            self._revalidated_owners.add(owner)
+            owner.on_attempt_usage = self.record_attempt
 
     def settle_provider(self, usage: Any) -> None:
         owner = _native_usage_owner.get()
@@ -197,6 +203,10 @@ class _CompletionUsageAccounting:
         observed = len(self._native_usages)
         self._routed_boundaries[task] = observed
         native = self._find_native_usage(usage)
+        if native is None and getattr(usage, "raw_usage", None):
+            matches = [item for item in self._native_usages if _same_serialized_usage(usage, item.usage)]
+            if len(matches) == 1:
+                native = matches[0]
         if native is not None and _same_token_counts(native.usage, usage):
             if native.settlement is None:
                 native.settlement = self._settle(usage, native.prepaid_tokens or 0, error=native.error)
@@ -209,7 +219,8 @@ class _CompletionUsageAccounting:
         # Resolve those against the returned response before incrementing the budget again.
         attempt_tokens = self._attempt_tokens.pop(None, 0)
         possible_duplicate = native is None and not attempt_tokens and any(
-            (item.settlement is not None or item.prepaid_tokens is not None) and _same_token_counts(item.usage, usage)
+            (item.settlement is not None or item.prepaid_tokens is not None)
+            and _matches_routed_usage(usage, item.usage)
             for item in self._native_usages
         )
         _tag_usage(usage, _UsageOrigin())
@@ -217,18 +228,13 @@ class _CompletionUsageAccounting:
         window = self._native_usages[boundary:observed]
         preceding = [item for item in window if task is not None and item.task is task]
         if possible_duplicate:
-            unpaid = [
+            unsettled = [
                 item for item in window
-                if item.revalidated_budget and item.settlement is None and item.prepaid_tokens is None
-                and _same_token_counts(item.usage, usage)
+                if item.prepaid_tokens is not None and item.settlement is None
+                and _matches_routed_usage(usage, item.usage)
             ]
-            if len(unpaid) == 1:
-                # Charge the owned request before admission revalidates another call.
-                # Keep the ambiguous report separate until completion identifies its source.
-                item = unpaid[0]
-                item.prepaid_tokens = _normalize_completion_usage(item.usage)[1]
-                self._charge(item.prepaid_tokens)
-                preceding = unpaid
+            if len(unsettled) == 1:
+                preceding = unsettled
         predecessor = preceding[0] if len(preceding) == 1 else None
         self._routed_callbacks.append(_RoutedUsageCallback(settlement, boundary, observed, predecessor))
 
@@ -245,12 +251,14 @@ class _CompletionUsageAccounting:
             settlement = None
         if owner in self._attempt_tokens:
             settlement = self._settle(usage, self._attempt_tokens.pop(owner), error=error)
-        revalidated_budget = owner is not None and owner in self._revalidated_owners
-        if owner is not None:
-            self._revalidated_owners.discard(owner)
+        prepaid_tokens = None
+        if settlement is None and owner is not None and owner.on_attempt_usage is not None:
+            # Charge before the next request while keeping the router's usage metadata separate.
+            prepaid_tokens = _normalize_completion_usage(usage)[1]
+            self._charge(prepaid_tokens)
         self._native_usages.append(_ProviderUsageObservation(
             usage, response, getattr(response, "provider_items", None), getattr(response, "transport_timing", None),
-            error, settlement, asyncio.current_task(), revalidated_budget,
+            error, settlement, asyncio.current_task(), prepaid_tokens,
         ))
 
     def _settle(self, usage: Any, attempt_tokens: int = 0, *, error: BaseException | None = None,
@@ -327,6 +335,7 @@ class _CompletionUsageAccounting:
             return False
         native = self._find_native_usage(usage, response)
         final = None
+        unmatched: list[_RoutedUsageCallback] = []
         # A returned response locates its callback across helpers. A discarded result can
         # still have an outer callback from the same task before the next native call.
         for callback in self._routed_callbacks:
@@ -346,7 +355,12 @@ class _CompletionUsageAccounting:
                     target = native
                 elif response is not None and target is not None and target.prepaid_tokens is not None:
                     target = None
-            if target is None or not _same_token_counts(target.usage, reported.usage):
+            if target is None or not (
+                _same_token_counts(reported.usage, target.usage) if returned
+                else _matches_routed_usage(reported.usage, target.usage)
+            ):
+                if not returned and not reported.charged:
+                    unmatched.append(callback)
                 continue
             if target.settlement is None:
                 if target.prepaid_tokens is not None:
@@ -358,6 +372,19 @@ class _CompletionUsageAccounting:
                 if returned:
                     final = target.settlement
             target.settlement.error = target.error
+
+        # A router can copy equal receipts after several native requests. Match
+        # each ambiguous copy once, without transferring its metadata.
+        for callback in unmatched:
+            matches = [
+                item for item in self._native_usages[:callback.observed]
+                if item.prepaid_tokens is not None and item.settlement is None
+                and _matches_routed_usage(callback.settlement.usage, item.usage)
+            ]
+            if matches:
+                target = next((item for item in matches if item is not native), matches[0])
+                target.settlement = self._settle(target.usage, target.prepaid_tokens or 0, error=target.error)
+                self._settlements.remove(callback.settlement)
 
         if native is not None and _same_token_counts(native.usage, usage):
             if native.settlement is None:

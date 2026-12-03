@@ -395,6 +395,8 @@ class LLMClient:
                 try:
                     await request_owner.enter_async_context(request_slot(self.request_pool, self.request_capacity))
                     initial_limit = request_limit()
+                    if on_attempt_usage is None and usage_origin is not None:
+                        on_attempt_usage = usage_origin.on_attempt_usage
                     if on_admitted is not None:
                         on_admitted()
                     if self._anthropic:

@@ -266,6 +266,122 @@ async def test_routed_completion_accounts_for_each_provider(
         assert [event.data["error_type"] for event in usage_events] == ["ResponsesTransientEventError", None]
 
 
+
+@pytest.mark.parametrize("budget", [740, 900])
+@pytest.mark.parametrize("path", [
+    "fallback", "discarded", "native-retry", "independent", "one-copy", "two-copies", "independent-report",
+])
+async def test_revalidated_native_transport_keeps_paid_usage_without_forwarded_callbacks(
+    tmp_path, monkeypatch, budget, path,
+):
+    usage_path = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage_path))
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    monkeypatch.setattr(retry, "extract_retry_after_seconds", lambda _error: 0.0)
+    monkeypatch.setattr(retry.random, "uniform", lambda _lo, _hi: 0.0)
+    requests = []
+    events = []
+    first_tokens = 860 if budget == 740 else 450
+    helper_report = path == "independent-report"
+    copy_receipts = helper_report or path in {"one-copy", "two-copies"}
+    if copy_receipts:
+        first_tokens = 19
+    discarded = copy_receipts or path in {"discarded", "independent"}
+
+    async def handle(request):
+        route = request.url.path.split("/")[1]
+        body = json.loads(request.content)
+        requests.append((route, body.get("max_output_tokens", body.get("max_tokens"))))
+        if route == "primary":
+            first = len(requests) == 1
+            tokens = first_tokens if first else 19
+            output_tokens = 17 if copy_receipts else 11
+            spec = {
+                "kind": "failed" if first and not discarded else "answer",
+                "text": "Inventory total confirmed.",
+                "usage": {
+                    "input_tokens": tokens - output_tokens, "output_tokens": output_tokens, "total_tokens": tokens,
+                },
+            }
+            content_type, payload = _payload(body, spec)
+            return http_response(request, 200, headers={"content-type": content_type}, content=payload)
+        result = completion_http_response(request, text="Inventory total confirmed.", output_tokens=17)
+        if helper_report and len(requests) == 3:
+            payload = result.json()
+            payload["usage"]["prompt_tokens_details"] = {"cached_tokens": 1}
+            return http_response(request, 200, json=payload)
+        return result
+
+    class Router(LLMClient):
+        async def complete(
+            self, messages, *, before_request=None, on_admitted=None,
+            on_attempt_usage=None, on_usage=None, **kwargs,
+        ):
+            assert before_request is not None
+            controls = {} if path == "independent" else {
+                "before_request": before_request, "on_admitted": on_admitted,
+            }
+            try:
+                primary = await super().complete(messages, **kwargs, **controls)
+            except ResponsesProtocolError:
+                assert path == "fallback"
+            else:
+                if path == "native-retry":
+                    return primary
+                if copy_receipts:
+                    fallback = await backup.complete(messages, **kwargs, **controls)
+                    reports = (primary, fallback) if path == "two-copies" else (primary,)
+                    for response in reports:
+                        on_usage(Usage(**(_serialized_usage(response.usage) | {"raw_usage": {}})))
+                    if helper_report:
+                        independent = await backup.complete(messages, **kwargs)
+                        on_usage(Usage(**_serialized_usage(independent.usage)))
+                    return fallback
+            return await backup.complete(
+                messages, **kwargs, before_request=before_request, on_admitted=on_admitted,
+                on_attempt_usage=on_attempt_usage, on_usage=on_usage,
+            )
+
+    install_sdk_transport(monkeypatch, "openai", handle)
+    options = dict(api_key=__name__, context_window=40_000)
+    artifacts = tmp_path / "artifacts"
+    async with (
+        Router(**options, base_url="https://test.invalid/primary/v1", wire_protocol="responses",
+               max_retries=int(path == "native-retry")) as router,
+        LLMClient(**options, base_url="https://test.invalid/backup/v1", wire_protocol="chat_completions",
+                  max_retries=0) as backup,
+    ):
+        result = await OpenCollab(
+            tmp_path, config={"llm_timeout": 5, "max_output_tokens": 1024},
+        ).agent(
+            "Report the inventory total.", llm=router, tools=[], budget=budget, artifacts=artifacts,
+            trace=False, run_control=RunControl(on_event=events.append), system_prompt="Report the result briefly.",
+        )
+
+    session_owned = path != "independent"
+    stopped = session_owned and first_tokens > budget
+    later_tokens = 0 if stopped else 19 * (1 + helper_report)
+    expected = (first_tokens if session_owned else 0) + later_tokens
+    if stopped:
+        assert len(requests) == 1
+        assert result.status == "stopped" and "budget exhausted before model call" in result.reason
+        assert result.output == ""
+    else:
+        assert len(requests) == 2 + helper_report
+        target = "primary" if path == "native-retry" else "backup"
+        reduction = first_tokens if session_owned else 0
+        assert requests[1] == (target, requests[0][1] - reduction)
+        assert result.status == "completed", result.reason
+        assert result.output == "Inventory total confirmed."
+
+    snapshot = OpenCollab.read_session_snapshot(artifacts / "agent.json")
+    ledger = [json.loads(line) for line in usage_path.read_text().splitlines()]
+    assert result.tokens == snapshot["session_state"]["used_tokens"] == expected
+    assert sum(event.data["total_tokens"] for event in events if event.type == "usage") == expected
+    assert sum(row["usage"]["total_tokens"] for row in ledger) == first_tokens + later_tokens
+
+
 @pytest.mark.parametrize("parallel", [False, True])
 @pytest.mark.parametrize("retried,tight_budget", [(False, False), (True, False), (False, True)])
 @pytest.mark.parametrize("serialization", [
