@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shlex
 import sys
@@ -158,6 +159,7 @@ async def test_weave_resumes_only_generation_without_work(tmp_path, monkeypatch,
         assert inventory.read_text() == "42\n"
     if legacy:
         group["status"] = "checked"
+        group["result"].pop("retryable_without_work", None)
 
     first_requests = len(requests)
     recovering = True
@@ -182,5 +184,125 @@ async def test_weave_resumes_only_generation_without_work(tmp_path, monkeypatch,
     assert resumed.tokens == additional_tokens
     ledger = [json.loads(line) for line in usage.read_text().splitlines()] if usage.exists() else []
     assert resumed.output["total_tokens"] == spent + additional_tokens == sum(
+        (row.get("usage") or {}).get("total_tokens", 0) for row in ledger
+    )
+
+
+@pytest.mark.parametrize("interruption", [
+    "generation-deadline", "late-generation-response", "partial-generation-deadline",
+    "repair-deadline", "repair-http-timeout",
+])
+async def test_weave_resumes_after_the_solver_stops_before_first_response(tmp_path, monkeypatch, interruption):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    inventory = workspace / "inventory.txt"
+    (workspace / "verify.py").write_text(
+        "from pathlib import Path\n"
+        "inventory = Path('inventory.txt')\n"
+        "value = inventory.read_text().strip() if inventory.exists() else 'missing'\n"
+        "with Path('checks.txt').open('a') as checks:\n"
+        "    checks.write(value + '\\n')\n"
+        "assert value == '42'\n"
+        "print('INVENTORY_VERIFIED')\n"
+    )
+    repair_interrupted = interruption.startswith("repair-")
+    late = interruption == "late-generation-response"
+    partial = interruption == "partial-generation-deadline"
+    usage = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage))
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    resuming = False
+    requests = []
+
+    async def respond(request):
+        messages = json.loads(request.content)["messages"]
+        prompt = next(row["content"] for row in messages if row["role"] == "user")
+        repair = prompt.startswith("Repair the failures")
+        receipt = any(row["role"] == "tool" for row in messages)
+        requests.append((resuming, repair, receipt))
+        if not resuming:
+            if repair_interrupted and (not repair or interruption == "repair-http-timeout"):
+                return http_response(request, 408 if repair else 503, json={"error": {
+                    "message": "Temporary service condition",
+                }})
+            if not partial or receipt:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    if not late:
+                        raise
+        if receipt:
+            return completion_http_response(request, text="Inventory saved.")
+        return _tool_response(request, "chat", [
+            tool_call("inventory-write", "file_write", json.dumps({
+                "mode": "create", "path": inventory.name, "overwrite": True,
+                "content": "41\n" if partial and not resuming else "42\n",
+            })),
+        ], "")
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    args = {
+        "groups": [{"id": "inventory", "prompt": "Write inventory.txt with the audited count."}],
+        "check_commands": [{
+            "command": f"{shlex.quote(sys.executable)} verify.py", "expected_output": "INVENTORY_VERIFIED",
+        }],
+    }
+
+    async def run(config, saved=None):
+        client = OpenCollab(
+            workspace, provider="openai", model="gpt-4o", api_key=tmp_path.name,
+            base_url="https://fixture.invalid/v1", config={
+                "wire_protocol": "chat_completions", "llm_max_retries": 0, "llm_stream_chat": False,
+            },
+        )
+        options = {**args, "config": config}
+        if saved is not None:
+            options["state"] = saved
+        return await client.workflow(
+            "weave", options, budget=20_000, limit_mode="explicit", trace=False,
+            run_id="inventory-resume", timeout=15,
+        )
+
+    config = {"max_repair_rounds": int(repair_interrupted), "cleanup_seconds": 0.2}
+    if repair_interrupted:
+        config["repair_timeout"] = 1.25
+    else:
+        config["agent_seconds"] = 1.75
+    first = await run(config)
+    assert first.ok and first.metrics["cleanup_quiesced"] and not first.output["delivery_ok"]
+    assert first.tokens == (4 if partial or late else 0)
+    if repair_interrupted:
+        assert requests == [(False, False, False), (False, True, False)]
+        repair, = first.output["repair_rounds"]
+        assert repair["reason"] == (
+            "run failed: APIStatusError" if interruption == "repair-http-timeout" else "timeout"
+        )
+    else:
+        assert requests == ([(False, False, False), (False, False, True)] if partial else [(False, False, False)])
+        assert first.output["groups"]["1"]["result"]["reason"] == "timeout"
+    assert inventory.exists() is partial
+    checks = workspace / "checks.txt"
+    assert checks.read_text().splitlines() == (
+        ["41", "41"] if partial else ["missing"] * (3 if repair_interrupted else 2)
+    )
+
+    checkpoint = tmp_path / "state.json"
+    checkpoint.write_text(json.dumps(first.output["state"]))
+    saved = json.loads(checkpoint.read_text())
+    resuming = True
+    resumed = await run({"max_repair_rounds": int(repair_interrupted or partial)}, saved)
+    assert resumed.ok and resumed.metrics["cleanup_quiesced"] and resumed.output["delivery_ok"]
+    assert [item for item in requests if item[0]] == [(True, partial, False), (True, partial, True)]
+    assert inventory.read_text() == "42\n"
+    assert checks.read_text().splitlines()[-2:] == (["41", "42"] if partial else ["42", "42"])
+    assert resumed.output["verification"]["report"]["checks"][0]["matched"]
+    same_generation = (
+        resumed.output["groups"]["1"]["result"]["session_id"] == saved["groups"]["1"]["result"]["session_id"]
+    )
+    assert same_generation is partial
+    ledger = [json.loads(line) for line in usage.read_text().splitlines()]
+    assert resumed.tokens == 8
+    assert resumed.output["total_tokens"] == first.tokens + resumed.tokens == sum(
         (row.get("usage") or {}).get("total_tokens", 0) for row in ledger
     )

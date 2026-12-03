@@ -89,24 +89,23 @@ def _verification_completed(executed: bool, report: object) -> bool:
         and any(report.get(field) is True for field in ("timed_out", "evidence_incomplete"))
     )
 
-def _failed_first_request(result: object, changed_files: object) -> bool:
+def _retryable_without_work(result: object, changed_files: object) -> bool:
+    if not isinstance(result, Mapping) or not isinstance(changed_files, (list, tuple)) or changed_files:
+        return False
+    if "retryable_without_work" in result:
+        return result["retryable_without_work"] is True
     return (
-        isinstance(result, Mapping)
-        and result.get("status") == "failed"
-        and result.get("steps") == 1
+        result.get("status") == "failed" and result.get("steps") == 1
         and "output" in result and result["output"] is None
-        and isinstance(changed_files, (list, tuple)) and not changed_files
+        and result.get("reason") in (
+            "run failed: InternalServerError", "run failed: ResponsesTransientEventError",
+            "run failed: RateLimitError", "run failed: ConflictError",
+            "run failed: APITimeoutError", "run failed: APIConnectionError",
+        )
     )
 
-def _recorded_provider_failure(result: Any, changed_files: object) -> bool:
-    return _failed_first_request(result, changed_files) and result.get("reason") in (
-        "run failed: InternalServerError", "run failed: ResponsesTransientEventError",
-        "run failed: RateLimitError", "run failed: ConflictError",
-        "run failed: APITimeoutError", "run failed: APIConnectionError",
-    )
-
-def _legacy_provider_failure(group: Mapping[str, Any]) -> bool:
-    if not _recorded_provider_failure(group.get("result"), group.get("changed_files")):
+def _retryable_saved_group(group: Mapping[str, Any]) -> bool:
+    if not _retryable_without_work(group.get("result"), group.get("changed_files")):
         return False
     verification = group.get("verification")
     return group.get("status") == "generated" or (
@@ -460,11 +459,17 @@ class _WeaveRun:
         config, state, adapter = self.config, self.state, self.adapter
         last_extended, last_notice, compactions = 0, None, 0
         admission_error: Exception | None = None
+        completion_received = False
+        previous_failures = len(self.ctx.agent_failures)
 
         def event(observation: RunEvent) -> None:
-            nonlocal compactions
+            nonlocal compactions, completion_received
             if observation.session_id:
                 state.observe(label, observation.session_id, observation.used_tokens, observation.steps)
+            # Late responses contribute usage after their tool calls can no longer run.
+            if observation.type == "usage" and observation.data.get("purpose") == "completion" \
+                    and not observation.data.get("late") and observation.data.get("error_type") is None:
+                completion_received = True
             if observation.type == "context_shaping":
                 reports = observation.data.get("reports", [observation.data])
                 compactions += sum(row.get("rung") in {"tool_output_clear", "old_history_snip", "auto_compact"}
@@ -537,10 +542,22 @@ class _WeaveRun:
             raise RuntimeError("agent cleanup is incomplete")
         if result.observation_errors:
             raise RuntimeError("run observations failed")
+        retryable = False
+        if result.steps <= 1 and result.output is None and not completion_received:
+            retryable = (result.status == "stopped" and result.reason == "timeout") or (
+                result.status == "failed" and result.steps == 1 and any(
+                    row.get("label") == label and (
+                        row.get("status_code") in (408, 409, 429)
+                        or row.get("status_code") in range(500, 600)
+                        or row.get("exception_type") in ("APITimeoutError", "APIConnectionError")
+                    )
+                    for row in self.ctx.agent_failures[previous_failures:]
+                )
+            )
         return {"status": result.status, "reason": result.reason, "tokens": result.tokens,
                 "steps": result.steps, "session_id": result.session_id, "output": result.output,
                 "soft_budget_tokens": result.soft_budget_tokens, "hard_budget_tokens": result.hard_budget_tokens,
-                "compactions": compactions}
+                "compactions": compactions, "retryable_without_work": retryable}
 
     async def check(self, targets: tuple[str, ...] | None, seconds: float | None) -> WeaveCheck:
         check = await self.adapter.verify(self.ctx, targets, seconds)
@@ -674,13 +691,13 @@ class _WeaveRun:
         deadline, completed, stop = time.monotonic() + window, [], "all_groups_attempted"
         delivery_was_verified = state.data.get("delivery_ok") is True
         repair_may_have_work = any(
-            not _recorded_provider_failure(row.get("result", row), ()) for row in state.data["repair_rounds"]
+            not _retryable_without_work(row.get("result", row), ()) for row in state.data["repair_rounds"]
         )
         retry_failed_generation = not (delivery_was_verified or repair_may_have_work)
         self.persist()
         for number, group in enumerate(self.groups, 1):
             saved = state.data["groups"].get(str(number))
-            if saved and retry_failed_generation and _legacy_provider_failure(saved):
+            if saved and retry_failed_generation and _retryable_saved_group(saved):
                 saved["status"] = "generation_failed"
             if saved and saved.get("status") == "generation_failed" and not retry_failed_generation:
                 if delivery_was_verified:
@@ -735,7 +752,6 @@ class _WeaveRun:
                     stop = "main_budget_steps_or_time_reserve"
                     break
                 label = f"group-{number}"
-                previous_failures = len(self.ctx.agent_failures)
                 info = await self.solve(prompt, soft=budget, hard=cap,
                                         steps=pass_steps, seconds=_optional(timeout), label=label)
                 if info["session_id"] is None and info["reason"] == "timeout":
@@ -743,17 +759,8 @@ class _WeaveRun:
                     break
                 after = dict(self.adapter.source_snapshot())
                 changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
-                provider_failed = _failed_first_request(info, changed) and any(
-                    row.get("label") == label
-                    and (
-                        row.get("status_code") in (408, 409, 429)
-                        or row.get("status_code") in range(500, 600)
-                        or row.get("exception_type") in ("APITimeoutError", "APIConnectionError")
-                    )
-                    for row in self.ctx.agent_failures[previous_failures:]
-                )
                 saved = {
-                    "status": "generation_failed" if provider_failed else "generated",
+                    "status": "generation_failed" if _retryable_without_work(info, changed) else "generated",
                     "changed_files": changed, "result": info,
                 }
                 state.data["groups"][str(number)] = saved
