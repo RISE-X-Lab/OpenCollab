@@ -40,15 +40,18 @@ from opencollab.application.session_run import SessionRunUseCase
 from opencollab.application.session_snapshot import (
     _restore_active_turn_start,
     _restore_anthropic_history,
+    _restore_history_summary,
     _restore_pending_row,
     _restore_phase,
     _restore_queued_external_user_turn,
     _serialize_anthropic_history,
+    _serialize_history_summary,
     _serialize_pending_row,
     _snapshot_int,
     _snapshot_nonnegative_float,
     _snapshot_nonnegative_int,
 )
+from opencollab.application.shaping import AutoCompactShaper, ShaperPipeline
 from opencollab.application.tool_execution import ToolExecutionUseCase
 from opencollab.domain.agent import Agent
 from opencollab.domain.events import SessionRuntimeEvent as SessionEvent
@@ -709,6 +712,7 @@ class Session:
             raw_state.get("pending_external_user_turn"), restored.messages
         )
         restored.anthropic_history = _restore_anthropic_history(raw_state.get("anthropic_history"), restored.messages)
+        restored.history_summary = _restore_history_summary(raw_state.get("history_summary"), restored.messages)
         restored_turn_start = _restore_active_turn_start(
             raw_state.get("active_turn_start_message_index"), restored.messages
         )
@@ -1066,6 +1070,19 @@ class Session:
                 self._loop_checkpoint_prefix = []
                 self._loop_checkpoint_step = -1
                 self._restore_auto_save_tracking(snapshot)
+                self._restore_history_summary_cache()
+
+    def _restore_history_summary_cache(self) -> None:
+        summary = self.state.history_summary
+        if summary is None:
+            return
+        pending = [self.runner.shaper]
+        while pending:
+            shaper = pending.pop()
+            if isinstance(shaper, ShaperPipeline):
+                pending.extend(shaper._shapers)
+            elif isinstance(shaper, AutoCompactShaper) and shaper.summarizer is self._context_summarizer:
+                shaper._restore_summary(*summary)
 
     def _open_tool_call_ids(
         self,
@@ -1311,6 +1328,8 @@ class Session:
         }
         if self.run_id is not None:
             meta["run_id"] = self.run_id
+        if state.history_summary is not None:
+            meta["session_state"]["history_summary"] = _serialize_history_summary(state)
         if state is self.state:
             if state.step_count != self._loop_checkpoint_step or state.phase in {
                 SessionPhase.AUTOSAVING, SessionPhase.AWAITING_EVENTS, SessionPhase.DONE,

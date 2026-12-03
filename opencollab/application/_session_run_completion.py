@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import logging
 import re
@@ -1070,6 +1071,15 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             messages, tools, thinking=thinking, thinking_params=thinking_params,
             required_output_tokens=required_output_tokens, allow_budget_recovery=allow_budget_recovery,
         )
+
+    async def _checkpoint_history_summary(self, segment: list[dict], summary: str) -> None:
+        if not segment:
+            return
+        self.state.history_summary = copy.deepcopy(segment), summary
+        if self.provider_usage_checkpoint is not None:
+            checkpoint = self.provider_usage_checkpoint()
+            if checkpoint is not None:
+                await await_owned_operation(checkpoint, propagate_cancellation=True)
 
     async def _invoke_summary(
         self, complete: Callable[..., Awaitable[CompletionResponse]], messages: list[dict],

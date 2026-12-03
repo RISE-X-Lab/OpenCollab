@@ -185,6 +185,7 @@ class SessionState:
     # Native Anthropic requests retain their compacted view beside the complete
     # transcript. Later thinking is bound to this view, including after restore.
     anthropic_history: dict[str, Any] | None = field(default=None, kw_only=True)
+    history_summary: tuple[list[dict[str, Any]], str] | None = field(default=None, kw_only=True)
     used_tokens: int = 0
     # Real size (provider ``input_tokens``) of the current context as of the
     # last LLM call. 0 means "no real measurement yet — fall back to estimate".
@@ -342,6 +343,7 @@ class SessionState:
         self.messages = rebuilt_messages
         self.message_timestamps = timestamps
         self.anthropic_history = None
+        self.history_summary = None
 
     def add_used_tokens(self, tokens: int) -> None:
         if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:

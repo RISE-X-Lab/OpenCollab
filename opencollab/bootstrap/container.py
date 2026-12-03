@@ -146,6 +146,7 @@ def _build_summarizer(
     provider_retry_budget: Any | None = None,
     completion_handler: Callable[..., Awaitable[Any]] | None = None,
     output_limit: Callable[..., int] | None = None,
+    on_summary: Callable[[list[dict[str, Any]], str], Awaitable[None]] | None = None,
 ) -> ReadTimeSummarizer:
     """Build the read-time summarizer that powers ``AutoCompactShaper``.
 
@@ -243,6 +244,7 @@ def _build_summarizer(
         max_output_tokens=max_output_tokens,
         estimate_tokens=_estimate_summary_tokens,
         output_limit=_summary_output_limit if output_limit is not None else None,
+        on_summary=on_summary,
     )
 
 
@@ -548,6 +550,7 @@ def build_session_runtime(
             provider_retry_budget,
             completion_handler=runner._invoke_summary,
             output_limit=runner._request_output_limit,
+            on_summary=runner._checkpoint_history_summary if auto_save_path else None,
         )
         shaper_options = resolved_context.shaper_options()
         shaper_options["max_output_tokens"] = getattr(agent, "max_tokens_per_step", DEFAULT_MAX_TOKENS_PER_STEP)
