@@ -131,7 +131,7 @@ topology:
         try:
             return await app.team(
                 "Report the inventory.", config=config, budget=50_000, prebuild_team=True, use_worktrees=False,
-                timeout=deadline, cleanup_timeout=.1,
+                timeout=deadline, cleanup_timeout=None if stop == "none" else .1,
                 artifacts=tmp_path / "artifacts", trace=False,
             )
         except asyncio.CancelledError as exc:
@@ -166,7 +166,9 @@ topology:
                 if not finishes_on_cancel:
                     assert result.metrics["execution_quiesced"] is False
             else:
-                assert (result.status, result.output, result.tokens) == ("completed", "Inventory approved.", 5)
+                assert (result.status, result.output, result.tokens) == (
+                    "completed", "Inventory approved.", 5,
+                ), result.reason
         if stop != "none" and not finishes_on_cancel:
             assert not setup_done.is_set() and not pool_released.is_set()
             assert checkout.is_dir() and not requests
