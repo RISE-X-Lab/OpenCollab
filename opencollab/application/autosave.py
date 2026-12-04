@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextvars import copy_context
 from typing import Callable
 
 from opencollab.application.ports import EventPublisherPort
 from opencollab.domain.events import SessionRuntimeEvent as SessionEvent
 
-SaveOperation = Callable[[], None]
+# A returned diagnostic belongs to an already durable save. A raised error
+# means the save has not been confirmed.
+SaveOperation = Callable[[], Exception | None]
 PrepareSave = Callable[[], SaveOperation | None]
 
 SAVE_TRIGGERS = frozenset(
@@ -18,22 +21,22 @@ SAVE_TRIGGERS = frozenset(
 
 logger = logging.getLogger(__name__)
 
-def _run_save(operation: SaveOperation) -> Exception | None:
+def _run_save(operation: SaveOperation) -> tuple[bool, Exception | None]:
     try:
-        operation()
+        diagnostic = operation()
     except BaseException as exc:
         if isinstance(exc, Exception):
-            return exc
+            return False, exc
         error = RuntimeError(f"auto-save raised {type(exc).__name__}: {exc}")
         error.__cause__ = exc
-        return error
-    return None
+        return False, error
+    return True, diagnostic if isinstance(diagnostic, Exception) else None
 
 class AutoSaveSubscriber(EventPublisherPort):
     """Persist consistent snapshots through one owned background worker.
 
     ``prepare_fn`` freezes mutable state on the event loop, then the worker
-    runs file I/O via ``asyncio.to_thread``. Production saves append journal
+    runs file I/O in the default executor. Production saves append journal
     records and periodically compact them into an atomic base snapshot.
     Pending generations coalesce to the latest state while a write is active.
 
@@ -54,6 +57,9 @@ class AutoSaveSubscriber(EventPublisherPort):
         self._last_error: Exception | None = None
         self._failure_count = 0
         self._pending = False
+        self._pending_admission: asyncio.Future[None] | None = None
+        self._pending_results: list[asyncio.Future[bool | Exception]] = []
+        self._step_end_save: tuple[SessionEvent, asyncio.Future[bool | Exception]] | None = None
 
     @property
     def last_error(self) -> Exception | None:
@@ -72,16 +78,38 @@ class AutoSaveSubscriber(EventPublisherPort):
     async def emit(self, event: SessionEvent) -> None:
         if event.type not in SAVE_TRIGGERS:
             return
-        self._enqueue()
+        if event.type == "step_end":
+            _, result = self.enqueue_with_result()
+            self._step_end_save = event, result
+        else:
+            self._enqueue()
         # Let the owned worker freeze the first pending generation before the
         # caller continues mutating session state, without waiting for I/O.
         await asyncio.sleep(0)
 
-    def enqueue(self) -> asyncio.Task[None] | None:
-        """Flush the latest generation through the owned persistence worker."""
-        return self._enqueue()
+    async def wait_for_step_save(self, event: SessionEvent) -> bool | Exception:
+        step = self._step_end_save
+        if step is not None and step[0] is event:
+            result = step[1]
+        else:
+            _, result = self.enqueue_with_result()
+        return await asyncio.shield(result)
 
-    def _enqueue(self) -> asyncio.Task[None]:
+    def enqueue(self, *, after: asyncio.Future[None] | None = None) -> asyncio.Task[None]:
+        """Queue a save, optionally waiting for writer admission before capture."""
+        return self._enqueue(after=after)
+
+    def enqueue_with_result(self) -> tuple[asyncio.Task[None], asyncio.Future[bool | Exception]]:
+        """Report whether this or a newer coalesced snapshot was saved."""
+        result: asyncio.Future[bool | Exception] = asyncio.get_running_loop().create_future()
+        return self._enqueue(result), result
+
+    def _enqueue(
+        self,
+        result: asyncio.Future[bool | Exception] | None = None,
+        *,
+        after: asyncio.Future[None] | None = None,
+    ) -> asyncio.Task[None]:
         """Queue one generation, coalescing it behind an active write."""
         loop = asyncio.get_running_loop()
         self._pending = True
@@ -92,6 +120,10 @@ class AutoSaveSubscriber(EventPublisherPort):
                 self._record_failure(error)
                 raise error
             owner = None
+        if result is not None:
+            self._pending_results.append(result)
+        if after is not None:
+            self._pending_admission = after
         if owner is not None and not owner.done():
             return owner
         owner = loop.create_task(self._drain_latest())
@@ -100,31 +132,52 @@ class AutoSaveSubscriber(EventPublisherPort):
         owner.add_done_callback(self._save_done)
         return owner
 
-    def _prepare_operation(self) -> SaveOperation | None:
-        if self._prepare is None:
-            return self._save
-        try:
-            return self._prepare()
-        except Exception as exc:
-            self._record_failure(exc)
-            return None
-
     async def _drain_latest(self) -> None:
         cancelled = False
+        waiting: list[asyncio.Future[bool | Exception]] = []
+        latest_failure: Exception | None = None
         while self._pending:
             self._pending = False
-            operation = self._prepare_operation()
-            if operation is not None:
-                write = asyncio.create_task(asyncio.to_thread(_run_save, operation))
+            waiting.extend(self._pending_results)
+            self._pending_results.clear()
+            admission, self._pending_admission = self._pending_admission, None
+            try:
+                if admission is not None:
+                    cancelled = await self._wait_owned(admission) or cancelled
+                    if admission.cancelled():
+                        raise RuntimeError("auto-save writer admission was cancelled")
+                    admission.result()
+                operation = self._save if self._prepare is None else self._prepare()
+            except Exception as exc:
+                saved = False
+                error = exc
+            else:
+                if operation is None:
+                    continue
+                # Submit before a short-lived loop can cancel its remaining tasks.
+                loop = asyncio.get_running_loop()
+                write = loop.run_in_executor(None, copy_context().run, _run_save, operation)
                 cancelled = await self._wait_owned(write) or cancelled
-                error = write.result()
-                if error is not None:
-                    self._record_failure(error)
+                saved, error = write.result()
+            if error is not None:
+                self._record_failure(error)
+                if not saved:
+                    if waiting:
+                        latest_failure = error
+                    continue
+            for result in waiting:
+                if not result.done():
+                    result.set_result(True)
+            waiting.clear()
+            latest_failure = None
+        for result in waiting:
+            if not result.done():
+                result.set_result(latest_failure if latest_failure is not None else False)
         if cancelled:
             raise asyncio.CancelledError
 
     @staticmethod
-    async def _wait_owned(owner: asyncio.Task[object]) -> bool:
+    async def _wait_owned(owner: asyncio.Future[object]) -> bool:
         """Finish one submitted save while preserving caller cancellation."""
         cancelled = False
         while not owner.done():

@@ -12,7 +12,7 @@ import json
 import re
 from typing import Any, Callable
 
-from opencollab.adapters.llm._attempt_usage import _combine_attempt_usage
+from opencollab.adapters.llm._attempt_usage import _combine_attempt_usage, _optional_usage_int
 from opencollab.adapters.llm.first_token import NOT_STREAMED, begin_attempt
 from opencollab.adapters.llm.retry import RetryTimeBudget, with_retry
 from opencollab.adapters.llm.tool_contracts import (
@@ -29,9 +29,10 @@ from opencollab.adapters.llm.types import (
     rescue_empty_turn,
     to_plain_data,
 )
-from opencollab.domain.token_estimation import estimate_request_tokens
+from opencollab.domain.token_estimation import estimate_request_tokens, estimate_tokens
 
 _ANTHROPIC_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_USAGE_COUNTERS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 _ANTHROPIC_VERSION_RE = re.compile(
     r"^claude-(?P<family>opus|sonnet|haiku|fable|mythos)-"
     r"(?P<major>\d+)(?:-(?P<minor>\d+))?(?:-|$)"
@@ -248,12 +249,15 @@ def _merge_anthropic_reasoning_effort(
 def _estimate_request_tokens(messages: list[dict], tools: list[dict] | None) -> int:
     """Reserve the native input projection with the shared framing allowances."""
     system_parts, anthropic_messages = convert_to_anthropic_messages(messages)
-    if system_parts:
-        # Price the top-level system text as one message after the same join
-        # used by the request builder. Native assistant blocks already replace
-        # their recorded content, reasoning, and tool-call aliases.
-        anthropic_messages.insert(0, {"role": "system", "content": "\n\n".join(system_parts)})
     converted_tools = [_convert_tool(tool) for tool in normalize_function_tools(tools)]
+    system = "\n\n".join(system_parts) if system_parts else None
+    return _estimate_native_request_tokens(anthropic_messages, converted_tools, system)
+
+def _estimate_native_request_tokens(
+    anthropic_messages: list[dict], converted_tools: list[dict] | None, system: str | None,
+) -> int:
+    if system is not None:
+        anthropic_messages = [{"role": "system", "content": system}, *anthropic_messages]
     return estimate_request_tokens(anthropic_messages, converted_tools)
 
 def _build_request_kwargs(
@@ -413,16 +417,18 @@ async def complete_anthropic(
         if failed_usages and (usage := failed_usages[-1]) is not None and on_attempt_usage is not None:
             on_attempt_usage(usage)
 
+    def estimate_input() -> int:
+        return _estimate_native_request_tokens(kwargs["messages"], kwargs.get("tools"), kwargs.get("system"))
+
     async def request_once() -> LLMResponse:
         resp = None
         try:
             begin_attempt(streamed=False, unavailable_reason=NOT_STREAMED)
             create = client.messages.create
             resp = await create(**_sdk_sampling_kwargs(create, kwargs))
-            return _parse_response(resp)
+            return _parse_response(resp, estimate_input=estimate_input)
         except BaseException as exc:
-            usage = _parse_usage(resp.usage) if resp is not None else getattr(exc, "usage", None)
-            failed_usages.append(usage)
+            failed_usages.append(_failed_attempt_usage(resp, exc))
             raise
 
     try:
@@ -458,7 +464,7 @@ def _sdk_sampling_kwargs(create: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
         "extra_body": {**kwargs.get("extra_body", {}), **moved},
     }
 
-def _parse_response(resp: Any) -> LLMResponse:
+def _parse_response(resp: Any, *, estimate_input: Callable[[], int] | None = None) -> LLMResponse:
     content = ""
     thinking_text = ""
     provider_content: list[dict[str, Any]] = []
@@ -480,17 +486,29 @@ def _parse_response(resp: Any) -> LLMResponse:
                 "function": {"name": block.name, "arguments": json.dumps(block.input)},
             })
 
+    def estimate_output() -> int:
+        generated = [content, thinking_text]
+        for call in tool_calls:
+            function = call["function"]
+            generated.extend((function["name"], function["arguments"]))
+        text = "".join(generated)
+        return estimate_tokens(text) if text else 0
+
+    usage = _parse_usage(
+        getattr(resp, "usage", None), estimate_input=estimate_input, estimate_output=estimate_output,
+    )
     # Keep the thinking text for trajectory observability; the shared rescue
     # rung falls back to it only when the turn is otherwise empty.
     reasoning = thinking_text or None
-    content = rescue_empty_turn(content, tool_calls, reasoning)
+    content, content_from_reasoning = rescue_empty_turn(content, tool_calls, reasoning)
 
     return LLMResponse(
         content=content or None,
         tool_calls=tool_calls,
-        usage=_parse_usage(resp.usage),
+        usage=usage,
         finish_reason=resp.stop_reason,
         reasoning=reasoning,
+        content_from_reasoning=content_from_reasoning,
         provider_model=(
             value
             if isinstance((value := getattr(resp, "model", None)), str) and value
@@ -539,37 +557,66 @@ def _serialize_content_block(block: Any) -> dict[str, Any]:
         "input": copy.deepcopy(block.input),
     }
 
-def _parse_usage(usage: Any) -> Usage:
-    """Build a corrected ``Usage`` from an Anthropic usage object.
+def _parse_usage(
+    usage: Any,
+    *,
+    estimate_input: Callable[[], int] | None = None,
+    estimate_output: Callable[[], int] | None = None,
+) -> Usage:
+    raw = {
+        key: usage.get(key) if isinstance(usage, dict) else getattr(usage, key, None)
+        for key in (*_USAGE_COUNTERS, "output_tokens_details")
+    }
+    uncached_input = _optional_usage_int(raw, "input_tokens")
+    output = _optional_usage_int(raw, "output_tokens")
+    if uncached_input is not None:
+        for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            if raw[key] is None:
+                raw[key] = 0
+    cache_read = _optional_usage_int(raw, "cache_read_input_tokens")
+    cache_creation = _optional_usage_int(raw, "cache_creation_input_tokens")
+    raw["output_tokens_details"] = to_plain_data(raw["output_tokens_details"])
+    thinking_tokens = _optional_usage_int(raw["output_tokens_details"], "thinking_tokens")
 
-    When prompt caching is active the Messages API splits input into three
-    fields: ``input_tokens`` (uncached input newly processed),
-    ``cache_read_input_tokens`` (read from cache), and
-    ``cache_creation_input_tokens`` (written to cache). ``input_tokens`` does
-    NOT include the cached portions, so the true input the model processed is
-    the sum of all three. We fold them into the accounted ``input_tokens`` so
-    the token budget can't run slow. Cache attributes are read defensively
-    since the SDK object may not carry them when caching is off.
-    """
-    cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
-    cache_creation = getattr(usage, "cache_creation_input_tokens", 0) or 0
-    uncached_input = getattr(usage, "input_tokens", 0) or 0
-    output_details = to_plain_data(getattr(usage, "output_tokens_details", None))
-    thinking_tokens = output_details.get("thinking_tokens") if isinstance(output_details, dict) else None
+    # Anthropic reports cache reads and writes separately from uncached input.
+    input_tokens = (uncached_input or 0) + (cache_read or 0) + (cache_creation or 0)
+    input_incomplete = uncached_input is None or cache_read is None or cache_creation is None
+    if estimate_input is not None and (input_incomplete or input_tokens == 0):
+        input_tokens = max(input_tokens, estimate_input())
+        input_incomplete = True
+    output_tokens = output or 0
+    if estimate_output is not None and not output:
+        output_tokens = max(estimate_output(), thinking_tokens or 0)
+        if output_tokens:
+            output = None
+    estimated = input_incomplete or output is None
     return Usage(
-        input_tokens=uncached_input + cache_read + cache_creation,
-        output_tokens=getattr(usage, "output_tokens", 0) or 0,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
         cache_read_tokens=cache_read,
         cache_creation_tokens=cache_creation,
-        reasoning_tokens=max(0, int(thinking_tokens)) if thinking_tokens is not None else None,
-        raw_usage={
-            "input_tokens": uncached_input,
-            "output_tokens": getattr(usage, "output_tokens", 0) or 0,
-            "cache_read_input_tokens": cache_read,
-            "cache_creation_input_tokens": cache_creation,
-            "output_tokens_details": output_details,
-        },
+        reasoning_tokens=thinking_tokens,
+        estimated=estimated,
+        context_tokens_estimated=input_incomplete if estimated else None,
+        context_output_tokens_estimated=(output is None) if estimated else None,
+        raw_usage=raw,
     )
+
+def _failed_attempt_usage(resp: Any, error: BaseException) -> Usage | None:
+    if resp is not None:
+        usage = getattr(resp, "usage", None)
+    else:
+        reported = getattr(error, "usage", None)
+        if reported is not None:
+            return reported
+        body = getattr(error, "body", None)
+        usage = body.get("usage") if isinstance(body, dict) else None
+    if usage is None:
+        return None
+    parsed = _parse_usage(usage)
+    if any(_optional_usage_int(parsed.raw_usage, key) is not None for key in _USAGE_COUNTERS):
+        return parsed
+    return None
 
 def convert_to_anthropic_messages(messages: list[dict]) -> tuple[list[str], list[dict]]:
     """Convert OpenAI-format message history to Anthropic format.

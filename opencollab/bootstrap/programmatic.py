@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import posixpath
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -32,18 +33,18 @@ from opencollab.adapters.safe_files import (
     ensure_directory_no_symlinks,
     read_regular_text,
 )
-from opencollab.adapters.storage import SessionStore
 from opencollab.adapters.trace import Tracer
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.ports import EnvironmentPort
 from opencollab.application.run_control import RunControl
 from opencollab.bootstrap._workflow_runtime_cleanup import _sticky_tracer_failure
+from opencollab.bootstrap._workflow_runtime_manifest import _settle_workflow_manifest, _snapshot_workflow_args
 from opencollab.bootstrap.agent_profiles import SingleAgentProfile, resolve_agent_profile
 from opencollab.bootstrap.agent_runtime import (
     AgentRuntimeLifecycleError,
     AgentRuntimeResult,
-    run_environment_hook,
+    _environment_hook_failure,
 )
 from opencollab.bootstrap.agent_runtime import (
     run_agent as _run_agent,
@@ -218,15 +219,6 @@ def _verify_artifact_claim(path: Path | None) -> None:
             f"run artifact claim changed during execution: {claim_path}"
         )
 
-def _require_json_workflow_inputs(inputs: Mapping[str, Any]) -> None:
-    """Reject inputs that the workflow artifact manifest could not persist."""
-    try:
-        json.dumps(inputs)
-    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
-        raise ValueError(
-            "workflow inputs must be JSON-serializable when artifacts are enabled"
-        ) from exc
-
 def _require_json_object(path: Path, description: str) -> dict[str, Any]:
     try:
         value = json.loads(read_regular_text(path, max_bytes=64 * 1024 * 1024))
@@ -240,6 +232,7 @@ def _settle_programmatic_workflow_manifest(
     artifacts: Path | None,
     *,
     cleanup_succeeded: bool,
+    check_deadline: Callable[[], bool] | None = None,
 ) -> BaseException | None:
     """Promote or downgrade the manifest after the outer environment owner."""
     if artifacts is None:
@@ -247,23 +240,34 @@ def _settle_programmatic_workflow_manifest(
     path = artifacts / "workflow.json"
     try:
         manifest = _require_json_object(path, "workflow manifest")
-        if cleanup_succeeded:
-            manifest["evidence_complete"] = True
-        else:
-            manifest["status"] = "failed"
-            manifest["reason"] = "environment_cleanup_failed"
-            manifest["failure_type"] = "ProgrammaticLifecycleError"
-            manifest["evidence_complete"] = False
-        SessionStore().save_manifest(path, manifest)
+        _settle_workflow_manifest(
+            path, manifest, cleanup_succeeded=cleanup_succeeded,
+            cleanup_failure_type=None if cleanup_succeeded else "ProgrammaticLifecycleError",
+            check_deadline=check_deadline,
+        )
     except BaseException as exc:
         return exc
     return None
 
-def _finalize_programmatic_workflow_manifest(artifacts: Path | None) -> None:
-    _verify_artifact_claim(artifacts)
-    failure = _settle_programmatic_workflow_manifest(artifacts, cleanup_succeeded=True)
-    if failure is not None:
-        raise ProgrammaticLifecycleError("workflow manifest finalization failed") from failure
+def _preserve_workflow_failure(error: BaseException, earlier: BaseException | None) -> None:
+    if earlier is not None:
+        error.__context__ = earlier
+        add_exception_note(error, f"workflow execution also failed: {type(earlier).__name__}: {earlier}")
+
+def _finalize_programmatic_workflow_manifest(
+    artifacts: Path | None, *, earlier: BaseException | None = None,
+    check_deadline: Callable[[], bool] | None = None,
+) -> None:
+    try:
+        _verify_artifact_claim(artifacts)
+        failure = _settle_programmatic_workflow_manifest(
+            artifacts, cleanup_succeeded=True, check_deadline=check_deadline,
+        )
+        if failure is not None:
+            raise ProgrammaticLifecycleError("workflow manifest finalization failed") from failure
+    except ProgrammaticLifecycleError as error:
+        _preserve_workflow_failure(error, earlier)
+        raise
 
 def _require_agent_evidence(
     result: AgentRuntimeResult,
@@ -346,8 +350,11 @@ async def run_agent(
     agent_profile: SingleAgentProfile | None = None,
     run_id: str | None = None,
     run_control: RunControl | None = None,
+    started_at: float | None = None,
 ) -> ProgrammaticResult:
     """Run the selected single-agent implementation behind the owned lifecycle."""
+    if started_at is None:
+        started_at = time.monotonic()
     # Use one run id across trajectories and the result for joins.
     run_id = run_id if run_id is not None else f"agent-{uuid.uuid4().hex}"
     resolved_profile = agent_profile if agent_profile is not None else resolve_agent_profile(None)
@@ -415,6 +422,7 @@ async def run_agent(
                 agent_profile=resolved_profile,
                 run_id=run_id,
                 run_control=run_control,
+                started_at=started_at,
             )
         except AgentRuntimeLifecycleError as exc:
             raise ProgrammaticLifecycleError(str(exc)) from exc
@@ -485,7 +493,7 @@ def _workflow_metrics(
     }
     metrics.update(
         _quiescence_metrics(
-            session_quiesced=details is not None,
+            session_quiesced=details is not None and not details.startup_cleanup_deferred,
             environment_owned=environment_owned,
             environment_cleanup_quiesced=environment_cleanup_quiesced,
             environment_quiesced=environment_quiesced,
@@ -518,46 +526,66 @@ async def run_workflow(
     limit_mode: str = "environment",
     isolation: str | None = None,
     environment_providers: Mapping[str, Any] | None = None,
+    started_at: float | None = None,
 ) -> ProgrammaticResult:
     """Run one workflow and return its live metrics directly."""
     environment_providers = configured_environment_providers(config, environment_providers, isolation=isolation)
     run_id = run_id if run_id is not None else f"workflow-{uuid.uuid4().hex}"
     workflow_inputs = dict(inputs)
-    if artifacts is not None:
-        _require_json_workflow_inputs(workflow_inputs)
+    manifest_args = _snapshot_workflow_args(workflow_inputs) if artifacts is not None else None
     _claim_artifacts(artifacts)
     owned_environment = environment is None
     resolved_environment = (
         environment if environment is not None else LocalEnvironment(workspace)
     )
     workdir, source_root = _environment_paths(resolved_environment, workspace)
-    deadline = (
-        None
-        if timeout is None
-        else asyncio.get_running_loop().time() + timeout
-    )
+    loop = asyncio.get_running_loop()
+    if started_at is None:
+        started_at = loop.time()
+    deadline = None if timeout is None else started_at + timeout
     details: WorkflowRuntimeResult | None = None
-    stopped_error: BaseException | None = None
+    stopped_error: WorkflowDeadlineExceeded | None = None
     failed_error: BaseException | None = None
     bootstrap_stopped_environment = False
     environment_cleanup_quiesced: bool | None = None
     environment_quiesced: bool | None = None
+    cleanup_cancelled = False
+
+    def record_cleanup_cancellation() -> None:
+        nonlocal cleanup_cancelled
+        cleanup_cancelled = True
 
     async def cleanup_owned_environment() -> None:
-        cleaned = await run_environment_hook(resolved_environment, "cleanup", timeout=cleanup_timeout)
-        if cleaned:
+        nonlocal stopped_error
+        cleanup_started = loop.time()
+        cleanup_failure = await _environment_hook_failure(resolved_environment, "cleanup", timeout=cleanup_timeout)
+        # Owned shutdown has its own timeout. Publishing the result uses the remaining run time.
+        publication_deadline = None if deadline is None else deadline + (loop.time() - cleanup_started)
+
+        def record_publication_timeout() -> bool:
+            nonlocal stopped_error
+            if cleanup_cancelled or publication_deadline is None or loop.time() < publication_deadline:
+                return False
+            stopped_error = WorkflowDeadlineExceeded("workflow wall-clock deadline expired", result=details)
+            return True
+
+        if cleanup_failure is None:
             if details is not None and details.evidence_complete:
-                _finalize_programmatic_workflow_manifest(artifacts)
+                _finalize_programmatic_workflow_manifest(
+                    artifacts, earlier=failed_error,
+                    check_deadline=record_publication_timeout if failed_error is None else None,
+                )
             return
         manifest_failure = _settle_programmatic_workflow_manifest(artifacts, cleanup_succeeded=False)
         failure = ProgrammaticLifecycleError("workflow-owned environment cleanup failed")
+        _preserve_workflow_failure(failure, failed_error)
         if manifest_failure is not None:
             add_exception_note(
                 failure,
                 "workflow manifest downgrade also failed: "
                 f"{type(manifest_failure).__name__}: {manifest_failure}",
             )
-        raise failure from manifest_failure
+        raise failure from cleanup_failure
 
     try:
         try:
@@ -570,6 +598,7 @@ async def run_workflow(
                 max_concurrency=max_concurrency,
                 task_concurrency=task_concurrency,
                 save_dir=None if artifacts is None else str(artifacts),
+                manifest_args=manifest_args,
                 trace=trace,
                 env=resolved_environment,
                 cleanup_timeout=cleanup_timeout,
@@ -593,6 +622,8 @@ async def run_workflow(
             bootstrap_stopped_environment = True
             stopped_error = exc
         except WorkflowLifecycleError as exc:
+            failed_error = exc
+            details = exc.runtime_result
             raise ProgrammaticLifecycleError(str(exc)) from exc
         except asyncio.CancelledError as cancellation:
             bootstrap_stopped_environment = True
@@ -607,38 +638,49 @@ async def run_workflow(
                     )
             raise
         except Exception as exc:
+            failed_error = exc
             details = getattr(exc, "runtime_result", None)
             if details is None or not details.evidence_complete:
                 raise ProgrammaticLifecycleError(
                     "workflow runtime failed without finalized execution evidence"
                 ) from exc
-            failed_error = exc
     finally:
-        if owned_environment and not bootstrap_stopped_environment:
-            await await_owned_operation(cleanup_owned_environment(), propagate_cancellation=True)
+        environment_deferred = details is not None and details.environment_cleanup_deferred
+        if owned_environment and not bootstrap_stopped_environment and not environment_deferred:
+            await await_owned_operation(
+                cleanup_owned_environment(),
+                propagate_cancellation=True,
+                on_caller_cancellation=record_cleanup_cancellation,
+            )
             environment_cleanup_quiesced = True
             environment_quiesced = True
 
-    if not owned_environment:
-        _verify_artifact_claim(artifacts)
     if stopped_error is not None:
-        if owned_environment:
-            _finalize_programmatic_workflow_manifest(artifacts)
         details = stopped_error.result
+        environment_deferred = details is not None and details.environment_cleanup_deferred
+        if owned_environment and not environment_deferred:
+            if not environment_cleanup_quiesced:
+                _finalize_programmatic_workflow_manifest(artifacts, earlier=stopped_error)
+        else:
+            _verify_artifact_claim(artifacts)
         metrics = _workflow_metrics(
             details,
             agent_profile=agent_profile,
             run_id=run_id,
             environment_owned=owned_environment,
             environment_cleanup_quiesced=(
-                True if owned_environment else environment_cleanup_quiesced
+                not environment_deferred if owned_environment else environment_cleanup_quiesced
             ),
             environment_quiesced=(
-                True if owned_environment else environment_quiesced
+                not environment_deferred if owned_environment else environment_quiesced
             ),
         )
         return ProgrammaticResult(
-            output=None,
+            output=(
+                details.output
+                if details is not None and details.evidence_complete and details.body_returned_before_deadline
+                else None
+            ),
             status="stopped",
             reason="timeout",
             tokens=0 if details is None else details.tokens,
@@ -647,6 +689,8 @@ async def run_workflow(
             metrics=metrics,
             agent_failures=() if details is None else details.agent_failures,
         )
+    if not owned_environment:
+        _verify_artifact_claim(artifacts)
     if failed_error is not None:
         return ProgrammaticResult(
             output=None,

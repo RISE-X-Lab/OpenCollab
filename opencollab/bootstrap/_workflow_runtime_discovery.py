@@ -41,6 +41,14 @@ class _WorkflowSourceLoader(importlib.abc.Loader):
     def get_resource_reader(self, fullname: str):
         return importlib.machinery.SourceFileLoader(fullname, self._path).get_resource_reader(fullname)
 
+def _workflow_package_spec(package_name: str, directory: str) -> importlib.machinery.ModuleSpec:
+    # The synthetic package exposes adjacent resources without running __init__.py.
+    return importlib.machinery.ModuleSpec(
+        package_name,
+        loader=_WorkflowSourceLoader(os.path.join(directory, "__init__.py"), b""),
+        is_package=True,
+    )
+
 class _WorkflowImportFinder(importlib.abc.MetaPathFinder):
     """Resolve local workflow imports through the bounded source loader."""
 
@@ -166,10 +174,10 @@ class _WorkflowModuleOwner:
             return
         caller = asyncio.current_task()
 
-        def pending_tasks():
-            return {task for task in getattr(ctx, "pending_cleanup_tasks", ()) if task is not caller}
+        def pending_waiters():
+            return set(ctx._workflow_cleanup_waiters(task for task in ctx.pending_cleanup_tasks if task is not caller))
 
-        if finalized and not pending_tasks():
+        if finalized and not pending_waiters():
             self.release()
             return
 
@@ -190,7 +198,7 @@ class _WorkflowModuleOwner:
             if released:
                 return
             scheduled = False
-            pending = pending_tasks()
+            pending = pending_waiters()
             watched.intersection_update(pending)
             if pending:
                 saw_empty = False
@@ -288,14 +296,7 @@ def _load_workflow_specs(path: str) -> list[WorkflowSpec]:
     if "." in module_basename:
         module_basename = package_name
     module_name = f"{package_name}.{module_basename}"
-    package_spec = importlib.machinery.ModuleSpec(
-        package_name,
-        # Empty source preserves the synthetic package while locating its resources.
-        loader=_WorkflowSourceLoader(os.path.join(os.path.dirname(path), "__init__.py"), b""),
-        is_package=True,
-    )
-    package_spec.submodule_search_locations = []
-    package = importlib.util.module_from_spec(package_spec)
+    package = importlib.util.module_from_spec(_workflow_package_spec(package_name, os.path.dirname(path)))
     loader = _WorkflowSourceLoader(path, source)
     module_spec = importlib.util.spec_from_loader(
         module_name,

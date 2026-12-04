@@ -161,7 +161,11 @@ def _trace_writer_loop(
             if failed:
                 continue
             try:
-                write_locked_text(state.handle, item)
+                try:
+                    write_locked_text(state.handle, item)
+                except UnicodeEncodeError:
+                    line = item.encode("utf-8", "backslashreplace").decode("utf-8")
+                    write_locked_text(state.handle, line)
             except BaseException as exc:
                 _latch_write_error(state, exc, dropped=1)
                 try:

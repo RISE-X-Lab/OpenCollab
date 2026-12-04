@@ -9,12 +9,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import re
 import time
 from typing import Any
 
-from opencollab.application._session_run_shared import _FILTERED_OUTPUT_REASON, _last_assistant_answer
-from opencollab.application.ports import ProviderTerminalEventError
+from opencollab.application._session_run_shared import (
+    _FILTERED_OUTPUT_REASON,
+    _TRUNCATED_OUTPUT_REASON,
+    _last_assistant_answer,
+)
+from opencollab.application.provider_failure import provider_http_failure_metadata
 from opencollab.application.scheduler_types import LaunchSpec
 from opencollab.domain.identity import role_collision_key, validate_role_identity
 from opencollab.domain.pending import PendingRowError, RowStatus
@@ -388,6 +391,17 @@ class LifecycleMixin:
                 finally:
                     self._turn_waiters.discard(parent_aid)
 
+    def _remember_completed_public_turn_answer(
+        self, scb: SessionControlBlock, *, checkpoint_failed: bool = False,
+    ) -> None:
+        if scb.aid not in self._completed_public_turn_answers:
+            return
+        answer = _last_assistant_answer(
+            scb.state.messages, scb.state.completed_turn_start_message_index, include_tool_call_text=False,
+        )
+        if answer or (checkpoint_failed and self._completed_public_turn_answers[scb.aid] is None):
+            self._completed_public_turn_answers[scb.aid] = answer
+
     async def _drive_agent(self, aid: int, session: Any, *, resumed: bool = False) -> None:
         """Run a session's loop once and finalize.
 
@@ -407,6 +421,7 @@ class LifecycleMixin:
         scb.provider_error_code = None
         scb.provider_status_code = None
         start = self._turn_started_at.setdefault(aid, time.monotonic())
+        run_started_at: float | None = None
 
         try:
             if resumed:
@@ -427,6 +442,7 @@ class LifecycleMixin:
                             self._events.agent_spawned(aid, None, scb.agent.name, initial_task)
                         )
                     await self.snapshot_delivery_tree("turn_start", aid=aid)
+                    run_started_at = time.monotonic()
                     result = (
                         await session.run_loop(cancel_event)
                         if cancel_event is not None
@@ -436,9 +452,10 @@ class LifecycleMixin:
                 self._turn_waiters.discard(aid)
         except asyncio.CancelledError:
             self._release_leases(aid)
-            scb.state.cancel()
             reason = "Error: agent cancelled before completing delegated work"
-            scb.result = reason
+            self._record_agent_cancellation(scb, reason)
+            if self._shutting_down:
+                await self._recover_interrupted_entry_changes(aid, session)
             try:
                 await self.emit_scheduler_event(
                     self._events.agent_cancelled(aid, scb.agent.name)
@@ -455,17 +472,28 @@ class LifecycleMixin:
             raise
         except Exception as exc:
             self._release_leases(aid)
-            if isinstance(exc, ProviderTerminalEventError):
-                code = exc.code
-                if isinstance(code, str) and re.fullmatch(r"[\w.-]{1,128}", code):
-                    scb.provider_error_code = code
-                status_code = getattr(exc, "status_code", None)
-                if type(status_code) is int:
-                    scb.provider_status_code = status_code
-            terminal_reason = scb.state.terminal_reason or f"{type(exc).__name__}: {exc}"
+            scb.provider_status_code, scb.provider_error_code = provider_http_failure_metadata(exc)
+            terminal_reason = f"{type(exc).__name__}: {exc}"
+            phase = scb.state.phase
+            checkpoint_failed = any(exc is error for error in getattr(session, "persistence_errors", ()))
+            stop_reason = scb.state.terminal_reason if phase is SessionPhase.STOPPED else None
+            reply_finished = phase is SessionPhase.DONE or stop_reason == _TRUNCATED_OUTPUT_REASON
+            if reply_finished or stop_reason == _FILTERED_OUTPUT_REASON:
+                self._remember_completed_public_turn_answer(scb, checkpoint_failed=checkpoint_failed)
+            if phase is not SessionPhase.DONE and not checkpoint_failed:
+                terminal_reason = scb.state.terminal_reason or terminal_reason
             scb.state.fail(terminal_reason)
             reason = f"Error: {terminal_reason}"
-            result = await self._append_partial_worktree_diff(aid, scb, session, reason)
+            failure_result = reason
+            if (
+                checkpoint_failed and reply_finished
+                and scb.parent_aid is not None and run_started_at is not None
+                and not self._discard_shutdown_result(aid)
+            ):
+                completed = getattr(getattr(session, "runner", None), "_completed_turn_output", None)
+                if completed is not None and completed[0] >= run_started_at:
+                    failure_result = f"{reason}\n\n[Partial response]\n{completed[1]}"
+            result = await self._append_partial_worktree_diff(aid, scb, session, failure_result)
             scb.result = result
             try:
                 await self.emit_scheduler_event(
@@ -485,8 +513,9 @@ class LifecycleMixin:
         # bounded teardown. Cleanup has already revoked its environment and
         # assigned a failure terminal; discard any late return before it can
         # overwrite that state or publish a successful completion.
-        if self._shutting_down:
+        if self._discard_shutdown_result(aid):
             self._finalize_cleanup_failure(aid)
+            await self._recover_interrupted_entry_changes(aid, session)
             return
 
         scb.result = result
@@ -502,9 +531,16 @@ class LifecycleMixin:
 
         terminal_failure = self._terminal_failure_result(scb, result)
         if terminal_failure is not None:
+            partial_response = ""
+            if scb.state.terminal_reason == _FILTERED_OUTPUT_REASON:
+                partial_response = result
+            elif scb.state.terminal_reason == _TRUNCATED_OUTPUT_REASON:
+                partial_response = _last_assistant_answer(
+                    scb.state.messages, scb.state.completed_turn_start_message_index,
+                )
             failure_result = terminal_failure
-            if scb.state.terminal_reason == _FILTERED_OUTPUT_REASON and result:
-                failure_result = f"{terminal_failure}\n\n[Partial response]\n{result}"
+            if partial_response:
+                failure_result = f"{terminal_failure}\n\n[Partial response]\n{partial_response}"
             result = await self._append_partial_worktree_diff(aid, scb, session, failure_result)
             scb.result = result
             await self._safe_emit_scheduler_event(
@@ -524,6 +560,7 @@ class LifecycleMixin:
 
         if scb.state.phase is SessionPhase.DONE:
             scb.answer = result
+            self._remember_completed_public_turn_answer(scb)
 
         # A completed coding task still needs its patch evidence. Tracing and
         # event delivery are observational, but a missing diff is a technical
@@ -547,16 +584,9 @@ class LifecycleMixin:
                 await self._drain_own_inbox_late(aid)
                 return
 
-        if self._shutting_down:
+        if self._discard_shutdown_result(aid):
             self._finalize_cleanup_failure(aid)
             return
-
-        if scb.answer and aid in self._completed_public_turn_answers:
-            answer = _last_assistant_answer(
-                scb.state.messages, scb.state.completed_turn_start_message_index, include_tool_call_text=False,
-            )
-            if answer:
-                self._completed_public_turn_answers[aid] = answer
 
         # Store the same post-diff artifact that is delivered to the parent so
         # spawn_with_review gives the reviewer the actual implementation diff.
@@ -584,7 +614,7 @@ class LifecycleMixin:
         except Exception as exc:
             logger.error("agent_completed event failed for aid %s: %s", aid, exc)
 
-        if self._shutting_down:
+        if self._discard_shutdown_result(aid):
             self._finalize_cleanup_failure(aid)
             return
 
@@ -766,14 +796,13 @@ class LifecycleMixin:
             fill_error = error
             if child_aid is not None:
                 child_scb = self.table.get(child_aid)
-                cleanup_forced = self._shutting_down
+                cleanup_forced = self._discard_shutdown_result(child_aid)
                 if cleanup_forced:
                     result = "Error: scheduler cleanup cancelled delegated work"
                     status = RowStatus.FAILED
                     fill_error = result
                     if child_scb is not None:
-                        child_scb.state.cancel(result)
-                        child_scb.result = result
+                        self._record_agent_cancellation(child_scb, result, reason=result)
             table.fill(
                 tool_call_id,
                 result=result,
@@ -791,6 +820,14 @@ class LifecycleMixin:
             await self._safe_emit_scheduler_event(
                 self._events.agent_resumed(parent_aid, self._role_of(parent_aid))
             )
+
+    def _record_agent_cancellation(
+        self, scb: SessionControlBlock, result: str, *, reason: str | None = None,
+    ) -> None:
+        if scb.state.phase is SessionPhase.STOPPED and scb.aid in self._cancelled_turn_inbox_holds:
+            return
+        scb.state.cancel(reason)
+        scb.result = result
 
     def _resume_completed_parent_locked(
         self,

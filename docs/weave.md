@@ -68,7 +68,9 @@ runtime dependencies in each check command.
 
 The JSON result's `delivery_ok` field records whether the final executed checks
 passed. Group generation, command completion and delivery verification have
-separate results. A check command can use parser-backed pytest, Go or Django
+separate results. A check that runs without evidence of a pass or failure leaves
+the delivery unverified. Other checks with confirmed failures can still trigger
+repairs. A check command can use parser-backed pytest, Go or Django
 test output. An executable probe uses a `command` and its `expected_output`, as
 shown above. Include assertions in the probe so the expected output follows
 the behavior being checked.
@@ -204,6 +206,13 @@ An adapter's `save_state(data)` hook receives independent JSON snapshots for
 storage. Supply a saved snapshot as the JSON `state` input or through
 `WeaveState(saved_snapshot)` with `run_weave`. Reuse the saved `run_id`
 when calling the SDK or pass it as `workflow run weave --run-id RUN_ID` through
-the CLI. Generated groups continue at their checks, checked groups
-retain their generation results, and consumed repair rounds remain counted.
-The saved group fields must agree with the supplied groups.
+the CLI. Generated groups and completed repair sessions continue at
+verification. A repair round stays pending if some verification commands are
+skipped, or if verification is inconclusive and yields no confirmed repair
+targets. When all commands start, a confirmed failure can guide the next repair
+even if another command times out. The report records both execution and timeout
+for a command that starts and exceeds its deadline. The next invocation uses the
+pre-repair check to measure progress for a pending round.
+Checked groups retain their generation results, and started repair rounds
+still count toward the limit. The saved group fields must agree with the
+supplied groups.

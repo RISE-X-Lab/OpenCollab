@@ -7,8 +7,9 @@ from contextlib import AsyncExitStack
 from typing import Any
 
 from opencollab.adapters._candidate_physical import _has_worktree_conversions
-from opencollab.adapters._git_patch_bytes import _complete, _complete_patch, _patch_temporary
-from opencollab.adapters.git_patch import _git_command_and_config_guard, guarded_staged_diff_command
+from opencollab.adapters._candidate_source import _strict_worktree_patch
+from opencollab.adapters._git_patch_bytes import _capture_delivery_patch, _complete, _patch_temporary
+from opencollab.adapters.git_patch import _git_command_and_config_guard
 
 
 class _TeamCandidateEnvironment:
@@ -21,6 +22,7 @@ class _TeamCandidateEnvironment:
         self._delivery_pending = False
         self.delivery_diff: str | None = None
         self.delivery_paths: tuple[str, ...] = ()
+        self.exported_workspace: str | None = None
 
     @property
     def _delegate(self) -> Any:
@@ -69,14 +71,9 @@ class _TeamCandidateEnvironment:
     async def get_diff(self) -> str:
         owner = self._capture_environment()
         self._delivery_pending = True
-        root = self._lease.candidate_workspace
-        result = await owner.exec_cmd(
-            f"cd -- {shlex.quote(root)} && "
-            + guarded_staged_diff_command(base_revision=self._lease.base_revision),
-        )
-        patch = await _complete_patch(
-            result, "worktree diff extraction", owner, root,
-            self._lease.base_revision, None, captured_blobs=True,
+        patch = await _strict_worktree_patch(
+            owner, self._lease.candidate_workspace, self._lease.base_revision,
+            operation="worktree diff extraction", timeout=120,
         )
         await self._lease._assert_physical_submodules()
         self._delivery_pending = False
@@ -128,14 +125,12 @@ class _TeamCandidateEnvironment:
                 trees.append(_complete(
                     await delegate.exec_cmd(command), "completed candidate tree capture",
                 ).strip())
-            result = await delegate.exec_cmd(
+            return await _capture_delivery_patch(
+                delegate, root,
                 f"cd -- {shlex.quote(root)} && {guard}{git} --no-pager diff "
                 "--no-ext-diff --no-textconv --binary --full-index --no-color --unified=3 "
-                f"--src-prefix=a/ --dst-prefix=b/ {shlex.quote(trees[0])} {shlex.quote(trees[1])} --"
-            )
-            return await _complete_patch(
-                result, "completed candidate increment", delegate, root, trees[0], None,
-                captured_blobs=True,
+                f"--src-prefix=a/ --dst-prefix=b/ {shlex.quote(trees[0])} {shlex.quote(trees[1])} --",
+                "completed candidate increment", trees[0],
             )
 
     async def cleanup(self) -> None:
@@ -146,7 +141,8 @@ class _TeamCandidateEnvironment:
             await self._source_owner.cleanup()
 
     async def abort(self) -> None:
-        # Stop processes and files before releasing any workspace. A failed
-        # export continues to retain the physical checkout for recovery.
-        await self._delegate.abort()
+        await self.abort_execution()
         await self.cleanup()
+
+    async def abort_execution(self) -> None:
+        await self._delegate.abort()

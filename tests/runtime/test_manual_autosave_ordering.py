@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 
 import pytest
 
+from opencollab import OpenCollab
 from opencollab.adapters.storage import SessionStore
 from opencollab.bootstrap import build_session, load_session
 from opencollab.domain.agent import Agent
 from tests.support.environment_test_support import local_environment_factory as local_environment_factory
+from tests.support.provider_sdk_http import completion_http_response, install_sdk_transport
 from tests.support.session_run_test_support import FakeLLM
 
 
@@ -129,3 +132,73 @@ async def test_failed_manual_checkpoint_retains_the_older_durable_autosave(tmp_p
         store.fail_checkpoint = False
         store.release.set()
         await asyncio.gather(*session.pending_cleanup_tasks, return_exceptions=True)
+
+
+@pytest.mark.parametrize("restore", [False, True], ids=["fresh", "restored"])
+async def test_relative_autosave_stays_bound_during_working_directory_change(
+    tmp_path, monkeypatch, local_environment_factory, restore,
+):
+    home = tmp_path / "project"
+    other = tmp_path / "another-project"
+    home.mkdir()
+    other.mkdir()
+    monkeypatch.chdir(home)
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    entered, respond = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def complete(request):
+        body = json.loads(request.content)
+        calls.append(body["messages"][-1]["content"])
+        entered.set()
+        await respond.wait()
+        return completion_http_response(request, text="Verified inventory count: 42.", output_tokens=5)
+
+    install_sdk_transport(monkeypatch, "openai", complete)
+    agent = Agent(
+        name="reader", system_prompt="Check the inventory.", model="inventory-fixture",
+        api_key=tmp_path.name, base_url="https://fixture.invalid/v1",
+    )
+    name = "active.json"
+    options = {"agent": agent, "env": local_environment_factory(str(home)), "auto_save_path": name}
+    if restore:
+        SessionStore().save("seed.json", [
+            {"role": "user", "content": "Remember current inventory"},
+            {"role": "assistant", "content": "Ready to verify."},
+        ])
+        session = load_session("seed.json", **options)
+    else:
+        session = build_session(**options)
+
+    await session.add_user_message("Verify the inventory.")
+    session.save(name)
+    operation = asyncio.create_task(session.run_loop())
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert (home / name).exists()
+        monkeypatch.chdir(other)
+        respond.set()
+        answer = await asyncio.wait_for(asyncio.shield(operation), 6)
+        owner = session.enqueue_auto_save()
+        assert owner is not None
+        await asyncio.wait_for(asyncio.shield(owner), 4)
+
+        recorded = OpenCollab.read_session_snapshot(home / name)
+        assert answer == "Verified inventory count: 42."
+        assert calls == ["Verify the inventory."]
+        assert recorded["messages"][-1]["content"] == answer
+        assert recorded["session_state"]["used_tokens"] == 7
+        assert not list(other.glob("active.json*"))
+        assert session.auto_save_path == name
+        assert session.persistence_errors == ()
+        session.save("export.json")
+        exported = OpenCollab.read_session_snapshot(other / "export.json")
+        assert exported["messages"] == recorded["messages"]
+        assert exported["session_state"]["used_tokens"] == 7
+    finally:
+        respond.set()
+        if not operation.done():
+            operation.cancel()
+        await asyncio.gather(operation, return_exceptions=True)
+        await session.aclose()

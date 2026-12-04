@@ -429,7 +429,7 @@ async def test_nested_candidate_preserves_outer_call_ownership(repository, kind)
     candidate = await parent.candidate_workflow(outer, {}, label="outer", budget=50)
     assert candidate.output == "done"
     assert parent.agent_failures == ()
-    assert parent._active_call_tasks == set()
+    assert not parent._active_call_tasks
 
 @pytest.mark.parametrize("ending", ["timeout", "cancel", "cancel-twice"])
 async def test_candidate_keeps_lease_for_cleanup_spawned_by_cancelled_turn(repository, ending):
@@ -596,7 +596,7 @@ async def test_cancelled_queued_candidate_releases_reservation(repository):
         await context.wait_for_pending_cleanup()
 
     assert context.budget._leases == []
-    assert context._active_call_tasks == set()
+    assert not context._active_call_tasks
     assert context._semaphore._value == 1
 
 @pytest.mark.parametrize("operation", ["source_diff", "acquire"])
@@ -614,5 +614,5 @@ async def test_candidate_preparation_failure_releases_reserved_budget(repository
     assert context.tokens_remaining() == 100
     assert context.budget._leases == []
     assert context.sessions == ()
-    assert context._active_call_tasks == set()
+    assert not context._active_call_tasks
     assert context._semaphore._value == 1

@@ -69,7 +69,9 @@ async def test_native_usage_is_reported_once_inside_the_slot(
         assert len(usages) == 1
 
 
-@pytest.mark.parametrize("change", ["remaining", "reduced", "exhausted", "unbounded", "slow_ledger"])
+@pytest.mark.parametrize("change", [
+    "remaining", "reduced", "exhausted", "unbounded", "slow_ledger", "shared-reduced", "shared-refused",
+])
 async def test_host_bridge_rechecks_queued_budget_before_native_dispatch(
     tmp_path, monkeypatch, configuration, change,
 ):
@@ -77,7 +79,8 @@ async def test_host_bridge_rechecks_queued_budget_before_native_dispatch(
     monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
     entered, release, queued = asyncio.Event(), asyncio.Event(), asyncio.Event()
     requests = []
-    first_tokens = 5_000 if change == "remaining" else 20_210
+    first_tokens = 5_000 if change in {"remaining", "shared-reduced", "shared-refused"} else 20_210
+    shared_remaining = 20_000 if change in {"shared-reduced", "shared-refused"} else None
 
     async def handler(request):
         body = json.loads(request.content)
@@ -118,12 +121,21 @@ async def test_host_bridge_rechecks_queued_budget_before_native_dispatch(
     config = {**config, "api_key": "controlled-test",  # pragma: allowlist secret
               "base_url": "https://controlled.invalid/v1",
               "request_pool": str(pool), "request_capacity": 1, "max_output_tokens": 128}
+    second_messages = [{"role": "user", "content": "second"}]
+
+    def settle_usage(total):
+        nonlocal shared_remaining
+        if shared_remaining is not None and total == first_tokens:
+            shared_remaining = (
+                bridge._model().estimate_request_tokens(second_messages) + 50 if change == "shared-reduced" else 1
+            )
+
     bridge = AuthoredWorkflowBridge(
         environment, str(artifacts), SessionEnvironmentPool(str(tmp_path), isolation="shared",
                                                           base_environment=environment),
         config, None, allow_unisolated_shell=True, budget=None if change == "unbounded" else 20_000,
+        on_usage=settle_usage, team_budget_remaining=lambda: shared_remaining,
     )
-    second_messages = [{"role": "user", "content": "second"}]
     if change == "reduced":
         first_tokens = 20_000 - bridge._model().estimate_request_tokens(second_messages) - 50
     native_slot = transport.request_slot
@@ -154,15 +166,17 @@ async def test_host_bridge_rechecks_queued_budget_before_native_dispatch(
         assert len(requests) == 1
         release.set()
         await asyncio.wait_for(first, 5)
-        if change in {"exhausted", "slow_ledger"}:
-            with pytest.raises(_TokenBudgetStop):
+        if change in {"exhausted", "slow_ledger", "shared-refused"}:
+            with pytest.raises(_TokenBudgetStop) as stopped:
                 await asyncio.wait_for(second, 5)
+            if change == "shared-refused":
+                assert stopped.value.remaining_budget == 1
             assert len(requests) == 1
             assert bridge.tokens == first_tokens
         else:
             assert (await asyncio.wait_for(second, 5))["content"] == "ok"
             assert len(requests) == 2
-            assert requests[1][field] == (50 if change == "reduced" else 128)
+            assert requests[1][field] == (50 if change in {"reduced", "shared-reduced"} else 128)
             assert bridge.tokens == first_tokens + 4
     finally:
         release.set()

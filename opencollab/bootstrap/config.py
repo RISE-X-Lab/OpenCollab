@@ -375,7 +375,7 @@ def load_dotenv(path: str | None = None) -> dict[str, str]:
             f"config env file encoding error: expected UTF-8: {env_path} "
             f"(byte {exc.start}: {exc.reason})"
         ) from exc
-    for line in text.splitlines():
+    for line in text.removeprefix("\ufeff").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -496,8 +496,9 @@ def build_config(workspace: str | None = None, overrides: dict[str, Any] | None 
     for key, value in (overrides or {}).items():
         if key in {"api_key", "auth_token", "base_url"}:
             value = _optional_string(value)
-        if value is not None:
-            selected_overrides[key] = value
+        if value is None and key in OpenCollabConfig.model_fields and key != "top_p":
+            continue
+        selected_overrides[key] = value
     provider_value = selected_overrides.get("provider") or resolve(
         "OPENCOLLAB_PROVIDER", default="openai"
     )

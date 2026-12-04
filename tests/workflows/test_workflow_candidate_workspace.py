@@ -210,6 +210,7 @@ async def test_candidate_isolated_role_reads_current_candidate_and_owns_cleanup(
             super().__init__(tokens=3)
             self.environment = environment
             self.closes = 0
+            self.source_at_close = None
 
         async def run_loop(self, cancel_event=None):
             if self.prompt == "edit candidate":
@@ -223,6 +224,7 @@ async def test_candidate_isolated_role_reads_current_candidate_and_owns_cleanup(
 
         async def aclose(self):
             self.closes += 1
+            self.source_at_close = await self.environment.read_file("source.py")
 
     def build(**kwargs):
         session = ReadingSession(kwargs["env"])
@@ -248,15 +250,17 @@ async def test_candidate_isolated_role_reads_current_candidate_and_owns_cleanup(
 
     candidate = await parent.candidate_workflow(nested, {}, label="candidate")
     assert candidate.output == "value = 2\ncandidate content\n"
+    assert not candidate.lifecycle_errors
     assert parent.tokens_spent() == 6
     assert len(parent.sessions) == 2
     assert built[1].environment.workspace != built[0].environment.workspace
-    assert built[1].closes == 1
-    assert built[0].closes == 0
+    assert [session.source_at_close for session in built] == ["value = 2\n", "value = 9\n"]
+    assert [session.closes for session in built] == [1, 1]
     assert base.revoked is False
     assert (repo / "source.py").read_text() == "value = 1\n"
     assert len(_git(repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
     await factory.release_isolated_envs()
+    assert [session.closes for session in built] == [1, 1]
     assert base.revoked is False
 
 @pytest.mark.parametrize("source_edit", [False, True])

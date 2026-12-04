@@ -274,22 +274,24 @@ class WorkflowSessionFactory:
         """Release each owned environment and retain failed leases for retry."""
         errors: list[Exception] = []
         if self._strategy_pool is not None:
-            for owner, env in tuple(self._strategy_envs):
-                if environment is not None and owner is not environment:
-                    continue
-                try:
-                    await self._strategy_pool.release_env(env)
-                except Exception as exc:
-                    errors.append(exc)
-                else:
-                    self._strategy_envs.remove((owner, env))
-            if environment is None and not errors:
+            if environment is None:
                 try:
                     await self._strategy_pool.release()
                 except Exception as exc:
                     errors.append(exc)
                 else:
                     self._strategy_pool = None
+                    self._strategy_envs.clear()
+            else:
+                for owner, env in tuple(self._strategy_envs):
+                    if owner is not environment:
+                        continue
+                    try:
+                        await self._strategy_pool.release_env(env)
+                    except Exception as exc:
+                        errors.append(exc)
+                    else:
+                        self._strategy_envs.remove((owner, env))
         for owner, lease in tuple(self._candidate_isolation_leases):
             if environment is not None and owner is not environment:
                 continue
@@ -324,12 +326,19 @@ class WorkflowSessionFactory:
             detail = "; ".join(f"{type(error).__name__}: {error}" for error in errors)
             raise OSError(f"isolated environment cleanup failed: {detail}") from errors[0]
 
+    def resolve_tool_preset(self, name: str) -> Sequence[Any]:
+        if self._agent_profile is not None:
+            return self._agent_profile.resolve_tools(name)
+        from opencollab.bootstrap.programmatic import resolve_tools
+
+        return resolve_tools(name)
+
     def build_workflow_session(
         self,
         *,
         prompt: str,
         budget: int | None,
-        tools: Sequence[Any] | None = None,
+        tools: str | Sequence[Any] | None = None,
         isolation: bool = False,
         label: str | None = None,
         tool_choice: Any = None,
@@ -366,10 +375,8 @@ class WorkflowSessionFactory:
             system_prompt = system_prompt.replace(self._workspace, environment_workspace)
         # The workflow owns role permissions and verification-tool instances.
         # Profile resolution keeps explicit tools, including evidence wrappers.
-        if self._agent_profile is None and isinstance(tools, str):
-            from opencollab.bootstrap.programmatic import resolve_tools
-
-            resolved_tools = list(resolve_tools(tools))
+        if isinstance(tools, str):
+            resolved_tools = list(self.resolve_tool_preset(tools))
         else:
             resolved_tools = list(
                 (tools or []) if self._agent_profile is None else self._agent_profile.resolve_tools(tools)

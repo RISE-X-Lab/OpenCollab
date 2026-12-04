@@ -14,6 +14,7 @@ async def await_owned_operation(
     awaitable: Awaitable[T],
     *,
     propagate_cancellation: bool = False,
+    on_caller_cancellation: Callable[[], None] | None = None,
 ) -> T:
     """Keep a bounded owner alive through repeated caller cancellation."""
     owner = asyncio.ensure_future(awaitable)
@@ -27,6 +28,8 @@ async def await_owned_operation(
                 raise
             if cancellation is None:
                 cancellation = exc
+                if on_caller_cancellation is not None:
+                    on_caller_cancellation()
         except BaseException as exc:
             if cancellation is not None and propagate_cancellation:
                 add_exception_note(
@@ -126,23 +129,26 @@ async def abandon_on_timeout(
     immediately raises TimeoutError to the caller. Caller cancellation retains
     the same background ownership and delayed-result handling.
 
-    ``start_event`` defers the deadline until request admission finishes.
+    ``None`` disables the deadline while retaining caller cancellation handling.
+    ``start_event`` defers an enabled deadline until request admission finishes.
     """
-    if timeout is None:
-        return await awaitable
-    if isinstance(timeout, bool):
-        raise ValueError("timeout must be a finite positive number or None")
-    try:
-        normalized_timeout = float(timeout)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("timeout must be a finite positive number or None") from exc
-    if not math.isfinite(normalized_timeout) or normalized_timeout <= 0:
-        raise ValueError("timeout must be a finite positive number or None")
+    normalized_timeout = None
+    if timeout is not None:
+        if isinstance(timeout, bool):
+            raise ValueError("timeout must be a finite positive number or None")
+        try:
+            normalized_timeout = float(timeout)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("timeout must be a finite positive number or None") from exc
+        if not math.isfinite(normalized_timeout) or normalized_timeout <= 0:
+            raise ValueError("timeout must be a finite positive number or None")
 
     task = asyncio.ensure_future(awaitable)
     if task_tracker is not None and isinstance(task, asyncio.Task):
         task_tracker(task)
-    admission = asyncio.create_task(start_event.wait()) if start_event is not None else None
+    admission = None
+    if normalized_timeout is not None and start_event is not None:
+        admission = asyncio.create_task(start_event.wait())
     try:
         if admission is not None:
             await asyncio.wait({task, admission}, return_when=asyncio.FIRST_COMPLETED)
@@ -150,9 +156,10 @@ async def abandon_on_timeout(
                 return task.result()
         done, _ = await asyncio.wait({task}, timeout=normalized_timeout)
     except asyncio.CancelledError:
-        if late_task_tracker is not None and isinstance(task, asyncio.Task):
-            late_task_tracker(task)
-        task.cancel()
+        if not task.done():
+            if late_task_tracker is not None and isinstance(task, asyncio.Task):
+                late_task_tracker(task)
+            task.cancel()
         task.add_done_callback(late_result_handler or consume_task_result)
         raise
     finally:
@@ -200,12 +207,17 @@ def run_with_bounded_shutdown(
     result: T | None = None
     run_error: BaseException | None = None
     try:
+        owner = asyncio.ensure_future(awaitable, loop=loop)
         try:
-            result = loop.run_until_complete(awaitable)
+            result = loop.run_until_complete(owner)
         except BaseException as exc:
             run_error = exc
         deadline = loop.time() + timeout
-        observed: set[asyncio.Task[object]] = set()
+        observed: set[asyncio.Future[object]] = {owner}
+        if isinstance(run_error, KeyboardInterrupt) and not owner.done():
+            # Let the top-level run cancel and settle its own children first.
+            owner.cancel()
+            loop.run_until_complete(asyncio.wait({owner}, timeout=max(0, deadline - loop.time())))
         saw_empty = False
         while True:
             pending = {task for task in asyncio.all_tasks(loop) if not task.done()}

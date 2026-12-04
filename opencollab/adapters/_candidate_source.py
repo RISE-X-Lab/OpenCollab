@@ -3,9 +3,23 @@
 from __future__ import annotations
 
 import shlex
+from collections.abc import Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Any
 
+from opencollab.adapters._candidate_case_publish import (
+    _case_identity,
+    _case_move,
+    _case_targets,
+    _current_spelling,
+    _normalize_case_index,
+)
+from opencollab.adapters._candidate_casepaths import (
+    _case_rename_files,
+    _case_workspace_hint,
+    _find_case_renames,
+)
 from opencollab.adapters._candidate_physical import (
     _has_worktree_conversions,
     _initialized_submodule_paths,
@@ -14,7 +28,88 @@ from opencollab.adapters._candidate_physical import (
     _submodule_base_tree,
     _tree_patch,
 )
-from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
+from opencollab.adapters._git_patch_bytes import _capture_delivery_patch, _complete, _patch_temporary
+from opencollab.adapters.git_patch import _git_command_and_config_guard, guarded_staged_diff_command
+from opencollab.patches import patch_paths
+
+
+async def _strict_worktree_patch(
+    environment: Any, workspace: str, revision: str, *,
+    operation: str, timeout: float, untracked_exclusions: Sequence[str] = (),
+    reject_ignored_untracked: bool = True,
+) -> str:
+    git, guard = _git_command_and_config_guard()
+    prefix = f"cd -- {shlex.quote(workspace)} && "
+    ignore_case = _complete(await environment.exec_cmd(
+        prefix + _case_workspace_hint(workspace, git), timeout=timeout,
+    ), "team worktree case matching").strip()
+    async with AsyncExitStack() as files:
+        case_names = None
+        if ignore_case == "true":
+            index = await files.enter_async_context(_patch_temporary(
+                environment, workspace, "", prefix=".candidate-team-source-index-",
+            ))
+            indexed = f"GIT_INDEX_FILE={shlex.quote(index)} {git}"
+            _complete(await environment.exec_cmd(
+                f"{prefix}{guard}{indexed} read-tree {shlex.quote(revision)}", timeout=timeout,
+            ), "team worktree rename index")
+            git_at_root = f"{indexed} -C {shlex.quote(workspace)} -c safe.directory={shlex.quote(workspace)}"
+            worktree_git = f"{git} -C {shlex.quote(workspace)}"
+            aliases = await _find_case_renames(
+                environment, workspace, git_at_root, base_revision=revision, worktree_git=worktree_git,
+            )
+            case_names = await files.enter_async_context(_case_rename_files(environment, workspace, aliases))
+        return await _capture_delivery_patch(
+            environment, workspace,
+            prefix + guarded_staged_diff_command(
+                base_revision=revision,
+                reject_ignored_untracked=reject_ignored_untracked,
+                exclude_untracked_paths=untracked_exclusions,
+                case_rename_files=case_names,
+            ),
+            operation, revision, timeout=timeout,
+        )
+
+
+async def _apply_owned_source_patch(
+    environment: Any, workspace: str, base_revision: str, patch: str, patch_file: str, *, git: str, guard: str,
+) -> None:
+    paths = patch_paths(patch)
+    aliases = await _case_targets(environment, workspace, paths)
+    command = f"cd -- {shlex.quote(workspace)} && {guard}"
+    options = f"--binary --whitespace=nowarn -- {shlex.quote(patch_file)}"
+    if not aliases:
+        _complete(await environment.exec_cmd(
+            f"{command}{git} apply --index {options}", timeout=900,
+        ), "candidate source contents")
+        return
+    async with _patch_temporary(environment, workspace, "", prefix=".candidate-source-checkout-") as index:
+        before_tree = shlex.quote(base_revision)
+        indexed = f"GIT_INDEX_FILE={shlex.quote(index)} {git}"
+        target_tree = _complete(await environment.exec_cmd(
+            f"{command}{indexed} read-tree {before_tree} && {indexed} apply --cached {options} && "
+            f"{indexed} write-tree",
+            timeout=900,
+        ), "candidate source target tree").strip()
+        paths_on_disk = {path: _current_spelling(path, aliases) for path in paths}
+        moves = await _normalize_case_index(
+            environment, workspace, lambda arguments: f"{command}{indexed} {arguments}", paths_on_disk, aliases,
+        )
+        checkout_tree = _complete(await environment.exec_cmd(
+            f"{command}{indexed} write-tree", timeout=900,
+        ), "candidate source checkout tree").strip()
+        # Keep Git's sparse checkout behavior while moving case aliases explicitly.
+        _complete(await environment.exec_cmd(
+            f"{command}{git} update-index --refresh && {git} read-tree -m -u --no-recurse-submodules "
+            f"{before_tree} {shlex.quote(checkout_tree)}",
+            timeout=900,
+        ), "candidate source contents")
+    for source, destination in moves:
+        identity = await _case_identity(environment, workspace, source)
+        await _case_move(environment, workspace, source, destination, identity)
+    _complete(await environment.exec_cmd(
+        f"{command}{git} read-tree {shlex.quote(target_tree)}", timeout=900,
+    ), "candidate source index")
 
 
 @dataclass(slots=True)

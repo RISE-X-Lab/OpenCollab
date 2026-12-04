@@ -14,6 +14,7 @@ from opencollab.application._scheduler_constants import (
     WORKTREE_DIFF_MAX_CHARS,
 )
 from opencollab.application.async_timeout import await_owned_operation
+from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.ports import (
     CapturedChangesDiffPort,
     DiffCapablePort,
@@ -543,16 +544,72 @@ class SchedulerTeamMixin:
             raise ValueError(f"No agent with aid {aid}.")
         return int(getattr(session, "step_count", session.state.step_count))
 
+    @staticmethod
+    async def _read_worktree_diff(env: EnvironmentPort) -> str:
+        capture = inspect.getattr_static(env, "capture_changes", None)
+        return (
+            await env.capture_changes() if callable(capture) else
+            await env.get_diff() if isinstance(env, DiffCapablePort) else ""
+        )
+
+    async def _capture_entry_patch(self, env: EnvironmentPort) -> str:
+        async def capture_and_publish() -> str:
+            tools = getattr(self._sessions.get(0), "tool_execution", None)
+            tool_tasks = getattr(tools, "pending_cleanup_tasks", ())
+            if tool_tasks:
+                await asyncio.wait(tool_tasks)
+            recoverable = isinstance(env, RecoverableChangesPort)
+            if recoverable and env.revoked:
+                env.retain_changes()
+            self._entry_patch_capturing = True
+            try:
+                diff = await self._read_worktree_diff(env)
+            except Exception as exc:
+                if recoverable:
+                    try:
+                        self.entry_patch_path = env.retain_changes()
+                    except Exception as retention_error:
+                        add_exception_note(exc, f"entry worktree retention also failed: {retention_error}")
+                raise
+            finally:
+                self._entry_patch_capturing = False
+            if diff:
+                self.entry_patch_path = await self._preserve_adoption_candidate(0, diff)
+            return diff
+
+        publication = asyncio.create_task(capture_and_publish())
+        self._entry_patch_publication = publication
+        try:
+            return await await_owned_operation(publication, propagate_cancellation=True)
+        finally:
+            self._entry_patch_publication = None
+
+    async def _recover_interrupted_entry_changes(self, aid: int, session: Any) -> None:
+        if aid != 0 or not self.preserve_entry_changes:
+            return
+        env = getattr(session, "env", None)
+        if env is not None:
+            try:
+                await self._capture_entry_patch(env)
+            except Exception:
+                logger.warning("interrupted entry patch extraction failed", exc_info=True)
+
     async def _append_worktree_diff(
         self, env: EnvironmentPort, result: str, *, aid: int | None = None, role: str = "",
         partial: bool = False,
     ) -> str:
         """Capture worktree changes once for the result and its trace."""
-        capture = inspect.getattr_static(env, "capture_changes", None)
-        diff = (
-            await env.capture_changes() if callable(capture) else
-            await env.get_diff() if isinstance(env, DiffCapablePort) else ""
-        )
+        preserve_entry = aid == 0 and self.preserve_entry_changes
+        if aid in self._finishing_drivers and isinstance(env, RecoverableChangesPort):
+            pending = {
+                task for session in self._sessions.values() if getattr(session, "env", None) is env
+                for task in getattr(session, "pending_execution_tasks", ())
+            }
+            if pending:
+                await asyncio.wait(pending)
+            if env.revoked:
+                env.retain_changes()
+        diff = await self._capture_entry_patch(env) if preserve_entry else await self._read_worktree_diff(env)
         scb = self.table.get(aid) if aid is not None else None
         if (
             not partial and scb is not None and scb.parent_aid == 0
@@ -571,16 +628,15 @@ class SchedulerTeamMixin:
                 () if shared else getattr(env, "delivery_paths", ()),
             )
             result += f"\n\n[Completed coder aid={aid}; adopt_agent can apply these changes]"
+        recovery = ""
+        if diff and preserve_entry:
+            recovery = f"\n\n[Entry changes saved at {self.entry_patch_path}]"
         if aid is not None:
             await self._trace_worktree_changes(aid, role, env, diff=diff)
         if not diff:
             return result
-        recovery = ""
-        if aid == 0 and self.preserve_entry_changes:
-            self.entry_patch_path = await self._preserve_adoption_candidate(aid, diff)
-            recovery = f"\n\n[Entry changes saved at {self.entry_patch_path}]"
         if len(diff) > WORKTREE_DIFF_MAX_CHARS:
-            if partial and isinstance(env, RecoverableChangesPort):
+            if partial and not recovery and isinstance(env, RecoverableChangesPort):
                 recovery = f"\n\n[Full partial changes retained at {env.retain_changes()}]"
             diff = (
                 diff[:WORKTREE_DIFF_KEEP_CHARS]

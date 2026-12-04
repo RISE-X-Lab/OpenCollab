@@ -8,11 +8,11 @@ import json
 import math
 import time
 import uuid
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from opencollab.application.exception_notes import add_exception_note
 from opencollab.sdk import BudgetDecision, BudgetSnapshot, RunControl, RunEvent
 from opencollab.tools import Tool
 from opencollab.workflows import WorkflowContext, workflow
@@ -71,6 +71,49 @@ class WeaveCheck:
     @property
     def passed(self) -> bool:
         return self.ok and self.executed
+
+    @property
+    def _completed(self) -> bool:
+        return _verification_completed(self.executed, self.report)
+
+    @property
+    def _can_finish_repair(self) -> bool:
+        return self._completed or (self.executed and bool(self.repair_targets))
+
+
+def _verification_completed(executed: bool, report: object) -> bool:
+    return executed and not (
+        isinstance(report, Mapping)
+        and any(report.get(field) is True for field in ("timed_out", "evidence_incomplete"))
+    )
+
+def _retryable_without_work(result: object, changed_files: object) -> bool:
+    if not isinstance(result, Mapping) or not isinstance(changed_files, (list, tuple)) or changed_files:
+        return False
+    if "retryable_without_work" in result:
+        return result["retryable_without_work"] is True
+    if "output" not in result or result["output"] is not None:
+        return False
+    if result.get("status") == "stopped" and result.get("reason") == "timeout":
+        return result.get("steps") == 0 and result.get("tokens") == 0
+    return (
+        result.get("status") == "failed" and result.get("steps") == 1
+        and result.get("reason") in (
+            "run failed: InternalServerError", "run failed: ResponsesTransientEventError",
+            "run failed: RateLimitError", "run failed: ConflictError",
+            "run failed: APITimeoutError", "run failed: APIConnectionError",
+        )
+    )
+
+def _retryable_saved_group(group: Mapping[str, Any]) -> bool:
+    if not _retryable_without_work(group.get("result"), group.get("changed_files")):
+        return False
+    verification = group.get("verification")
+    return group.get("status") == "generated" or (
+        group.get("status") == "checked" and isinstance(verification, Mapping)
+        and verification.get("executed") is True and verification.get("ok") is False
+    )
+
 
 @dataclass
 class WeaveConfig:
@@ -231,9 +274,12 @@ class WeaveAdapter:
         rows = report["checks"]
         return WeaveCheck(
             report["ok"], report["executed"], report,
-            tuple(row["command"] for row in rows if row["executed"] and not row["ok"] and (
-                row.get("exit_code") not in {0, 5} or (row.get("matched") is False and (
-                    row.get("exit_code") != 5 or not row.get("test_records")
+            tuple(row["command"] for row in rows if row["executed"] and not row["ok"] and not row.get("timed_out")
+                  and not row.get("evidence_incomplete") and (
+                row.get("exit_code") not in {0, 5}
+                or (row.get("matched") is False and (
+                    (row["exit_code"] == 0 and not row.get("output_truncated"))
+                    or (row["exit_code"] == 5 and not row.get("test_records"))
                 ))
             )),
             tuple(row["command"] for row in rows if row["ok"]),
@@ -409,14 +455,22 @@ class _WeaveRun:
             await asyncio.sleep(self.config.heartbeat_seconds)
 
     async def solve(self, prompt: str, *, soft: int | None, hard: int | None, steps: int | None,
-                    seconds: float | None, label: str) -> dict[str, Any]:
+                    seconds: float | None, label: str,
+                    on_admitted: Callable[[], None] | None = None) -> dict[str, Any]:
         config, state, adapter = self.config, self.state, self.adapter
         last_extended, last_notice, compactions = 0, None, 0
+        admission_error: Exception | None = None
+        completion_received = False
+        previous_failures = len(self.ctx.agent_failures)
 
         def event(observation: RunEvent) -> None:
-            nonlocal compactions
+            nonlocal compactions, completion_received
             if observation.session_id:
                 state.observe(label, observation.session_id, observation.used_tokens, observation.steps)
+            # Late responses contribute usage after their tool calls can no longer run.
+            if observation.type == "usage" and observation.data.get("purpose") == "completion" \
+                    and not observation.data.get("late") and observation.data.get("error_type") is None:
+                completion_received = True
             if observation.type == "context_shaping":
                 reports = observation.data.get("reports", [observation.data])
                 compactions += sum(row.get("rung") in {"tool_output_clear", "old_history_snip", "auto_compact"}
@@ -425,7 +479,14 @@ class _WeaveRun:
             self.persist()
 
         def decide(snapshot: BudgetSnapshot) -> BudgetDecision:
-            nonlocal last_extended, last_notice
+            nonlocal last_extended, last_notice, on_admitted, admission_error
+            if on_admitted is not None:
+                start, on_admitted = on_admitted, None
+                try:
+                    start()
+                except Exception as error:
+                    admission_error = error
+                    raise
             cap = snapshot.soft_budget_tokens
             if cap is None:
                 return BudgetDecision(None)
@@ -454,6 +515,7 @@ class _WeaveRun:
             return BudgetDecision(cap, final_prompt=prompt)
 
         heartbeat = asyncio.create_task(self.heartbeat(label))
+        primary_error: BaseException | None = None
         try:
             result = await self.ctx.agent_run(
                 prompt, tools=adapter.tools(label), budget=hard, timeout=seconds, max_steps=steps,
@@ -462,20 +524,41 @@ class _WeaveRun:
                                        history_trigger_tokens=config.history_trigger_tokens,
                                        tool_cancellation_cleanup_timeout=config.tool_cleanup_seconds),
             )
+            if admission_error is not None:
+                raise admission_error
+        except BaseException as error:
+            primary_error = error
+            raise
         finally:
+            on_admitted = None
             heartbeat.cancel()
-            with suppress(asyncio.CancelledError):
-                await heartbeat
+            heartbeat_result, = await asyncio.gather(heartbeat, return_exceptions=True)
+            if isinstance(heartbeat_result, Exception):
+                if primary_error is None:
+                    raise heartbeat_result
+                add_exception_note(primary_error, f"Weave heartbeat failed: {heartbeat_result}")
         if result.session_id:
             state.observe(label, result.session_id, result.tokens, result.steps)
         if not result.cleanup_complete or not result.workspace_ready:
             raise RuntimeError("agent cleanup is incomplete")
         if result.observation_errors:
             raise RuntimeError("run observations failed")
+        retryable = False
+        if result.steps <= 1 and result.output is None and not completion_received:
+            retryable = (result.status == "stopped" and result.reason == "timeout") or (
+                result.status == "failed" and result.steps == 1 and any(
+                    row.get("label") == label and (
+                        row.get("status_code") in (408, 409, 429)
+                        or row.get("status_code") in range(500, 600)
+                        or row.get("exception_type") in ("APITimeoutError", "APIConnectionError")
+                    )
+                    for row in self.ctx.agent_failures[previous_failures:]
+                )
+            )
         return {"status": result.status, "reason": result.reason, "tokens": result.tokens,
                 "steps": result.steps, "session_id": result.session_id, "output": result.output,
                 "soft_budget_tokens": result.soft_budget_tokens, "hard_budget_tokens": result.hard_budget_tokens,
-                "compactions": compactions}
+                "compactions": compactions, "retryable_without_work": retryable}
 
     async def check(self, targets: tuple[str, ...] | None, seconds: float | None) -> WeaveCheck:
         check = await self.adapter.verify(self.ctx, targets, seconds)
@@ -486,23 +569,61 @@ class _WeaveRun:
     async def full_check(self) -> WeaveCheck:
         seconds = max(0, min(self.seconds_left() - self.config.final_check_time_reserve,
                              _minimum(self.config.final_check_timeout)))
-        check = await self.check(None, _optional(seconds))
+        return await self.check(None, _optional(seconds))
+
+    def repair_timeout(self) -> float:
+        config = self.config
+        remaining = self.seconds_left() - config.repair_time_reserve
+        if remaining < config.minimum_repair_seconds:
+            return 0
+        return max(0, min(
+            _minimum(config.repair_timeout), remaining,
+            max(config.minimum_session_seconds, remaining - config.repair_agent_time_reserve),
+        ))
+
+    def record_full_check(self, check: WeaveCheck) -> None:
         self.state.data["verification"] = asdict(check)
         self.persist("check_finished", number=len(self.state.data["repair_rounds"]), check=check)
-        return check
+
+    async def finish_repair(
+        self, row: dict[str, Any], before: WeaveCheck, stagnant: int,
+    ) -> tuple[WeaveCheck, int]:
+        report = await self.full_check()
+        if "before_verification" not in row:
+            row["before_verification"] = asdict(before)
+        self.record_full_check(report)
+        if not report._can_finish_repair:
+            return report, stagnant
+        advanced = self.adapter.improved(before, report)
+        stagnant = 0 if advanced else stagnant + 1
+        row.update(row.pop("result"), observable_progress=advanced, stagnant_rounds=stagnant)
+        row.pop("before_verification", None)
+        self.persist("repair_finished", number=row["round"], result=row, check=report)
+        return report, stagnant
 
     async def repair(self) -> tuple[WeaveCheck, str]:
         await self.ctx.phase("Full delivery verification")
-        report = await self.full_check()
         rounds, config = self.state.data["repair_rounds"], self.config
-        stagnant = int(rounds[-1].get("stagnant_rounds", 0)) if rounds else 0
+        for row in rounds:
+            if row.get("status") == "running" and "result" not in row:
+                row["status"] = "interrupted"
+        stagnant = next((int(row["stagnant_rounds"]) for row in reversed(rounds) if "stagnant_rounds" in row), 0)
+        if rounds and rounds[-1].get("status") == "running":
+            pending = rounds[-1]
+            before = WeaveCheck(**pending.get("before_verification", self.state.data["verification"]))
+            report, stagnant = await self.finish_repair(pending, before, stagnant)
+            if not report._can_finish_repair:
+                return report, "environment_or_unverified"
+        else:
+            report = await self.full_check()
+            self.record_full_check(report)
         stop = "passed" if report.passed else "round_limit"
         if not report.passed and stagnant >= config.stagnant_round_limit:
             return report, "rounds_without_observable_progress"
         while not report.passed and len(rounds) < config.max_repair_rounds:
-            available, seconds = self.tokens_left(), self.seconds_left() - config.repair_time_reserve
+            available = self.tokens_left()
             if (available is not None and available < config.minimum_group_tokens) \
-                    or seconds < config.minimum_repair_seconds or seconds <= 0:
+                    or self.repair_timeout() <= 0:
                 stop = "budget_or_time_reserve"
                 break
             if not report.repair_targets:
@@ -515,18 +636,41 @@ class _WeaveRun:
             allowance_value = _minimum(config.repair_budget, allowance)
             budget = None if not math.isfinite(allowance_value) else int(allowance_value)
             row = {"round": number, "status": "running", "targets": list(report.repair_targets)}
-            rounds.append(row)
-            self.persist("repair_started", number=number, check=report, allocation={"hard_tokens": budget})
             await self.ctx.phase(f"Repair round {number}")
-            timeout = min(_minimum(config.repair_timeout), max(config.minimum_session_seconds,
-                                                               seconds - config.repair_agent_time_reserve))
-            info = await self.solve(self.adapter.repair_prompt(report, self.state), soft=budget, hard=budget,
-                                    steps=config.repair_steps, seconds=_optional(timeout), label=f"repair-{number}")
-            before, report = report, await self.full_check()
-            advanced = self.adapter.improved(before, report)
-            stagnant = 0 if advanced else stagnant + 1
-            row.update(info, observable_progress=advanced, stagnant_rounds=stagnant)
-            self.persist("repair_finished", number=number, result=row, check=report)
+            # Prompt adapters can inspect the planned round before it starts.
+            rounds.append(row)
+            try:
+                prompt = self.adapter.repair_prompt(report, self.state)
+            finally:
+                rounds.pop()
+            timeout = self.repair_timeout()
+            if timeout <= 0:
+                stop = "budget_or_time_reserve"
+                break
+
+            def start_repair() -> None:
+                rounds.append(row)
+                try:
+                    self.persist("repair_started", number=number, check=report, allocation={"hard_tokens": budget})
+                except BaseException:
+                    rounds.pop()
+                    raise
+
+            result = await self.solve(
+                prompt, soft=budget, hard=budget,
+                steps=config.repair_steps, seconds=_optional(timeout), label=f"repair-{number}",
+                on_admitted=start_repair,
+            )
+            if result["session_id"] is None and result["reason"] == "timeout":
+                stop = "budget_or_time_reserve"
+                break
+            if len(rounds) < number:
+                start_repair()
+            row["result"] = result
+            self.persist()
+            report, stagnant = await self.finish_repair(row, report, stagnant)
+            if not report._can_finish_repair:
+                return report, "environment_or_unverified"
             if report.passed:
                 stop = "passed"
             elif stagnant >= config.stagnant_round_limit:
@@ -546,12 +690,28 @@ class _WeaveRun:
         window = max(0, min(_minimum(config.agent_seconds) - elapsed - config.main_agent_time_reserve,
                             self.seconds_left() - config.main_wall_time_reserve))
         deadline, completed, stop = time.monotonic() + window, [], "all_groups_attempted"
+        delivery_was_verified = state.data.get("delivery_ok") is True
+        repair_may_have_work = any(
+            not _retryable_without_work(row.get("result", row), ()) for row in state.data["repair_rounds"]
+        )
+        retry_failed_generation = not (delivery_was_verified or repair_may_have_work)
         self.persist()
         for number, group in enumerate(self.groups, 1):
             saved = state.data["groups"].get(str(number))
-            if saved and saved.get("status") == "checked":
-                completed.append((group, saved["changed_files"]))
+            if saved and retry_failed_generation and _retryable_saved_group(saved):
+                saved["status"] = "generation_failed"
+            if saved and saved.get("status") == "generation_failed" and not retry_failed_generation:
+                if delivery_was_verified:
+                    completed.append((group, saved["changed_files"]))
                 continue
+            if saved and saved.get("status") == "checked":
+                verification = saved.get("verification")
+                if not isinstance(verification, Mapping) or _verification_completed(
+                    verification.get("executed") is not False, verification.get("report"),
+                ):
+                    completed.append((group, saved["changed_files"]))
+                    continue
+                saved["status"] = "generated"
             weights = [item.weight for item in self.groups[number - 1:]]
             tokens, steps = state.phase_totals("group-")
             available = self.tokens_left()
@@ -584,15 +744,26 @@ class _WeaveRun:
                 self.persist("group_started", group=group, number=number, allocation=allocation_info)
                 await self.ctx.phase(f"Task group {number}")
                 before = dict(self.adapter.source_snapshot())
-                timeout = max(config.minimum_session_seconds, window - check_reserve - config.cleanup_seconds)
+                prompt = self.adapter.group_prompt(group, state)
+                now = time.monotonic()
+                timeout = min(deadline - now, self.seconds_left(), max(
+                    config.minimum_session_seconds, group_deadline - now - check_reserve - config.cleanup_seconds,
+                ))
                 if timeout <= 0:
                     stop = "main_budget_steps_or_time_reserve"
                     break
-                info = await self.solve(self.adapter.group_prompt(group, state), soft=budget, hard=cap,
-                                        steps=pass_steps, seconds=_optional(timeout), label=f"group-{number}")
+                label = f"group-{number}"
+                info = await self.solve(prompt, soft=budget, hard=cap,
+                                        steps=pass_steps, seconds=_optional(timeout), label=label)
+                if info["session_id"] is None and info["reason"] == "timeout":
+                    stop = "main_budget_steps_or_time_reserve"
+                    break
                 after = dict(self.adapter.source_snapshot())
                 changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
-                saved = {"status": "generated", "changed_files": changed, "result": info}
+                saved = {
+                    "status": "generation_failed" if _retryable_without_work(info, changed) else "generated",
+                    "changed_files": changed, "result": info,
+                }
                 state.data["groups"][str(number)] = saved
                 self.persist("group_generated", group=group, number=number, result=info, changed_files=changed)
             targets = _affected(group, completed, saved["changed_files"],
@@ -601,12 +772,17 @@ class _WeaveRun:
             seconds = min(self.seconds_left(), max(0, group_deadline - time.monotonic())
                           + config.group_check_grace_seconds, _minimum(config.group_check_timeout))
             check = await self.check(targets, _optional(seconds))
-            saved.update(status="checked", verification=asdict(check))
+            status = saved["status"]
+            if check._completed and (status != "generation_failed" or check.passed):
+                status = "checked"
+            saved.update(status=status, verification=asdict(check))
             self.persist("group_checked", group=group, number=number, targets=targets, check=check,
                          changed_files=saved["changed_files"], result=saved["result"])
-            completed.append((group, saved["changed_files"]))
+            if status != "generation_failed":
+                completed.append((group, saved["changed_files"]))
         report, repair_stop = await self.repair()
-        status = "completed" if report.passed else "failed" if report.executed else "unverified"
+        status = "completed" if report.passed else "failed" if report._completed else "unverified"
+        state.data.pop("error_type", None)
         state.data.update(status=status, delivery_ok=report.passed)
         result = {"run_id": state.data["run_id"], "status": status, "delivery_ok": report.passed,
                   "total_tokens": state.tokens, "elapsed_seconds": state.elapsed,
@@ -633,7 +809,10 @@ async def run_weave(ctx: WorkflowContext, groups: Sequence[WeaveGroup], *,
     except BaseException as error:
         state.data.update(status="cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
                           delivery_ok=False, error_type=type(error).__name__)
-        runner.persist("finished", error_type=type(error).__name__, status=state.data["status"])
+        try:
+            runner.persist("finished", error_type=type(error).__name__, status=state.data["status"])
+        except Exception as persistence_error:
+            add_exception_note(error, f"could not persist Weave failure: {persistence_error}")
         raise
 
 @workflow(

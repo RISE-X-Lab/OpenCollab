@@ -8,7 +8,7 @@ import signal
 import sys
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, BinaryIO
 
 from opencollab.adapters._env_base import ExecResult
 from opencollab.application.async_timeout import await_owned_operation
@@ -208,14 +208,26 @@ async def terminate_process(
         except ProcessLookupError:
             pass
 
-    send(signal.SIGTERM)
-    if not await _wait_for_group_exit(group_id, term_grace):
-        send(signal.SIGKILL)
+    signal_denied = None
+    try:
+        send(signal.SIGTERM)
+        if not await _wait_for_group_exit(group_id, term_grace):
+            send(signal.SIGKILL)
+    except PermissionError as exc:
+        if sys.platform != "darwin":
+            raise
+        # Darwin can deny a signal while the group's last members are exiting.
+        signal_denied = exc
     try:
         await asyncio.wait_for(process.wait(), timeout=kill_grace)
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as exc:
+        if signal_denied is not None:
+            raise signal_denied from exc
         return False
-    return await _wait_for_group_exit(group_id, kill_grace)
+    quiesced = await _wait_for_group_exit(group_id, kill_grace)
+    if not quiesced and signal_denied is not None:
+        raise signal_denied
+    return quiesced
 
 async def _require_process_exit(
     process: asyncio.subprocess.Process,
@@ -444,6 +456,7 @@ async def run_process(
     timeout: float,
     registry: ProcessRegistry | None = None,
     input_bytes: bytes | None = None,
+    input_file: BinaryIO | None = None,
     output_limit: int = PROCESS_OUTPUT_CAPTURE_BYTES,
     env: dict[str, str] | None = None,
 ) -> ProcessResult:
@@ -452,12 +465,14 @@ async def run_process(
         raise ValueError("timeout must be a positive number")
     if not isinstance(output_limit, int) or isinstance(output_limit, bool) or output_limit < 0:
         raise ValueError("output_limit must be a non-negative integer")
+    if input_bytes is not None and input_file is not None:
+        raise ValueError("command input must use either bytes or a file")
     timeout_seconds = float(timeout)
     deadline = asyncio.get_running_loop().time() + timeout_seconds
     process_kwargs: dict[str, Any] = {
         "cwd": cwd,
         "env": env,
-        "stdin": asyncio.subprocess.PIPE if input_bytes is not None else None,
+        "stdin": asyncio.subprocess.PIPE if input_bytes is not None else input_file,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
     }

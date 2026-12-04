@@ -141,12 +141,14 @@ leaves those effects uncertain rather than inferring unchanged inputs from a
 command name or exit status. Native read-only tools keep existing applicability,
 and executing the test again provides a new current result.
 
-The mechanical public-test comparison uses current records. Earlier records
-with subsequent edits remain available to the adjudicator through individual
-and shared evidence (either inline or paged). The adjudicator assesses the
-final candidate and the recorded edits or shell commands against the task requirements. This also
-applies to an observed notes-file write, whose effect on test inputs remains
-uncertain from the write facts alone.
+The mechanical public-test comparison uses current records from completed runs.
+For pytest, a nonzero exit needs a failure report to take part in that comparison.
+Timeouts, unconfirmed failures and earlier records with subsequent edits remain
+available to the adjudicator through individual and shared evidence (either inline or paged).
+The adjudicator assesses the final candidate and the recorded edits or shell
+commands against the task requirements. This also applies to an observed
+notes-file write, whose effect on test inputs remains uncertain from the write
+facts alone.
 
 Correctness and compatibility determine the comparison. Architectural ambition,
 longer reports, more changes and more files confer no preference. A covered
@@ -255,6 +257,10 @@ caller's runtime configuration.
 Duo's output records `winner` and `adopted` separately, because a failed adoption
 may fall back to the other candidate. `status` is `done` after successful adoption,
 `incomplete` when no candidate is adopted, or `error` when the task is missing.
+When the shared budget prevents B from starting, Duo can adopt A if it has a
+deliverable diff, completed cleanup and a current passing test without a current
+failure. The result records `candidate-b-budget-exhausted` and marks B as skipped.
+Without an eligible A, the workflow returns the budget stop.
 The output also retains selection reasons, candidate evidence, adoption attempts
 and token consumption. Duo addresses candidate selection through behavior evidence
 and the default-B preference. Task correctness is established by the caller's actual

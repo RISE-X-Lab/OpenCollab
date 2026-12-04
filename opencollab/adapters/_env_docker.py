@@ -16,7 +16,7 @@ import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import NoReturn
+from typing import BinaryIO, NoReturn
 
 from opencollab.adapters._env_base import (
     ENV_FILE_WRITE_LIMIT_BYTES,
@@ -331,12 +331,14 @@ class DockerEnvironment(Environment):
         *args: str,
         timeout: float = DOCKER_CONTROL_TIMEOUT_SECONDS,
         input_bytes: bytes | None = None,
+        input_file: BinaryIO | None = None,
     ):
         return await run_process(
             ("docker", *args),
             shell=False,
             timeout=timeout,
             input_bytes=input_bytes,
+            input_file=input_file,
             output_limit=PROCESS_OUTPUT_CAPTURE_BYTES,
         )
 
@@ -688,6 +690,7 @@ class DockerEnvironment(Environment):
         physical = await self._contained_file_path(path)
         quoted_path = shlex.quote(physical)
         marker = _output_marker()
+        stdout_byte_limit = byte_cap + len(marker.encode("utf-8")) + 1
         command = _framed(marker, (
             f"[ -f {quoted_path} ] && [ -r {quoted_path} ] || exit 66; "
             "command -v awk >/dev/null && command -v sed >/dev/null && command -v tr >/dev/null && "
@@ -703,7 +706,7 @@ class DockerEnvironment(Environment):
             command,
             timeout=120.0,
             strict_stdout=True,
-            stdout_byte_limit=byte_cap + len(marker.encode("utf-8")) + 1,
+            stdout_byte_limit=stdout_byte_limit,
             login=False,
         )
         if result.returncode != 0:
@@ -713,13 +716,22 @@ class DockerEnvironment(Environment):
         selected = lines[:limit]
         joined = "\n".join(selected)
         chars_truncated = len(joined) > max_chars or result.stdout_truncated
+        total_lines = None
         if chars_truncated:
             selected = joined[:max_chars].split("\n")
             has_more = True
+            # A complete capture with no lookahead row reached EOF.
+            if (
+                0 < len(lines) <= limit
+                and not result.stdout_truncated
+                and result.stdout_bytes is not None
+                and len(result.stdout_bytes) <= stdout_byte_limit
+            ):
+                total_lines = offset - 1 + len(lines)
         return TextFileRange(
             selected,
             offset,
-            None,
+            total_lines,
             has_more,
             chars_truncated=chars_truncated,
         )
@@ -948,6 +960,7 @@ class DockerEnvironment(Environment):
             'while [ ! -d "$directory" ]; do '
             'case "${directory##*/}" in ..) exit 66;; esac; '
             'if [ -e "$directory" ] || [ -L "$directory" ]; then '
+            '[ ! -d "$directory" ] || break; '
             '[ -f "$directory" ] || [ -L "$directory" ] || exit 66; '
             'for parent do [ "$parent" != "$directory" ] || break; done; '
             '[ "$#" -gt 0 ] && [ "$parent" = "$directory" ] || exit 66; fi; '

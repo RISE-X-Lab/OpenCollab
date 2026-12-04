@@ -13,7 +13,11 @@ _TRANSIENT_RESPONSE_CODES = frozenset(
         "rate_limit_error",
         "rate_limit_exceeded",
         "server_error",
+        "server_is_overloaded",
+        "stream_interrupted",
+        "stream_truncated",
         "upstream_error",
+        "upstream_timeout",
         "vector_store_timeout",
     }
 )
@@ -39,11 +43,13 @@ class ResponsesTerminalEventError(ResponsesProtocolError, ProviderTerminalEventE
         code: str | None = None,
         status_code: int | None = None,
         param: str | None = None,
+        provider_model: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.status_code = status_code
         self.param = param
+        self.provider_model = provider_model
         self.body = {"error": {"code": code, "message": message, "param": param}}
 
 class ResponsesEmptyOutputError(ResponsesProtocolError, TransientEmptyOutputError):

@@ -78,6 +78,11 @@ def run_coro_blocking(make_coro: Callable[[], Awaitable[Any]]) -> Any:
     with ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(lambda: asyncio.run(make_coro())).result()
 
+def _with_transcript_recovery_note(summary: str, transcript_path: str | None) -> str:
+    if transcript_path:
+        return summary + "\n\n" + transcript_recovery_note(transcript_path)
+    return summary
+
 class ReadTimeSummarizer:
     """Sync ``SummarizerPort`` that summarizes a segment via the async LLM.
 
@@ -99,6 +104,7 @@ class ReadTimeSummarizer:
         max_output_tokens: int = DEFAULT_MAX_TOKENS_PER_STEP,
         estimate_tokens: Callable[[list[dict[str, Any]]], int] = estimate_request_tokens,
         output_limit: Callable[[list[dict[str, Any]]], int] | None = None,
+        on_summary: Callable[[list[dict[str, Any]], str], Awaitable[None]] | None = None,
     ):
         self._acomplete = acomplete
         self._transcript_path = transcript_path
@@ -108,6 +114,7 @@ class ReadTimeSummarizer:
         self._max_output_tokens = max_output_tokens
         self._estimate_tokens = estimate_tokens
         self._output_limit = output_limit
+        self._on_summary = on_summary
         self._last_call_cacheable = False
 
     @property
@@ -151,10 +158,10 @@ class ReadTimeSummarizer:
                 raise ValueError(message) from exc
             return self._fallback(segment)
 
-        if self._transcript_path:
-            summary += "\n\n" + transcript_recovery_note(self._transcript_path)
         self._last_call_cacheable = True
-        return summary
+        if self._on_summary is not None:
+            await self._on_summary(segment, summary)
+        return _with_transcript_recovery_note(summary, self._transcript_path)
 
     async def _complete(self, request: list[dict[str, Any]]) -> str:
         response = await self._acomplete(request)

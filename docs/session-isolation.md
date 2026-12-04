@@ -60,6 +60,9 @@ before the workspace is reclaimed. The SDK returns its path in
 an artifact directory, OC creates a recovery directory. Applying the patch to
 the caller's source remains an explicit operation.
 
+If the entry patch cannot be written and the VM workspace export succeeds,
+`result.metrics["entry_patch"]` points to the exported workspace directory on the host.
+
 The Workflow CLI accepts `--isolation shared` or `--isolation worktree`.
 
 ## Session snapshots

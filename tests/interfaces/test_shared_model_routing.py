@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -33,6 +34,8 @@ def clean_provider_environment(monkeypatch, tmp_path):
 @pytest.mark.parametrize("entry", ["agent", "workflow", "team", "create_model_client"])
 async def test_sdk_routes_physical_model_provider_and_controls(tmp_path, monkeypatch, entry):
     requests = []
+    route_pool = tmp_path / "route-slots"
+    route_pool.mkdir()
 
     def handler(request):
         requests.append((str(request.url), dict(request.headers), json.loads(request.content)))
@@ -44,8 +47,12 @@ async def test_sdk_routes_physical_model_provider_and_controls(tmp_path, monkeyp
         "writer": {
             "model": "claude-sonnet-4-6", "provider": "anthropic", "base_url": "https://writer.example",
             "auth_token": "route-token", "context_window": 12345,
+            "request_pool": str(route_pool), "request_capacity": 2,
         },
-    }, config={"max_output_tokens": 4096, "thinking_params": {}, "temperature": 0.4})
+    }, config={
+        "max_output_tokens": 4096, "thinking_params": {}, "temperature": 0.4,
+        "wire_protocol": "responses", "context_window": 50_000,
+    })
     if entry == "create_model_client":
         async with client.create_model_client() as llm:
             assert llm.model == "claude-sonnet-4-6"
@@ -76,8 +83,17 @@ async def test_sdk_routes_physical_model_provider_and_controls(tmp_path, monkeyp
     assert "x-api-key" not in headers
     assert body["model"] == "claude-sonnet-4-6"
     assert body["temperature"] == 0.4
-    metadata = json.dumps(dict(client.configuration))
-    assert "claude-sonnet-4-6" in metadata
+    assert (route_pool / "capacity").read_text() == "2"
+    config = client.configuration
+    assert config["model"] == body["model"]
+    assert config["logical_model"] == "writer"
+    assert config["provider"] == "anthropic"
+    assert config["wire_protocol"] == "chat_completions"
+    assert config["context_window"] == 12345
+    assert config["request_capacity"] == 2
+    assert config["base_url_sha256"] == hashlib.sha256(b"https://writer.example").hexdigest()
+    assert config["model_routes"]["writer"]["model"] == body["model"]
+    metadata = json.dumps(dict(config))
     assert "route-token" not in metadata
     assert "default-endpoint-secret" not in metadata
     assert "writer.example" not in metadata
@@ -373,6 +389,8 @@ def test_resolved_config_keeps_physical_identity_across_bootstrap_paths(tmp_path
     assert resolve_model_route(config) == config
     clone = OpenCollab(tmp_path, config=config)
     assert clone._config["logical_model"] == "worker"
+    assert clone.configuration["logical_model"] == "worker"
+    assert clone.configuration["model"] == "physical-worker"
     team = TeamConfig(entry="reader", roles={"reader": RoleConfig(prompt="Finish.", tools=[])})
     spawn = SpawnConfig(
         model=config["model"], provider=config["provider"], api_key=config["api_key"],
@@ -393,6 +411,8 @@ def test_resolved_config_keeps_physical_identity_across_bootstrap_paths(tmp_path
     assert captured[0]["agent"].base_url == "https://worker.example/v1"
     explicit = OpenCollab(tmp_path, config=config, model="physical-worker")
     assert resolve_model_route(explicit._config)["model"] == "unrelated-model"
+    assert explicit.configuration["logical_model"] == "physical-worker"
+    assert explicit.configuration["model"] == "unrelated-model"
 
 
 @pytest.mark.parametrize("entry", ["sdk_team", "cli_team", "sdk_workflow", "cli_workflow"])

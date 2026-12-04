@@ -8,15 +8,36 @@ from opencollab.adapters.llm.types import Usage
 
 
 def _optional_usage_int(source: Any, key: str) -> int | None:
-    if not isinstance(source, dict) or source.get(key) is None:
+    raw = source.get(key) if isinstance(source, dict) else None
+    if raw is None or isinstance(raw, bool):
         return None
-    if isinstance(source[key], bool):
+    if isinstance(raw, float) and not raw.is_integer():
         return None
     try:
-        value = int(source[key])
+        value = int(raw)
     except (TypeError, ValueError, OverflowError):
         return None
     return value if value >= 0 else None
+
+def _reported_token_counts(
+    raw: dict[str, Any], input_key: str, output_key: str, *, zero_is_missing: bool = False,
+) -> tuple[int | None, int | None, int | None]:
+    input_tokens = _optional_usage_int(raw, input_key)
+    output_tokens = _optional_usage_int(raw, output_key)
+    total = _optional_usage_int(raw, "total_tokens")
+    invalid_split = (
+        (input_tokens is None and raw.get(input_key) is not None)
+        or (output_tokens is None and raw.get(output_key) is not None)
+    )
+    if zero_is_missing:
+        input_tokens, output_tokens, total = input_tokens or None, output_tokens or None, total or None
+    if invalid_split or total is None or total < (input_tokens or 0) + (output_tokens or 0):
+        return input_tokens, output_tokens, None
+    if input_tokens is None and output_tokens is not None:
+        input_tokens = total - output_tokens
+    elif output_tokens is None and input_tokens is not None:
+        output_tokens = total - input_tokens
+    return input_tokens, output_tokens, total
 
 def _combine_attempt_usage(attempts: list[Usage | None]) -> Usage | None:
     """Sum known attempts and retain omissions in the native usage record."""
@@ -33,6 +54,7 @@ def _combine_attempt_usage(attempts: list[Usage | None]) -> Usage | None:
     return Usage(
         input_tokens=sum(usage.input_tokens for usage in known),
         output_tokens=sum(usage.output_tokens for usage in known),
+        unallocated_tokens=sum(getattr(usage, "unallocated_tokens", 0) for usage in known),
         cache_read_tokens=optional_total("cache_read_tokens"),
         cache_creation_tokens=optional_total("cache_creation_tokens"),
         reasoning_tokens=optional_total("reasoning_tokens"),
@@ -44,4 +66,5 @@ def _combine_attempt_usage(attempts: list[Usage | None]) -> Usage | None:
                                if known[-1].context_output_tokens is not None else known[-1].output_tokens),
         context_tokens_estimated=(known[-1].context_tokens_estimated
                                   if known[-1].context_tokens_estimated is not None else known[-1].estimated),
+        context_output_tokens_estimated=known[-1].context_output_tokens_estimated,
     )

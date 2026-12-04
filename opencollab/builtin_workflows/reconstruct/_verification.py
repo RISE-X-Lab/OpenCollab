@@ -7,12 +7,31 @@ from __future__ import annotations
 
 import ast
 import json
+import math
+from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from typing import Any
 
 MEMORISED_INPUTS_THRESHOLD = 3  # distinct non-trivial observed inputs embedded as literals
 COMPLEXITY_THRESHOLD = 0.8  # complexity penalty from which a pass needs more evidence
 COMPLEXITY_PENALTY_WEIGHT = 0.1
 SIMILARITY_PENALTY_WEIGHT = 0.1
+
+
+class CandidateEvaluationError(RuntimeError):
+    """The evaluator did not provide a complete set of measurements."""
+
+
+def validate_evaluation_results(results: Sequence[Mapping[str, Any]], expected: int) -> None:
+    if not isinstance(results, Sequence) or isinstance(results, (str, bytes)):
+        raise CandidateEvaluationError("candidate evaluator must return a sequence of results")
+    if len(results) != expected:
+        raise CandidateEvaluationError(f"candidate evaluator returned {len(results)} results for {expected} inputs")
+    for index, result in enumerate(results, 1):
+        if not isinstance(result, Mapping) or not isinstance(result.get("ok"), bool):
+            raise CandidateEvaluationError(f"candidate evaluator result {index} must contain a boolean 'ok'")
+        if result["ok"] and "output" not in result:
+            raise CandidateEvaluationError(f"candidate evaluator result {index} is missing its output")
 
 
 def jsonable(value: Any) -> Any:
@@ -54,6 +73,8 @@ def outputs_match(actual: Any, expected: Any) -> bool:
     if _is_real_number(expected) and _is_real_number(actual):
         if isinstance(expected, int):
             return actual == expected
+        if isinstance(actual, int):
+            return math.isfinite(expected) and abs(Fraction(expected) - actual) < 1e-6
         return abs(actual - expected) < 1e-6
     return actual == expected
 

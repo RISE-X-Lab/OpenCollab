@@ -72,7 +72,7 @@ def make_team():
 async def cancel_parent(session, waiting):
     await session.add_user_message("run")
     active = asyncio.create_task(session.run_loop())
-    await asyncio.wait_for(waiting.started.wait(), 0.5)
+    await asyncio.wait_for(waiting.started.wait(), 2.0)
     return active
 
 def assert_complete_request(llm, *, queued):

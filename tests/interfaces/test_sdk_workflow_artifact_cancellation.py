@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from pathlib import Path
 
 import pytest
 
 from opencollab import OpenCollab
+from opencollab.adapters.storage import SessionStore
 from opencollab.bootstrap import (
     _workflow_runtime_execution as workflow_execution,
 )
@@ -78,14 +81,17 @@ async def test_caller_cancellation_finalizes_proven_workflow_evidence(tmp_path, 
         expected_note = "trajectory write failed" if failure == "trace" else "run artifact claim"
         assert any(expected_note in note for note in cancellation.__notes__)
 
-@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize(("cleanup_fails", "late_publication"), [(False, False), (True, False), (False, True)])
 async def test_caller_cancellation_waits_for_owned_workflow_manifest_finalization(
-    tmp_path, monkeypatch, cleanup_fails,
+    tmp_path, monkeypatch, cleanup_fails, late_publication,
 ):
     artifacts = tmp_path / "cleanup-cancelled-workflow"
+    manifest_path = artifacts / "workflow.json"
     cleanup_started = asyncio.Event()
     release_cleanup = asyncio.Event()
     original_cleanup = programmatic.LocalEnvironment.cleanup
+    original_save = SessionStore.save_manifest
+    timeout = 1.0
 
     async def cleanup(environment):
         cleanup_started.set()
@@ -96,17 +102,25 @@ async def test_caller_cancellation_waits_for_owned_workflow_manifest_finalizatio
 
     monkeypatch.setattr(programmatic.LocalEnvironment, "cleanup", cleanup)
 
+    def save(store, path, manifest):
+        if Path(path) == manifest_path and manifest["evidence_complete"]:
+            time.sleep(timeout + 0.05)
+        return original_save(store, path, manifest)
+
+    if late_publication:
+        monkeypatch.setattr(SessionStore, "save_manifest", save)
+
     async def flow(ctx, _inputs):
         return await ctx.agent("finish once", tools=[])
 
     observed = []
     operation = OpenCollab(tmp_path, model="model").workflow(
         flow, run_id="completed-run", artifacts=artifacts, trace=False, llm=ReplyLLM(), cleanup_timeout=5,
+        timeout=timeout if late_publication else None,
     )
     running = asyncio.create_task(_observe_cancellation(operation, observed))
     try:
         await asyncio.wait_for(cleanup_started.wait(), 5)
-        manifest_path = artifacts / "workflow.json"
         before = json.loads(manifest_path.read_text())
         assert before["status"] == "completed"
         assert before["evidence_complete"] is False

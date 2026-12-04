@@ -23,9 +23,8 @@ tests/         offline unit tests (no model, no Docker, no checkout)
 
 ## Prerequisites
 
-- Linux or macOS with Docker. The agent works inside a `python:3.12-slim`
-  container with no network; candidate programs are executed in that same
-  container, never on the host.
+- Linux or macOS with Docker. The agent and its candidate checks use a
+  network-isolated `python:3.12-slim` container.
 - An IO2Code checkout at the revision this example was validated against:
 
   ```bash
@@ -66,6 +65,8 @@ every `result.json` in the run directory, keeps the full task count.
 retries crashed or skipped ones. Failed provider calls that produce neither a candidate nor
 successful output are recorded as `infrastructure_error` with `agent_failures` and retried by
 `--resume`, including older empty initial-proposal failures saved as completed.
+Each held-out case requires one result. Evaluation launch and result delivery
+errors retain the run's usage and are retried by `--resume`.
 
 ## Modes
 
@@ -82,6 +83,12 @@ final program). The program-writing step is an OpenCollab agent session instead
 of the paper's evolutionary DIO-Agent. `main.py` only supplies the binding: the
 oracle, the benchmark's input generator, candidate execution in the container,
 the tools, and the held-out scoring afterwards.
+
+When the checkout has absolute symlinks into `/workspace`, the archived
+evaluation and held-out scoring copy the checkout to the same path in a
+private container. Its image captures filesystem changes made in the agent
+container, including runtime dependencies. Git retains the original link
+contents and index. Each evaluation removes its private container and image.
 
 ## Optional disciplines (the reconstruct workflow's arguments)
 
@@ -129,8 +136,8 @@ task) with the two-discipline setting solved 5/12; the failures ran out of budge
 
 ## Trust model
 
-The oracle and the held-out tests never leave this process. The agent's
-container has no network and sees only its workspace. Candidate programs run
-inside that container with a 30 s timeout, and their outputs are compared with
+The oracle and the held-out tests never leave this process. The agent and
+evaluation containers run without network access. Candidate programs run
+inside the containers with a 30 s timeout, and their outputs are compared with
 the same rules as IO2Code's evaluator. Task names are never shown to the agent
 (many of them spell out the rule).

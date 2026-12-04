@@ -39,6 +39,11 @@ class SchedulerReviewMixin:
             if scb is None:
                 raise LookupError(f"Unknown agent id: {aid}")
 
+            delivery = self._message_delivery_tasks.get(aid)
+            if delivery is not None and delivery is not asyncio.current_task() and not delivery.done():
+                await asyncio.shield(delivery)
+                continue
+
             task = self._tasks.get(aid)
             if scb.state.phase.is_terminal():
                 if task is not None and not task.done():

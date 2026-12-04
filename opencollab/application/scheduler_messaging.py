@@ -29,7 +29,7 @@ from opencollab.application._scheduler_constants import (
 )
 from opencollab.application.scheduler_types import QueuedTeammateMessage
 from opencollab.domain.identity import role_collision_key
-from opencollab.domain.session import SessionPhase
+from opencollab.domain.session import SessionPhase, is_pending_user_message
 
 logger = logging.getLogger(__name__)
 
@@ -191,7 +191,7 @@ class MessagingMixin:
                 **observed,
             )
             self._autosave_session(to_aid)
-            delivered_events = await self._drain_message_inbox_locked(to_aid)
+            delivered_events = await self._drain_message_inbox_locked(to_aid, defer_on_contention=True)
         await self.snapshot_delivery_tree("message_sent", aid=from_aid, to_aid=to_aid)
         # Scheduler events are observational and may re-enter send_message. Emit
         # only after releasing the per-target lock, and isolate sink failures so
@@ -357,9 +357,7 @@ class MessagingMixin:
         committed_ids = self._message_ids_in_history(state)
         restored: list[QueuedTeammateMessage] = []
         for item in list(pending):
-            if not isinstance(item, dict) or not item.get("content"):
-                continue
-            if item.get("delivery_status") == "rejected":
+            if not is_pending_user_message(item):
                 continue
             xml = str(item["content"])
             message_id = str(item.get("message_id") or self._message_id_from_xml(xml) or "")
@@ -509,6 +507,20 @@ class MessagingMixin:
         for event in events:
             await self._safe_emit_scheduler_event(event)
 
+    def _defer_inbox_delivery(self, aid: int, admission: asyncio.Task[None]) -> None:
+        async def deliver() -> None:
+            try:
+                await asyncio.shield(admission)
+                await self._drain_message_inbox(aid)
+            except Exception as exc:
+                self._scheduler_persistence_errors.append(exc)
+                logger.warning("deferred teammate delivery failed for aid %s: %s", aid, exc)
+            finally:
+                if self._message_delivery_tasks.get(aid) is asyncio.current_task():
+                    self._message_delivery_tasks.pop(aid, None)
+
+        self._message_delivery_tasks[aid] = asyncio.create_task(deliver())
+
     async def _drain_ready_message_inboxes(self) -> None:
         """Retry durable messages when another turn has returned budget headroom."""
         ready_aids = [
@@ -517,9 +529,14 @@ class MessagingMixin:
         await asyncio.gather(
             *(self._drain_message_inbox(aid) for aid in ready_aids)
         )
+        current = asyncio.current_task()
         for aid in tuple(self._unanswered):
             stopped = self.table.get(aid)
             if stopped is not None and stopped.state.phase in {SessionPhase.STOPPED, SessionPhase.ERROR}:
+                driver = self._tasks.get(aid)
+                # The driver sends the terminal reply after collecting its evidence.
+                if driver is not None and driver is not current and not driver.done():
+                    continue
                 await self.notify_unanswered_senders(aid, stopped.state.terminal_reason or stopped.state.phase.value)
 
     async def _drain_message_inbox_locked(
@@ -527,6 +544,7 @@ class MessagingMixin:
         aid: int,
         *,
         allow_current_task: bool = False,
+        defer_on_contention: bool = False,
     ) -> list[object]:
         inbox = self._message_inbox.get(aid)
         if not inbox:
@@ -584,11 +602,11 @@ class MessagingMixin:
         # An external turn can already own the append while its driver does
         # not exist yet. Keep accepted messages queued until that append and
         # the following turn finish, just as for an existing driver.
+        current_task = asyncio.current_task()
         delivery = self._message_delivery_tasks.get(aid)
-        if delivery is not None and not delivery.done():
+        if delivery is not None and delivery is not current_task and not delivery.done():
             return events
         task = self._tasks.get(aid)
-        current_task = asyncio.current_task()
         if (
             task is not None
             and not task.done()
@@ -605,6 +623,19 @@ class MessagingMixin:
             return events
         messages = self._bounded_message_batch(inbox)
         if not messages or self._shutting_down:
+            return events
+        admission_check = getattr(session, "contended_autosave_admission", None)
+        if defer_on_contention and callable(admission_check):
+            admission = await admission_check()
+            if self._shutting_down:
+                return events
+            if admission is not None:
+                delivery = self._message_delivery_tasks.get(aid)
+                if delivery is None or delivery.done():
+                    self._defer_inbox_delivery(aid, admission)
+                return events
+            # Another caller can take the turn while storage reports readiness.
+            events.extend(await self._drain_message_inbox_locked(aid, allow_current_task=allow_current_task))
             return events
         prior_lease = self._current_turn_lease(aid)
         if not self._reserve_message_budget(aid):
@@ -713,7 +744,7 @@ class MessagingMixin:
                 "restored message has no durable target role identity",
             )
         if message.kind == "stop_notice":
-            if sender.state.phase not in {SessionPhase.STOPPED, SessionPhase.ERROR}:
+            if message.restored and sender.state.phase not in {SessionPhase.STOPPED, SessionPhase.ERROR}:
                 return ("restored_notice_sender_active", "notice refers to an active teammate")
             try:
                 envelope = ET.fromstring(message.xml)

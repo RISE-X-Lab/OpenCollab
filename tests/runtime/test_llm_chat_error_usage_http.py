@@ -240,3 +240,61 @@ async def test_nonstreaming_chat_usage_retains_its_original_shape(local_environm
     assert session.used_tokens == 27
     assert session.state.context_tokens == 20
     assert _ledger(usage_log)[0]["usage"]["raw_usage"] == _FIRST_USAGE
+
+@pytest.mark.parametrize(("mode", "reported", "counts"), [
+    ("nonstream", {"prompt_tokens": 90, "total_tokens": 150}, (90, 60, 0)),
+    ("nonstream", {"total_tokens": 97}, (0, 0, 97)),
+    ("stream", {"prompt_tokens": 25, "total_tokens": 132}, (25, 107, 0)),
+    ("stream", {"total_tokens": 97}, (0, 0, 97)),
+    ("stream", {**_LAST_USAGE, "total_tokens": 46}, (30, 11, 5)),
+    ("disconnect", {"total_tokens": 107}, (0, 0, 107)),
+    ("retry", {"total_tokens": 107}, (30, 11, 107)),
+])
+async def test_chat_preserves_reported_total_with_incomplete_usage(
+    local_environment_factory, monkeypatch, usage_log, mode, reported, counts,
+):
+    requests = []
+
+    def handler(request):
+        first = not requests
+        requests.append(json.loads(request.content))
+        usage = reported if first else _LAST_USAGE
+        if mode == "nonstream":
+            return httpx.Response(200, json={
+                "id": "chatcmpl_usage", "object": "chat.completion", "created": 1, "model": _MODEL,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                             "finish_reason": "stop"}],
+                "usage": usage,
+            })
+        stream = ReportedUsageStream(usage, disconnect=first and mode in ("disconnect", "retry"))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
+
+    install_sdk_transport(monkeypatch, "openai", handler)
+    monkeypatch.setattr("opencollab.adapters.llm.retry.extract_retry_after_seconds", lambda _error: 0.0)
+    monkeypatch.setattr("opencollab.adapters.llm.retry.random.uniform", lambda *_args: 0.0)
+    async with _client(max_retries=int(mode == "retry"), stream_chat=mode != "nonstream") as client:
+        session = _session(client, local_environment_factory=local_environment_factory)
+        try:
+            await session.add_user_message("Reply ok.")
+            if mode == "disconnect":
+                with pytest.raises(httpx.ReadError, match="peer reset"):
+                    await session.run_loop()
+            else:
+                assert await session.run_loop() == "ok"
+                if counts[0]:
+                    assert session.state.context_tokens == counts[0]
+                else:
+                    assert session.state.context_tokens > 0
+        finally:
+            await session.aclose()
+
+    assert session.used_tokens == sum(counts)
+    assert len(requests) == (2 if mode == "retry" else 1)
+    record, = _ledger(usage_log)
+    usage = record["usage"]
+    assert usage["total_tokens"] == sum(counts)
+    assert (usage["input_tokens"], usage["output_tokens"], usage.get("unallocated_tokens", 0)) == counts
+    assert usage["estimated"] is bool(counts[2])
+    assert usage["raw_usage"] == ({"attempts": [reported, _LAST_USAGE]} if mode == "retry" else reported)
+    if counts[2]:
+        assert usage["cost_usd"] is None

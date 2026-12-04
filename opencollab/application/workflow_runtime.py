@@ -13,11 +13,13 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from opencollab.application.async_timeout import (
     CallerTimeoutError,
+    await_owned_operation,
     consume_task_result,
 )
 from opencollab.application.workflow_budget import _ConcurrencyPermit
@@ -26,6 +28,46 @@ DEFAULT_INTERNAL_COMMIT_TIMEOUT_SECONDS = 120.0
 
 class WorkflowRuntimeMixin:
     """Call cleanup, concurrency permits, and timeout helpers."""
+
+    async def _run_workflow_body(
+        self, workflow_fn: Callable[[Any, dict[str, Any]], Awaitable[Any]], args: dict[str, Any],
+    ) -> Any:
+        self._workflow_body_task = asyncio.current_task()
+        try:
+            return await workflow_fn(self, args)
+        finally:
+            self._workflow_body_task = None
+
+    @contextmanager
+    def _own_workflow_call(self, *, collection: bool = False) -> Iterator[None]:
+        owner = self._begin_workflow_call(asyncio.current_task(), collection=collection)
+        try:
+            yield
+        finally:
+            self._finish_workflow_call(owner, collection=collection)
+
+    def _begin_workflow_call(
+        self, task: asyncio.Task[Any] | None, *, collection: bool = False,
+    ) -> asyncio.Task[Any] | None:
+        calls = self._active_collection_calls if collection else self._active_call_tasks
+        if task is None or task in calls:
+            return None
+        calls[task] = asyncio.get_running_loop().create_future()
+        return task
+
+    def _finish_workflow_call(self, owner: asyncio.Task[Any] | None, *, collection: bool = False) -> None:
+        if owner is not None:
+            calls = self._active_collection_calls if collection else self._active_call_tasks
+            calls.pop(owner).set_result(None)
+
+    def _workflow_cleanup_waiters(
+        self, tasks: Iterable[asyncio.Task[Any]],
+    ) -> tuple[asyncio.Future[Any], ...]:
+        # A caller task may keep running after its last workflow call returns.
+        collections = self._active_collection_calls if self._active_collection_budget.get() is None else {}
+        return tuple(
+            self._active_call_tasks.get(task, collections.get(task, task)) for task in tasks
+        )
 
     @staticmethod
     def _lease_cleanup_tasks(
@@ -104,18 +146,23 @@ class WorkflowRuntimeMixin:
     async def _run_with_concurrency_permit(
         self,
         operation: Callable[[], Awaitable[Any]],
+        *,
+        deadline: float | None = None,
     ) -> Any:
         """Run one collection unit under a task-reentrant shared permit."""
         current = asyncio.current_task()
         active = self._active_concurrency_permit.get()
         if active is not None and active.owner is current:
-            await asyncio.gather(
-                *(asyncio.shield(task) for task in active.pending_cleanup_tasks if not task.done()),
-                return_exceptions=True,
+            await self._wait_for_admission(
+                lambda: asyncio.gather(
+                    *(asyncio.shield(task) for task in active.pending_cleanup_tasks if not task.done()),
+                    return_exceptions=True,
+                ),
+                deadline,
             )
             return await operation()
 
-        await self._semaphore.acquire()
+        await self._wait_for_admission(self._semaphore.acquire, deadline, release=self._semaphore.release)
         permit = _ConcurrencyPermit(owner=current, pending_cleanup_tasks=[])
         token = self._active_concurrency_permit.set(permit)
         handed_to_cleanup = False
@@ -134,6 +181,40 @@ class WorkflowRuntimeMixin:
             self._active_concurrency_permit.reset(token)
             if not handed_to_cleanup:
                 self._semaphore.release()
+
+    async def _wait_for_admission(
+        self,
+        wait: Callable[[], Awaitable[Any]],
+        deadline: float | None,
+        *,
+        release: Callable[[], None] | None = None,
+    ) -> None:
+        remaining = self._remaining_timeout(deadline)
+        if remaining is None:
+            await wait()
+            return
+        owner = asyncio.ensure_future(wait())
+
+        async def undo_admission() -> None:
+            owner.cancel()
+            await asyncio.wait({owner})
+            try:
+                owner.result()
+            except BaseException:
+                return
+            if release is not None:
+                release()
+
+        # A grant can arrive in the same event-loop turn as cancellation.
+        try:
+            done, _ = await asyncio.wait({owner}, timeout=remaining)
+        except asyncio.CancelledError:
+            await await_owned_operation(undo_admission())
+            raise
+        if not done or (deadline is not None and time.monotonic() >= deadline):
+            await await_owned_operation(undo_admission(), propagate_cancellation=True)
+            raise CallerTimeoutError
+        owner.result()
 
     def _track_pending_cleanup(self, task: asyncio.Task[Any]) -> None:
         """Own a background cleanup task and always consume its final result."""
@@ -196,12 +277,12 @@ class WorkflowRuntimeMixin:
                 lease.pending_tasks.append(task)
             raise
 
-    @staticmethod
-    def _timeout_deadline(timeout: float | None) -> float | None:
-        timeout_seconds = WorkflowRuntimeMixin._normalize_timeout(timeout)
+    def _timeout_deadline(self, timeout: float | None) -> float | None:
+        timeout_seconds = self._normalize_timeout(timeout)
         if timeout_seconds is None:
-            return None
-        return time.monotonic() + timeout_seconds
+            return self._deadline_monotonic
+        deadline = time.monotonic() + timeout_seconds
+        return deadline if self._deadline_monotonic is None else min(deadline, self._deadline_monotonic)
 
     @staticmethod
     def _remaining_timeout(deadline: float | None) -> float | None:

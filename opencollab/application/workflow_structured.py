@@ -64,6 +64,15 @@ def _structured_retry_timeout(remaining: float | None) -> float | None:
     return remaining
 
 
+def _capture_before(
+    tool: StructuredOutputTool, schema: dict[str, Any], deadline: float | None,
+) -> dict | None:
+    accepted_at = tool.captured_at
+    if deadline is not None and (accepted_at is None or accepted_at >= deadline):
+        return None
+    return tool.captured if _schema_satisfied(tool.captured, schema) else None
+
+
 class WorkflowStructuredMixin:
     """``schema=`` structured-output primitives mixed into ``WorkflowContext``."""
 
@@ -73,7 +82,7 @@ class WorkflowStructuredMixin:
         *,
         schema: dict[str, Any],
         label: str | None,
-        tools: Sequence[Any] | None,
+        tools: str | Sequence[Any] | None,
         isolation: bool | str | None,
         timeout: float | None = None,
         budget: int | None = None,
@@ -90,15 +99,15 @@ class WorkflowStructuredMixin:
         capture_done = asyncio.Event()
         capture_tool = StructuredOutputTool(schema, on_capture=capture_done.set)
         seeded_prompt = prompt + _STRUCTURED_INSTRUCTION
-        combined_tools = [capture_tool, *(tools or [])]
         session_budget = self._capped_session_budget(budget)
         try:
             session = await self._build_workflow_session(
                 prompt=seeded_prompt,
                 budget=session_budget,
-                tools=combined_tools,
+                tools=[capture_tool, *self._tools_for_capture(tools)],
                 isolation=isolation,
                 label=label,
+                startup_deadline=deadline,
                 # Inherit the run-wide reasoning setting rather than forcing it
                 # off. Hard-coding it off here exempted every schema-bound agent
                 # from a setting the run had declared, which reads back from the
@@ -107,6 +116,9 @@ class WorkflowStructuredMixin:
                 # on is trying to hold equal.
                 thinking=None,
             )
+        except CallerTimeoutError:
+            await self.log(f"structured agent timed out during workspace setup ({label or 'agent'})")
+            return None
         except Exception as exc:  # noqa: BLE001 — factory failure must not abort the fleet
             self._record_agent_failure(label, exc)
             await self.log(f"structured agent build failed ({label or 'agent'}): {exc}")
@@ -124,22 +136,26 @@ class WorkflowStructuredMixin:
             )
             if self._agent_output_filtered(session):
                 return None
-            if _schema_satisfied(capture_tool.captured, schema):
-                return capture_tool.captured
+            captured = _capture_before(capture_tool, schema, deadline)
+            if captured is not None:
+                return captured
             terminal_reason = str(getattr(getattr(session, "state", None), "terminal_reason", "") or "")
             if terminal_reason.startswith("context overflow:"):
                 await self.log(f"structured agent input exceeded provider limits ({label or 'agent'})")
                 return None
         except CallerTimeoutError:
+            # The deadline can expire during persistence after the tool captured a result.
+            captured = None if self._agent_output_filtered(session) else _capture_before(capture_tool, schema, deadline)
             await self.log(f"structured agent timed out ({label or 'agent'}) after {timeout}s")
-            return None
+            return captured
         except Exception as exc:  # noqa: BLE001 — one dead agent never kills the fleet
             self._record_agent_failure(label, exc)
             await self.log(f"structured agent failed ({label or 'agent'}): {exc}")
             if self._agent_failure_filtered(exc):
                 return None
-            if _schema_satisfied(capture_tool.captured, schema):
-                return capture_tool.captured
+            captured = _capture_before(capture_tool, schema, deadline)
+            if captured is not None:
+                return captured
 
         if self._active_call_has_pending_cleanup():
             await self.log(f"structured retry skipped while prior execution drains ({label or 'agent'})")
@@ -169,6 +185,7 @@ class WorkflowStructuredMixin:
             schema=schema,
             label=label,
             isolation=isolation,
+            deadline=deadline,
             timeout=retry_timeout,
             budget=budget,
         )
@@ -183,6 +200,7 @@ class WorkflowStructuredMixin:
         schema: dict[str, Any],
         label: str | None,
         isolation: bool | str | None,
+        deadline: float | None,
         timeout: float | None,
         budget: int | None,
     ) -> dict | None:
@@ -191,7 +209,6 @@ class WorkflowStructuredMixin:
         Named tool choice can degrade to auto; a submission is still not guaranteed.
         Without copied exploration the retry would ask for evidence it never received.
         """
-        deadline = self._timeout_deadline(timeout)
         retry_prompt = prompt + "\n\n" + _STRUCTURED_RETRY
         session_budget = self._capped_session_budget(budget)
         try:
@@ -202,6 +219,7 @@ class WorkflowStructuredMixin:
                 isolation=isolation,
                 label=label,
                 tool_choice=_named_tool_choice(capture_tool.name),
+                startup_deadline=deadline,
                 # Inherit here too, for the same reason as the first pass. The
                 # original rationale for forcing it off -- that reasoning makes
                 # the model answer in free text instead of calling the capture
@@ -211,12 +229,15 @@ class WorkflowStructuredMixin:
                 # the caller's own timeout already bounds.
                 thinking=None,
             )
+        except CallerTimeoutError:
+            await self.log(f"structured retry timed out during workspace setup ({label or 'agent'})")
+            return _capture_before(capture_tool, schema, deadline)
         except Exception as exc:  # noqa: BLE001 — factory failure must not abort the fleet
             self._record_agent_failure(label, exc)
             await self.log(f"structured retry build failed ({label or 'agent'}): {exc}")
             return None
 
-        self._track_session(session)
+        self._track_session(session, continue_budget=True)
         try:
             if not self._carry_exploration(prior_session, session):
                 await self.log(
@@ -231,13 +252,14 @@ class WorkflowStructuredMixin:
                 cancel_event=capture_done,
             )
         except CallerTimeoutError:
+            captured = None if self._agent_output_filtered(session) else _capture_before(capture_tool, schema, deadline)
             await self.log(f"structured retry timed out ({label or 'agent'}) after {timeout}s")
-            return None
+            return captured
         except Exception as exc:  # noqa: BLE001 — one dead agent never kills the fleet
             self._record_agent_failure(label, exc)
             await self.log(f"structured retry failed ({label or 'agent'}): {exc}")
             return None
-        return capture_tool.captured if _schema_satisfied(capture_tool.captured, schema) else None
+        return _capture_before(capture_tool, schema, deadline)
 
     @staticmethod
     def _carry_exploration(prior_session: Any, session: Any) -> bool:

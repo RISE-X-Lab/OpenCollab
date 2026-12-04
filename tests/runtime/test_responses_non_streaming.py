@@ -95,7 +95,8 @@ def test_non_streaming_requires_provider_model_identity():
             expected_model="gpt-fake",
         )
 
-def test_non_streaming_records_provider_resolved_model_alias_and_estimates_invalid_usage():
+@pytest.mark.parametrize("invalid_input", [-1, -0.5])
+def test_non_streaming_records_provider_resolved_model_alias_and_estimates_invalid_usage(invalid_input):
     aliased = completed_response(output=[message_item("done")], model="other-model")
     parsed_alias = parse_responses_response(
         aliased,
@@ -105,7 +106,7 @@ def test_non_streaming_records_provider_resolved_model_alias_and_estimates_inval
     assert parsed_alias.provider_model == "other-model"
 
     response = completed_response(output=[message_item("done")])
-    response.usage.input_tokens = -1
+    response.usage.input_tokens = invalid_input
     response.usage.output_tokens = 0
     response.usage.input_tokens_details.cached_tokens = -4
     parsed = parse_responses_response(

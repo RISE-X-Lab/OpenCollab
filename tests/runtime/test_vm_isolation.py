@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import os
 import shutil
 import sqlite3
@@ -13,14 +14,20 @@ from pathlib import Path
 
 import pytest
 
+from opencollab import OpenCollab
 from opencollab.adapters import candidate_workspace, vm_isolation, worktree_pool
 from opencollab.adapters._env_vm import VMEnvironment, VMOperationError, VMTransportError
 from opencollab.adapters._vm_leases import VMCapacityError, _VMLeases
 from opencollab.adapters.env import LocalEnvironment
+from opencollab.adapters.llm.types import LLMResponse, Usage
 from opencollab.adapters.session_environments import SessionEnvironmentPool
 from opencollab.adapters.vm_config import VMConnection, VMResource
 from opencollab.adapters.vm_isolation import VMIsolationPool
+from opencollab.application.scheduler import Scheduler
+from opencollab.bootstrap import scheduler_factory
 from opencollab.bootstrap.vm import vm_isolation_provider
+from opencollab.sdk.result import RunError
+from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 
 
 def _repository(path: Path) -> None:
@@ -211,13 +218,107 @@ async def test_export_failure_retains_workspace_and_lease_until_retry(tmp_path, 
     with pytest.raises(OSError, match="retained"):
         await pool.release()
     assert Path(environment.workspace).is_dir()
+    assert environment.exported_workspace is None
     assert pool.retained_resources == (resource.resource_id,)
     with pytest.raises(VMCapacityError):
         await _VMLeases(database, [resource], 0).acquire("other")
     monkeypatch.setattr(_LocalVM, "copy_failure", False)
     await pool.release()
+    assert environment.exported_workspace == environment.export_directory
     assert (Path(environment.export_directory) / "answer.txt").read_text() == "candidate\n"
     assert not Path(environment.workspace).exists()
+
+
+@pytest.mark.parametrize("ending", ["healthy", "patch_io_failure", "deadline_with_patch_io_failure"])
+async def test_sdk_reports_readable_vm_entry_recovery(tmp_path, monkeypatch, local_vm, ending):
+    workspace = tmp_path / "workspace"
+    _repository(workspace)
+    reset_receipt = tmp_path / "reset"
+    resource = _resource(tmp_path / "guest", reset_command=f"printf restored > '{reset_receipt}'")
+    database = tmp_path / "leases.sqlite"
+    provider = vm_isolation_provider([resource], lease_database=str(database), scope="session")
+    artifacts = tmp_path / "artifacts"
+    config = tmp_path / "team.yaml"
+    config.write_text("entry: lead\nroles:\n  lead:\n    prompt: Write the inventory report.\n    tools: [bash]\n")
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    answer = "Inventory report written."
+    solution = "print(42)\n"
+    requests = []
+    attempts = []
+    environments = []
+    timed_out = ending == "deadline_with_patch_io_failure"
+    start_agent = Scheduler._start_agent_task
+
+    def observe(scheduler, aid, session, **kwargs):
+        if aid == 0:
+            environments.append(session.env)
+        return start_agent(scheduler, aid, session, **kwargs)
+
+    monkeypatch.setattr(Scheduler, "_start_agent_task", observe)
+    if ending != "healthy":
+        def failed_patch(path, data):
+            attempts.append(Path(path))
+            raise OSError(errno.EIO, "unable to write inventory patch")
+
+        monkeypatch.setattr(scheduler_factory, "write_regular_bytes_atomic", failed_patch)
+
+    async def respond(request):
+        messages = json.loads(request.content)["messages"]
+        reply = completion_http_response(request, text=answer)
+        if any(message["role"] == "tool" for message in messages):
+            requests.append("answer")
+            assert (Path(environments[0].workspace) / "report.py").read_text() == solution
+            if timed_out:
+                await asyncio.Future()
+            return reply
+        requests.append("write")
+        payload = reply.json()
+        choice = payload["choices"][0]
+        choice["finish_reason"] = "tool_calls"
+        choice["message"].update(content=None, tool_calls=[{
+            "id": "write-inventory", "type": "function", "function": {
+                "name": "bash", "arguments": json.dumps({"command": "printf 'print(42)\\n' > report.py"}),
+            },
+        }])
+        return http_response(request, 200, json=payload)
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    client = OpenCollab(
+        workspace, provider="openai", model="inventory-fixture", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1", environment_providers={"vm-session": provider},
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+    result = await client.team(
+        "Write the inventory report.", config=config, artifacts=artifacts, trace=False,
+        isolation="vm-session", timeout=8 if timed_out else None, cleanup_timeout=8,
+    )
+
+    (environment,) = environments
+    assert requests == ["write", "answer"]
+    expected = ("stopped", "timeout", None, 4) if timed_out else ("completed", None, answer, 8)
+    assert (result.status, result.reason, result.output, result.tokens) == expected
+    assert result.metrics["execution_quiesced"] is True
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT resource_id FROM vm_leases").fetchall() == []
+    assert not Path(environment.workspace).exists()
+    assert reset_receipt.read_text() == "restored"
+    assert not (workspace / "report.py").exists()
+    location = Path(result.metrics["entry_patch"])
+    if ending == "healthy":
+        assert location.is_file() and location.suffix == ".patch"
+        subprocess.run(["git", "-C", str(workspace), "apply", str(location)], check=True, capture_output=True)
+        location = workspace
+    else:
+        (attempt,) = attempts
+        assert attempt.suffix == ".patch" and not attempt.exists()
+        assert location == Path(environment.export_directory)
+        assert location.is_dir()
+    result_file = location / "report.py"
+    assert result_file.read_text() == solution
+    executed = subprocess.run([sys.executable, str(result_file)], check=True, capture_output=True, text=True)
+    assert executed.stdout == "42\n"
 
 
 @pytest.mark.parametrize("stage", ["capture", "cleanup"])
@@ -293,6 +394,148 @@ async def test_reset_failure_retains_lease_and_restores_guest_before_next_claim(
     assert await _VMLeases(database, [resource], 0).acquire("next") == resource
 
 
+async def test_scoped_session_release_retries_failed_reset_and_returns_capacity(tmp_path, local_vm):
+    source = tmp_path / "source"
+    _repository(source)
+    marker, ready = tmp_path / "guest-marker", tmp_path / "reset-ready"
+    marker.write_text("dirty")
+    resource = _resource(tmp_path / "guest", reset_command=f"test -f '{ready}' && rm -f '{marker}'")
+    database = str(tmp_path / "leases.sqlite")
+    provider = vm_isolation_provider([resource], lease_database=database, scope="session")
+    pool = SessionEnvironmentPool(
+        str(source), isolation="vm-session", providers={"vm-session": provider},
+        owned_save_dir=str(tmp_path / "results"),
+    )
+
+    def lease_count():
+        with sqlite3.connect(database) as connection:
+            return connection.execute("SELECT count(*) FROM vm_leases").fetchone()[0]
+
+    try:
+        environment = await pool.acquire("worker")
+        await environment.exec_cmd("printf recorded > answer.txt")
+        export = Path(environment.export_directory)
+        with pytest.raises(RuntimeError, match="VM guest reset"):
+            await pool.release_env(environment)
+        assert marker.exists() and lease_count() == 1
+        with pytest.raises(VMCapacityError, match="capacity exhausted"):
+            await pool.acquire("too-early")
+
+        ready.touch()
+        await pool.release_env(environment)
+        assert not marker.exists() and lease_count() == 0
+        replacement = await pool.acquire("next-role")
+        assert replacement.resource_id == resource.resource_id
+        await pool.release_env(replacement)
+        assert lease_count() == 0
+        assert (export / "answer.txt").read_text() == "recorded"
+    finally:
+        ready.touch()
+        await pool.release()
+
+
+async def test_failed_vm_reset_still_returns_an_independent_guest(tmp_path, local_vm):
+    source = tmp_path / "source"
+    _repository(source)
+    ready = tmp_path / "reset-ready"
+    resources = [
+        _resource(tmp_path / "healthy", "healthy"),
+        _resource(tmp_path / "recovering", "recovering", reset_command=f"test -f '{ready}'"),
+    ]
+    database = str(tmp_path / "leases.sqlite")
+    provider = vm_isolation_provider(resources, lease_database=database, scope="session")
+    pool = SessionEnvironmentPool(
+        str(source), isolation="vm-session", providers={"vm-session": provider},
+        owned_save_dir=str(tmp_path / "results"),
+    )
+    registry = _VMLeases(database, resources, 0)
+    try:
+        first = await pool.acquire("report-first")
+        second = await pool.acquire("report-second")
+        assert (await first.exec_cmd("printf first > answer.txt")).returncode == 0
+        assert (await second.exec_cmd("printf second > answer.txt")).returncode == 0
+
+        with pytest.raises(RuntimeError, match="VM guest reset"):
+            await pool.release()
+        with sqlite3.connect(database) as connection:
+            assert connection.execute("SELECT resource_id FROM vm_leases").fetchall() == [("recovering",)]
+        for environment, text in ((first, "first"), (second, "second")):
+            assert (Path(environment.export_directory) / "answer.txt").read_text() == text
+        replacement = await registry.acquire("new-run")
+        assert replacement == resources[0]
+        registry.release(replacement, "new-run")
+    finally:
+        ready.touch()
+        await pool.release()
+    with sqlite3.connect(database) as connection:
+        assert not connection.execute("SELECT 1 FROM vm_leases").fetchall()
+
+
+@pytest.mark.parametrize("entrypoint", ["pool", "workflow"])
+async def test_failed_vm_session_reset_still_releases_independent_group(tmp_path, local_vm, entrypoint):
+    source = tmp_path / "source"
+    _repository(source)
+    ready = tmp_path / "reset-ready"
+    database = str(tmp_path / "leases.sqlite")
+    healthy = _resource(tmp_path / "healthy", "healthy")
+    recovering = _resource(tmp_path / "recovering", "recovering", reset_command=f"test -f '{ready}'")
+    providers = {
+        f"vm-{scope}": vm_isolation_provider([resource], lease_database=database, scope=scope)
+        for scope, resource in (("group", healthy), ("session", recovering))
+    }
+    environments = []
+    cleanup = None
+
+    async def record(environment, label):
+        assert (await environment.exec_cmd(f"printf {label} > answer.txt")).returncode == 0
+        environments.append(environment)
+
+    class Model:
+        async def complete(self, *_args, **_kwargs):
+            return LLMResponse(content="Complete.", usage=Usage(2, 3), finish_reason="stop")
+
+    roles = (("vm-group", "healthy"), ("vm-session", "recovering"))
+
+    async def workflow(ctx, _args):
+        nonlocal cleanup
+        cleanup = ctx._factory.release_isolated_envs
+        for isolation, label in roles:
+            result = await ctx.agent_run("Generate the report", isolation=isolation, label=label, tools=[])
+            assert result.status == "completed"
+            await record(ctx.sessions[-1].env, label)
+        return "Both reports generated."
+
+    try:
+        if entrypoint == "pool":
+            pool = SessionEnvironmentPool(
+                str(source), providers=providers, owned_save_dir=str(tmp_path / "artifacts"),
+            )
+            cleanup = pool.release
+            for isolation, label in roles:
+                await record(await pool.acquire(label, isolation=isolation), label)
+            with pytest.raises(RuntimeError, match="VM guest reset"):
+                await cleanup()
+        else:
+            with pytest.raises(RunError, match="without finalized execution evidence"):
+                await OpenCollab(source, model="fixture", environment_providers=providers).workflow(
+                    workflow, llm=Model(), artifacts=tmp_path / "artifacts", cleanup_timeout=20,
+                )
+
+        with sqlite3.connect(database) as connection:
+            assert connection.execute("SELECT resource_id FROM vm_leases").fetchall() == [("recovering",)]
+        for environment, (_, label) in zip(environments, roles, strict=True):
+            assert (Path(environment.export_directory) / "answer.txt").read_text() == label
+        registry = _VMLeases(database, [healthy], 0)
+        assert await registry.acquire("next-run") == healthy
+        registry.release(healthy, "next-run")
+    finally:
+        ready.touch()
+        if cleanup is not None:
+            await cleanup()
+    with sqlite3.connect(database) as connection:
+        assert not connection.execute("SELECT 1 FROM vm_leases").fetchall()
+
+
 async def test_release_interrupts_configured_capacity_wait(tmp_path, local_vm):
     resource = _resource(tmp_path / "guest")
     database = str(tmp_path / "leases.sqlite")
@@ -305,6 +548,61 @@ async def test_release_interrupts_configured_capacity_wait(tmp_path, local_vm):
     with pytest.raises(RuntimeError, match="closed"):
         await acquisition
     registry.release(resource, "outer")
+
+
+@pytest.mark.parametrize("owns_vm", [False, True], ids=["another-controller", "same-pool"])
+async def test_session_pool_release_interrupts_capacity_wait(tmp_path, local_vm, monkeypatch, owns_vm):
+    source = tmp_path / "source"
+    _repository(source)
+    resource = _resource(tmp_path / "guest")
+    database = str(tmp_path / "leases.sqlite")
+    registry = _VMLeases(database, [resource], 0)
+    provider = vm_isolation_provider([resource], lease_database=database, scope="session", wait_timeout=None)
+    pool = SessionEnvironmentPool(
+        str(source), isolation="vm-session", providers={"vm-session": provider},
+        owned_save_dir=str(tmp_path / "results"),
+    )
+    if owns_vm:
+        active = await pool.acquire("first")
+        await active.exec_cmd("printf recorded > answer.txt")
+    else:
+        await registry.acquire("other-controller")
+
+    attempted = asyncio.Event()
+    real_acquire = _VMLeases._try_acquire
+
+    def observe_acquire(leases, owner):
+        result = real_acquire(leases, owner)
+        assert result is None
+        attempted.set()
+        return result
+
+    monkeypatch.setattr(_VMLeases, "_try_acquire", observe_acquire)
+    waiting = asyncio.create_task(pool.acquire("waiting"))
+    closing = None
+    try:
+        await asyncio.wait_for(attempted.wait(), 5)
+        closing = asyncio.create_task(pool.release())
+        done, _ = await asyncio.wait({closing}, timeout=5)
+        assert closing in done
+        await closing
+        with pytest.raises(RuntimeError, match="closed"):
+            await waiting
+        expected = [] if owns_vm else [("other-controller",)]
+        with sqlite3.connect(database) as connection:
+            assert connection.execute("SELECT owner FROM vm_leases").fetchall() == expected
+        if owns_vm:
+            assert (Path(active.export_directory) / "answer.txt").read_text() == "recorded"
+    finally:
+        if not waiting.done():
+            waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        if closing is not None:
+            await closing
+        else:
+            await pool.release()
+        if not owns_vm:
+            registry.release(resource, "other-controller")
 
 
 async def test_sessions_prepare_independently_and_release_capacity_to_waiters(tmp_path, local_vm, monkeypatch):

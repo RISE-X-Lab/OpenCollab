@@ -86,6 +86,22 @@ def test_actual_retry_combination_keeps_final_measurement_separate_from_cost(fai
     assert usage.estimated == (failed is None or failed.estimated)
     assert usage.total_tokens == 1_100 + (failed.total_tokens if failed is not None else 0)
 
+@pytest.mark.parametrize("input_estimated", [True, False])
+def test_partial_retry_receipt_calibrates_its_measured_side(input_estimated):
+    final = Usage(
+        input_tokens=1_000, output_tokens=100, estimated=True,
+        context_tokens_estimated=input_estimated, context_output_tokens_estimated=not input_estimated,
+    )
+    usage = _combine_attempt_usage([Usage(input_tokens=500, output_tokens=200), final])
+    history, output = encrypted_message(0), encrypted_message(1)
+    estimator = pressure()
+    history_estimate, output_estimate = estimator([history]), estimator([output])
+    estimator.observe_request([history], usage)
+    estimator.observe_output(output, usage)
+    assert estimator([history]) == (history_estimate if input_estimated else 1_000)
+    assert estimator([output]) == (164 if input_estimated else output_estimate)
+    assert usage.total_tokens == 1_800
+
 async def test_estimator_scope_isolated_between_concurrent_sessions():
     messages = [encrypted_message()]
 

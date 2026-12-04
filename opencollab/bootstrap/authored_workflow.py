@@ -12,7 +12,7 @@ import tempfile
 import uuid
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args
 
@@ -25,7 +25,7 @@ from opencollab.adapters.tools.base import Tool
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.isolation import isolation_name
 from opencollab.application.tool_execution import ToolRuntime
-from opencollab.bootstrap.authored_workflow_bridge import AuthoredWorkflowBridge
+from opencollab.bootstrap.authored_workflow_bridge import _CLEANUP_STARTED, AuthoredWorkflowBridge
 from opencollab.bootstrap.tool_registry import TOOL_LIMIT_FIELDS
 
 if TYPE_CHECKING:
@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from opencollab.bootstrap.context_builder import SpawnConfig
 
 _RUNNER_STOP_GRACE_SECONDS = 5.0
+# The runner can use four quiescence waits, then save, close, release, and drain.
+_RUNNER_CLEANUP_WINDOWS = 8
 _ISOLATION_DESCRIPTIONS = {
     "shared": "Share the member's execution environment and workspace.",
     "worktree": "Use separate worktrees inside the inherited execution environment.",
@@ -57,6 +59,7 @@ class _Child:
     status: str = "running"
     tokens: int = 0
     reported_tokens: int = 0
+    accounting_settled: bool = False
     result: dict[str, Any] | None = None
     cleanup_error: Exception | None = None
     bridge: AuthoredWorkflowBridge | None = None
@@ -217,7 +220,7 @@ class AuthoredWorkflowTool(Tool):
         # Retain native spend while the child's usage file catches up.
         return sum(max(0, (item.budget or 0) - item.tokens,
                        (item.bridge.tokens if item.bridge is not None else item.tokens) - item.tokens)
-                   for item in self._children.values() if item.status == "running")
+                   for item in self._children.values() if item.status == "running" and not item.accounting_settled)
 
     def _remaining_child_budget(self, child: _Child) -> int | None:
         remaining = self._get_session().runner.remaining_budget_tokens
@@ -306,6 +309,7 @@ class AuthoredWorkflowTool(Tool):
             remaining_budget=lambda: self._remaining_child_budget(child),
             on_usage=lambda tokens: self._account_usage(child, tokens, reported=False),
             team_budget_exhausted=parent.runner._team_budget_exhausted,
+            team_budget_remaining=parent.runner._team_budget_remaining,
             cancel_requested=lambda: child.stop_requested or parent.runner._run_cancellation_requested(),
             allow_unisolated_shell=self._allow_unisolated_shell
             and not getattr(shell, "require_process_isolation", False),
@@ -353,6 +357,8 @@ class AuthoredWorkflowTool(Tool):
         execution = None
         logs: dict[str, Any] = {}
         status = "running"
+        result: dict[str, Any] | None = None
+        saved_artifacts: str | None = None
         try:
             execution = asyncio.create_task(run())
             child.execution = execution
@@ -374,15 +380,15 @@ class AuthoredWorkflowTool(Tool):
                 await _copy_artifact_to_host(
                     child.environment, posixpath.join(child.artifacts, "result.json"), result_path,
                 )
-                child.result = json.loads(result_path.read_text(encoding="utf-8"))
-            self._account_usage(child, child.result["tokens"])
-            status = child.result["status"]
+                result = json.loads(result_path.read_text(encoding="utf-8"))
+            self._account_usage(child, result["tokens"])
+            status = result["status"]
         except asyncio.CancelledError:
             status = "stopped"
-            child.result = {"status": "stopped", "output": None, "reason": "cancelled"}
+            result = {"status": "stopped", "output": None, "reason": "cancelled"}
         except Exception as exc:
             status = "failed"
-            child.result = {"status": "failed", "output": None, "reason": f"{type(exc).__name__}: {exc}"}
+            result = {"status": "failed", "output": None, "reason": f"{type(exc).__name__}: {exc}"}
         finally:
             if execution is not None:
                 cancelling = not execution.done()
@@ -392,8 +398,8 @@ class AuthoredWorkflowTool(Tool):
                 if isinstance(settled[0], ProcessCleanupError) or (cancelling and isinstance(settled[0], Exception)):
                     status = "failed"
                     child.cleanup_error = settled[0]
-                    child.result = {"status": "failed", "output": None,
-                                    "reason": f"child process cleanup failed: {settled[0]}"}
+                    result = {"status": "failed", "output": None,
+                              "reason": f"child process cleanup failed: {settled[0]}"}
             try:
                 assert child.bridge is not None
                 await await_owned_operation(child.bridge.aclose(), propagate_cancellation=False)
@@ -402,15 +408,17 @@ class AuthoredWorkflowTool(Tool):
             except Exception as exc:
                 status = "failed"
                 child.cleanup_error = exc
-                child.result = {"status": "failed", "output": None,
-                                "reason": f"{(child.result or {}).get('reason', '')}; child accounting failed: {exc}"}
-            if child.result is not None:
-                child.result["tokens"] = child.tokens
-            child.status = status
+                result = {"status": "failed", "output": None,
+                          "reason": f"{(result or {}).get('reason', '')}; child accounting failed: {exc}"}
+            if result is not None:
+                result["tokens"] = child.tokens
+            # Artifact export can outlast the token reservation.
+            child.accounting_settled = True
             if self._save_dir is not None:
                 try:
                     directory = Path(tempfile.mkdtemp(prefix=f"{child.id}-", dir=self._save_dir))
-                    native_files = (child.result or {}).get("artifact_files")
+                    native_files = (result or {}).get("artifact_files")
+                    final_inventory = native_files is not None
                     if native_files is None:
                         try:
                             native_files = json.loads(await child.environment.read_file(
@@ -428,16 +436,25 @@ class AuthoredWorkflowTool(Tool):
                                 child.environment, posixpath.join(child.artifacts, name), directory / name,
                             )
                         except FileNotFoundError:
-                            continue
-                    child.saved_artifacts = str(directory)
-                    (directory / "result.json").write_text(json.dumps(self._snapshot(child, include_result=True)),
-                                                           encoding="utf-8")
+                            # The provisional list can name files the child never created.
+                            if final_inventory:
+                                raise
+                    terminal = replace(child, status=status, result=result, saved_artifacts=str(directory))
                     (directory / "process.json").write_text(json.dumps(logs), encoding="utf-8")
+                    (directory / "result.json").write_text(json.dumps(self._snapshot(terminal, include_result=True)),
+                                                           encoding="utf-8")
+                    saved_artifacts = terminal.saved_artifacts
                 except Exception as exc:
-                    child.status = "failed"
+                    status = "failed"
                     child.cleanup_error = exc
-                    child.result = {"status": "failed", "output": None,
-                                    "reason": f"child result persistence failed: {exc}", "tokens": child.tokens}
+                    reason = f"child result persistence failed: {exc}"
+                    if result and result.get("reason"):
+                        reason = f"{result['reason']}. {reason}"
+                    result = {"status": "failed", "output": None,
+                              "reason": reason, "tokens": child.tokens}
+            child.saved_artifacts = saved_artifacts
+            child.result = result
+            child.status = status
 
     async def _stop(self, child: _Child) -> None:
         if child.task is None or child.task.done():
@@ -445,8 +462,21 @@ class AuthoredWorkflowTool(Tool):
         child.stop_requested = True
         try:
             await child.environment.write_file(posixpath.join(child.artifacts, "stop"), "stop")
-            await asyncio.wait_for(asyncio.shield(child.task),
-                                   timeout=max(_RUNNER_STOP_GRACE_SECONDS, child.cleanup_timeout))
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            done, _ = await asyncio.wait(
+                {child.task}, timeout=max(_RUNNER_STOP_GRACE_SECONDS, child.cleanup_timeout),
+            )
+            if done:
+                child.task.result()
+            else:
+                # Keep the original stop bound until the child's workflow body exits.
+                await asyncio.wait_for(
+                    child.environment.read_file(posixpath.join(child.artifacts, _CLEANUP_STARTED)),
+                    timeout=_RUNNER_STOP_GRACE_SECONDS,
+                )
+                deadline = started + _RUNNER_STOP_GRACE_SECONDS + _RUNNER_CLEANUP_WINDOWS * child.cleanup_timeout
+                await asyncio.wait_for(asyncio.shield(child.task), timeout=deadline - loop.time())
         except (OSError, RuntimeError, asyncio.TimeoutError):
             if child.execution is not None and not child.execution.done():
                 child.execution.cancel()

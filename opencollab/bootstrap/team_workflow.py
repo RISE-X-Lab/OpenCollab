@@ -23,6 +23,14 @@ if TYPE_CHECKING:
     from opencollab.bootstrap.context_builder import SpawnConfig
 
 
+def _format_workflow_output(output: Any) -> Any:
+    try:
+        payload = json.dumps(output, ensure_ascii=False, allow_nan=False, default=str)
+        return json.loads(payload.encode("utf-8"))
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise ValueError(f"Workflow output is not JSON serializable: {exc}") from exc
+
+
 class TeamWorkflowTool(Tool):
     name = "run_workflow"
     description = (
@@ -92,6 +100,8 @@ class TeamWorkflowTool(Tool):
             kwargs["run_control"] = replace(control, on_event=on_event)
             kwargs["permission_policy"] = runtime.permission_policy
             kwargs["default_cancel_event"] = cancel_event
+            kwargs["team_budget_exhausted"] = parent.runner._team_budget_exhausted
+            kwargs["team_budget_remaining"] = parent.runner._team_budget_remaining
             kwargs["safety_policy"] = (
                 runtime.safety_policy if kwargs["env"] is runtime.environment
                 else build_workspace_safety_policy(kwargs["env"])
@@ -110,12 +120,13 @@ class TeamWorkflowTool(Tool):
             spec, params["args"], cfg=config,
             workspace=runtime.environment.workspace if runtime.environment is not None else None,
             env=runtime.environment, cleanup_environment=False,
-            budget=budget, limit_mode="explicit",
+            budget=budget, allow_budget_escape=False, limit_mode="explicit",
             max_concurrency=params.get("concurrency", 4),
             max_steps=parent.max_steps,
             llm=parent._llm, session_builder=build_child,
             save_dir=save_dir, trace=self._config.tracer is not None,
             return_details=True,
+            format_output=_format_workflow_output,
         ))
 
         async def cancel_workflow() -> None:
@@ -142,4 +153,4 @@ class TeamWorkflowTool(Tool):
             "stop_reason": result.stop_reason,
             "agent_failures": result.agent_failures,
             "artifacts": save_dir,
-        }, ensure_ascii=False, default=str)
+        }, ensure_ascii=False, allow_nan=False, default=str)

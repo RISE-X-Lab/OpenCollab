@@ -9,13 +9,16 @@ import subprocess
 
 import pytest
 
-from opencollab import OpenCollab
+from opencollab import OpenCollab, RunError
+from opencollab.adapters.llm.client import LLMClient
 from opencollab.adapters.llm.types import LLMResponse, Usage
 from opencollab.application.workflow import WorkflowBudgetExceeded
 from opencollab.bootstrap import _workflow_runtime_session as wiring
+from opencollab.bootstrap import container
 from opencollab.bootstrap.single2_prompt import SINGLE2_SYSTEM_PROMPT
 from opencollab.sdk import BudgetDecision, RunControl
 from opencollab.tools import builtin_tools
+from tests.support.provider_sdk_http import completion_http_response, install_sdk_transport
 
 
 class ReplyLLM:
@@ -172,6 +175,74 @@ async def test_stage_timeout_waits_for_late_usage_before_next_stage(tmp_path):
     assert result.output[0].reason == "timeout"
     assert result.tokens == 66
 
+
+@pytest.mark.parametrize("mode", ["overrun", "fits", "cancel"])
+async def test_agent_run_uses_one_cleanup_deadline(tmp_path, monkeypatch, mode):
+    phase_delay = 0.06 if mode == "fits" else 0.4
+    close_started = asyncio.Event()
+    close_finished = asyncio.Event()
+    requests = []
+    events = []
+    close = LLMClient.close
+
+    async def respond(request):
+        requests.append(request.url.path)
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            await asyncio.sleep(phase_delay)
+            return completion_http_response(request, text="Inventory receipt.", output_tokens=5)
+
+    async def close_slowly(model):
+        close_started.set()
+        await asyncio.sleep(phase_delay)
+        await close(model)
+        close_finished.set()
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    monkeypatch.setattr(LLMClient, "close", close_slowly)
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(tmp_path / "usage.jsonl"))
+    control = RunControl(on_event=events.append)
+
+    async def flow(ctx, _inputs):
+        call = asyncio.create_task(ctx.agent_run(
+            "Record the inventory.", tools=[], timeout=0.8, cleanup_timeout=0.6, run_control=control,
+        ))
+        try:
+            if mode == "cancel":
+                await asyncio.wait_for(close_started.wait(), timeout=5)
+                call.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await call
+                result = "cancelled"
+            else:
+                result = await call
+                assert result.tokens == 7
+                assert result.cleanup_complete is (mode == "fits")
+                assert result.workspace_ready is (mode == "fits")
+                expected = "timeout" if mode == "fits" else "cleanup incomplete"
+                assert result.reason == expected
+            assert close_started.is_set() and close_finished.is_set() is (mode == "fits")
+            assert any(e.type == "cleanup_completed" for e in events) is (mode == "fits")
+            await ctx.wait_for_pending_cleanup()
+            return result
+        finally:
+            if not call.done():
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
+
+    api = OpenCollab(
+        tmp_path, model="offline-model", provider="openai", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "llm_max_retries": 0},
+    )
+    result = await api.workflow(flow, budget=20_000, trace=False, timeout=7)
+    assert result.ok and result.tokens == 7 and len(requests) == 1
+    assert close_finished.is_set() and [event.type for event in events].count("cleanup_completed") == 1
+
+
 @pytest.mark.asyncio
 async def test_step_limit_is_reported_instead_of_success(tmp_path):
     class CallingLLM(ReplyLLM):
@@ -304,6 +375,69 @@ async def test_call_result_includes_cleanup_observer_failure_and_finishes_receiv
     assert result.ok and result.output.cleanup_complete
     assert received.count("cleanup_completed") == 1
     assert llm.closed == 0
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_boundary", ["stage", "observer", "workflow"])
+async def test_cleanup_wait_deadline_leaves_owned_model_close_pending(tmp_path, monkeypatch, wait_boundary):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    completed = asyncio.Event()
+    receipt = tmp_path / "close-receipt.txt"
+    events = []
+
+    class LateClose(ReplyLLM):
+        async def close(self):
+            started.set()
+            await release.wait()
+            receipt.write_text("closed", encoding="utf-8")
+            super().close()
+
+    llm = LateClose()
+    monkeypatch.setattr(container, "LLMClient", lambda **_kwargs: llm)
+
+    def observe(event):
+        events.append(event.type)
+        if event.type == "cleanup_completed":
+            completed.set()
+
+    control = RunControl(on_event=observe)
+
+    async def flow(ctx, _args):
+        try:
+            stage = await ctx.agent_run("finish", tools=[], run_control=control, cleanup_timeout=0.03)
+            assert started.is_set()
+            assert not stage.cleanup_complete and not stage.workspace_ready
+            assert ctx.pending_cleanup_tasks
+            assert not receipt.exists() and "cleanup_completed" not in events
+            if wait_boundary == "observer":
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(ctx.wait_for_pending_cleanup(), 0.03)
+            if wait_boundary == "workflow":
+                return stage
+        finally:
+            if wait_boundary != "workflow":
+                release.set()
+        await ctx.wait_for_pending_cleanup()
+        return stage
+
+    workflow = client(tmp_path).workflow(
+        flow, budget=10_000, trace=False, cleanup_timeout=0.04 if wait_boundary == "workflow" else 2,
+    )
+    try:
+        if wait_boundary == "workflow":
+            with pytest.raises(RunError, match="without finalized execution evidence"):
+                await asyncio.wait_for(workflow, 5)
+            assert not completed.is_set()
+        else:
+            result = await asyncio.wait_for(workflow, 5)
+            assert result.ok and result.tokens == 6
+            assert result.output.output == "finished"
+            assert result.output.status == "failed" and result.output.reason == "cleanup incomplete"
+    finally:
+        release.set()
+    await asyncio.wait_for(completed.wait(), 2)
+    assert receipt.read_text(encoding="utf-8") == "closed"
+    assert llm.closed == len(llm.calls) == events.count("cleanup_completed") == 1
 
 @pytest.mark.asyncio
 async def test_named_tools_work_without_a_workflow_profile(tmp_path):

@@ -243,12 +243,9 @@ class ToolExecutionRuntimeMixin:
         *,
         tool_id: str | None = None,
         observations: ToolFactsCollector | None = None,
+        on_cancelled_result: Callable[[str, float], None] | None = None,
     ) -> tuple[str, float]:
-        """Run one tool, mapping any exception to an error string.
-
-        Returns ``(output, latency_seconds)`` — never raises, so one failing
-        tool cannot abort the rest of the batch.
-        """
+        """Return a tool's output and latency, mapping tool errors to text."""
         start = time.monotonic()
         if self.environment_revoked:
             return "Error: Skipped because the execution environment has been revoked.", 0.0
@@ -269,6 +266,7 @@ class ToolExecutionRuntimeMixin:
             if execution_task is None:
                 result = timeout_result
             else:
+                self._track_pending_cleanup(execution_task)
                 cleanup_task = asyncio.create_task(self._cleanup_timed_out_execution(execution_task))
                 try:
                     quiesced, revoke_error, abort_error = await asyncio.shield(cleanup_task)
@@ -289,6 +287,7 @@ class ToolExecutionRuntimeMixin:
                     result = timeout_result + " " + "; ".join(details) + "."
         except asyncio.CancelledError:
             if execution_task is not None and not execution_task.done():
+                self._track_pending_cleanup(execution_task)
                 cleanup_task = asyncio.create_task(self._cleanup_caller_cancelled_execution(execution_task))
                 await self._await_owned_cleanup_despite_cancellation(cleanup_task)
             # The tool can finish before this waiter resumes, including during cleanup.
@@ -298,7 +297,10 @@ class ToolExecutionRuntimeMixin:
                 except Exception:
                     pass
                 else:
-                    self._remember_deferred_outcome(outcome)
+                    if on_cancelled_result is None:
+                        self._remember_deferred_outcome(outcome)
+                    elif isinstance(outcome, str):
+                        on_cancelled_result(outcome, time.monotonic() - start)
             raise
         except PermissionError as e:
             result = f"Permission denied: {e}"
@@ -325,6 +327,9 @@ class ToolExecutionRuntimeMixin:
         await self._cleanup_timed_out_execution(task)
 
     async def _cleanup_timed_out_execution(self, task: asyncio.Task[Any]) -> tuple[bool, str | None, str | None]:
+        owner = asyncio.current_task()
+        assert owner is not None
+        self._track_pending_cleanup(owner)
         task.cancel()
         cleanup_error = None
         if await self._wait_task(task, self._cancellation_cleanup_timeout):
@@ -335,8 +340,6 @@ class ToolExecutionRuntimeMixin:
                 cleanup_error = self._task_failure(task, label="tool cancellation cleanup")
             if cleanup_error is None:
                 return True, None, None
-        else:
-            self._track_pending_cleanup(task)
         revoke_error = self._revoke_environment()
         abort_error = await self._abort_environment_bounded()
         if cleanup_error:
@@ -350,10 +353,19 @@ class ToolExecutionRuntimeMixin:
             consume_task_result(cleanup_task)
 
     async def _wait_task(self, task: asyncio.Task[Any], timeout: float) -> bool:
-        done, _pending = await asyncio.wait({task}, timeout=timeout)
-        if done:
-            consume_task_result(task)
-        return bool(done)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not task.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            try:
+                await asyncio.wait({task}, timeout=remaining)
+            except asyncio.CancelledError:
+                # The outer runtime can stop waiting before this cleanup deadline.
+                pass
+        consume_task_result(task)
+        return True
 
     def _track_pending_cleanup(self, task: asyncio.Task[Any]) -> None:
         if task.done() or task in self._pending_cleanup_tasks:

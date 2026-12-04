@@ -69,11 +69,7 @@ def test_cli_sigint_finishes_cleanup_with_the_selected_grace(tmp_path, entry, pr
          "3" if profile else "0.2"], env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
-        deadline = time.monotonic() + 15
-        while not (tmp_path / "entered").exists():
-            if process.poll() is not None or time.monotonic() > deadline:
-                pytest.fail("CLI failed to enter the run")
-            time.sleep(0.02)
+        _wait_for_entry(process, tmp_path / "entered")
         process.send_signal(signal.SIGINT)
         stdout, stderr = process.communicate(timeout=15)
         assert process.returncode == 0, (stdout, stderr)
@@ -84,3 +80,53 @@ def test_cli_sigint_finishes_cleanup_with_the_selected_grace(tmp_path, entry, pr
         if process.poll() is None:
             process.kill()
         process.communicate()
+
+
+def _wait_for_entry(process, marker):
+    deadline = time.monotonic() + 15
+    while not marker.exists():
+        if process.poll() is not None or time.monotonic() > deadline:
+            pytest.fail("CLI failed to enter the run")
+        time.sleep(0.02)
+
+
+def test_workflow_sigint_settles_async_cleanup(tmp_path):
+    workflows = tmp_path / "workflows"
+    workflows.mkdir()
+    (workflows / "settle.py").write_text(
+        "import asyncio\n"
+        "from pathlib import Path\n"
+        "from opencollab import workflow\n"
+        "@workflow\n"
+        "async def settle(ctx, args):\n"
+        "    try:\n"
+        "        asyncio.get_running_loop().call_soon(Path('entered').touch)\n"
+        "        await asyncio.Event().wait()\n"
+        "    finally:\n"
+        "        await asyncio.sleep(0.1)\n"
+        "        Path('settled').write_text('cleanup complete')\n",
+        encoding="utf-8",
+    )
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("OPENCOLLAB_")}
+    environment.update(PYTHONPATH=str(REPO_ROOT), PYTHONDONTWRITEBYTECODE="1")
+    process = subprocess.Popen(
+        [sys.executable, "-m", "opencollab", "workflow", "run", "settle", "--provider", "openai",
+         "--api-key", "offline-cli-test"],  # pragma: allowlist secret
+        cwd=tmp_path, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        _wait_for_entry(process, tmp_path / "entered")
+        process.send_signal(signal.SIGINT)
+        stdout, stderr = process.communicate(timeout=15)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+
+    assert process.returncode == 130, (stdout, stderr)
+    assert (tmp_path / "settled").read_text(encoding="utf-8") == "cleanup complete"
+    path, = (tmp_path / ".opencollab" / "sessions").glob("*/workflow.json")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    assert manifest["status"] == "stopped"
+    assert manifest["reason"] == "cancelled"
+    assert manifest["evidence_complete"] is True

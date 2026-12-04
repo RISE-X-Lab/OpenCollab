@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
-from opencollab.application.workflow_collections import WorkflowBudgetExceeded
+from opencollab.application.workflow_collections import WorkflowBudgetExceeded, _CollectionBudget
 
 logger = logging.getLogger(__name__)
 
@@ -45,10 +45,13 @@ class WorkflowBudget:
         self._total = total
         self._sessions = sessions
         self._leases: list[_BudgetLease] = []
+        self._release_event: asyncio.Event | None = None
         self._parent_allocation: tuple[WorkflowBudget, _BudgetLease] | None = None
 
     @property
     def total(self) -> int | None:
+        if self._total is not None and self._parent_allocation is not None:
+            return self._parent_allocation[1].total
         return self._total
 
     def spent(self) -> int:
@@ -62,9 +65,9 @@ class WorkflowBudget:
             parent._track_session(session)
 
     def remaining(self) -> float:
-        if self._total is None:
+        total = self.total
+        if total is None:
             return float("inf")
-        total = self._total
         spent = self.spent()
         if self._parent_allocation is not None:
             parent, allocation = self._parent_allocation
@@ -80,7 +83,71 @@ class WorkflowBudget:
         try:
             self._leases.remove(lease)
         except ValueError:
-            pass
+            return
+        if self._release_event is not None:
+            self._release_event.set()
+            self._release_event = None
+
+    def _watch_release(self) -> asyncio.Event:
+        if self._release_event is None:
+            self._release_event = asyncio.Event()
+        return self._release_event
+
+    def _parent_recovery_room(self) -> int:
+        if self._parent_allocation is None:
+            return 0
+        parent, allocation = self._parent_allocation
+        return parent._recovery_room(allocation)
+
+    def _collection_recovery_share(self, collection: _CollectionBudget, free: int) -> int:
+        # The share is a total grant, including spend charged to its active leases.
+        grants = sum(
+            lease.reserved for lease in self._leases if collection.includes(lease.collection)
+        )
+        balance = max(collection.entry_balance, free + grants)
+        if collection.parent is not None:
+            balance = min(balance, self._collection_recovery_share(collection.parent, free))
+        collection.recovered_share = max(collection.recovered_share, balance // collection.size)
+        return collection.recovered_share
+
+    def _recovery_room(self, lease: _BudgetLease) -> int:
+        if lease.total is None or lease not in self._leases:
+            return 0
+        limit = lease.recovery_limit
+        if limit is None and self._parent_allocation is None:
+            return 0
+        free = int(self.remaining()) + self._parent_recovery_room()
+        if free <= 0:
+            return 0
+        if limit is None:
+            return free
+        if isinstance(limit, _CollectionBudget):
+            limit = self._collection_recovery_share(limit, free)
+        return max(0, min(limit - lease.total, free))
+
+    def _claim_parent_capacity(self, tokens: int) -> None:
+        if self._parent_allocation is None:
+            return
+        missing = tokens - int(self.remaining())
+        if missing > 0:
+            parent, allocation = self._parent_allocation
+            parent._extend_lease(allocation, missing)
+
+    def _extend_lease(self, lease: _BudgetLease, tokens: int) -> None:
+        self._claim_parent_capacity(tokens)
+        assert lease.total is not None
+        lease.total += tokens
+        lease.reserved = lease.total
+
+    def _claim_recovered_budget(
+        self, lease: _BudgetLease, minimum: int, preferred: int, *, previous_spend: int,
+    ) -> int | None:
+        growth = min(preferred, self._recovery_room(lease))
+        if growth < minimum:
+            return None
+        self._extend_lease(lease, growth)
+        assert lease.total is not None
+        return lease.total - previous_spend
 
 @dataclass
 class _BudgetEscapeState:
@@ -88,6 +155,7 @@ class _BudgetEscapeState:
 
     lock: asyncio.Lock
     used: bool = False
+    allowed: bool = True
 
 @dataclass(eq=False)
 class _BudgetLease:
@@ -97,12 +165,16 @@ class _BudgetLease:
     reserved: int
     sessions: list[Any]
     pending_tasks: list[asyncio.Task[Any]] | None = None
+    recovery_limit: int | _CollectionBudget | None = None
+    collection: _CollectionBudget | None = None
+
+    def spent(self) -> int:
+        return sum(max(0, int(getattr(session, "used_tokens", 0))) for session in self.sessions)
 
     def remaining(self) -> float:
         if self.total is None:
             return float("inf")
-        spent = sum(max(0, int(getattr(s, "used_tokens", 0))) for s in self.sessions)
-        return max(0, self.total - spent)
+        return max(0, self.total - self.spent())
 
 @dataclass
 class _ConcurrencyPermit:
@@ -121,6 +193,7 @@ class WorkflowBudgetMixin:
         cap: int | None,
         over_budget_ok: bool,
         label: str | None,
+        deadline: float | None = None,
     ) -> _BudgetLease:
         if lease.reserved == 0:
             return lease
@@ -129,9 +202,10 @@ class WorkflowBudgetMixin:
         if available <= 0:
             self.budget.release(lease)
             return await self._acquire_budget_lease(
-                cap, over_budget_ok=over_budget_ok, label=label,
+                cap, over_budget_ok=over_budget_ok, label=label, deadline=deadline,
             )
-        lease.total = min(lease.total, available)
+        # An explicitly capped call can use tokens returned while it was queued.
+        lease.total = min(lease.total if cap is None else cap, available)
         lease.reserved = lease.total
         return lease
 
@@ -205,79 +279,110 @@ class WorkflowBudgetMixin:
         *,
         over_budget_ok: bool,
         label: str | None = None,
+        wait_for_release: bool = False,
+        deadline: float | None = None,
     ) -> _BudgetLease:
-        """Atomically reserve one agent call's maximum token allocation.
-
-        ``label`` is carried for the trace record only — it names the caller in
-        ``budget_refusal`` / ``budget_escape`` and changes no allocation.
-        """
+        """Reserve call capacity before agent admission."""
         cap = _positive_budget(cap)
         if getattr(self, "_limit_mode", "environment") == "environment" and _unbounded_limits_enabled():
             return _BudgetLease(total=None, reserved=0, sessions=[])
+        # The workflow body can be responsible for letting its workers finish.
+        can_wait = (
+            wait_for_release
+            and self._workflow_body_task is not asyncio.current_task()
+            and self._active_budget_lease.get() is None
+            and self._active_concurrency_permit.get() is None
+        )
         self._budget_waiters += 1
         try:
-            # Let sibling tasks launched by one gather register as contenders
-            # before the first uncapped caller chooses its share.
+            # Register sibling calls before the first uncapped allowance is chosen.
             await asyncio.sleep(0)
-            async with self._budget_lock:
-                remaining = self.budget.remaining()
-                if remaining == float("inf"):
-                    total = max(0, cap) if cap is not None else None
-                    return _BudgetLease(total=total, reserved=0, sessions=[])
+            while True:
+                await self._wait_for_admission(self._budget_lock.acquire, deadline, release=self._budget_lock.release)
+                try:
+                    remaining = self.budget.remaining()
+                    if remaining == float("inf"):
+                        return _BudgetLease(total=cap, reserved=0, sessions=[])
 
-                available = max(0, int(remaining))
-                if available <= 0 and not over_budget_ok:
+                    available = max(0, int(remaining))
+                    recoverable = max(0, int(remaining) + self.budget._parent_recovery_room())
+                    initial = available or min(1, recoverable)
+                    total = self.budget.total
+                    if (
+                        can_wait and initial == 0 and total is not None
+                        and self.budget.spent() < total
+                        and any(lease.remaining() > 0 for lease in self.budget._leases)
+                    ):
+                        released = self.budget._watch_release()
+                    else:
+                        return await self._reserve_available_budget(
+                            cap, available, initial, remaining, over_budget_ok=over_budget_ok, label=label,
+                        )
+                finally:
+                    self._budget_lock.release()
+                await self._wait_for_admission(released.wait, deadline)
+        finally:
+            self._budget_waiters -= 1
+
+    async def _reserve_available_budget(
+        self, cap: int | None, available: int, initial: int, remaining: float,
+        *, over_budget_ok: bool, label: str | None,
+    ) -> _BudgetLease:
+        if initial <= 0 and not (over_budget_ok and self._budget_escape_state.allowed):
+            self._trace_budget_decision(
+                "budget_refusal",
+                cap=cap,
+                remaining=remaining,
+                label=label,
+                over_budget_ok=over_budget_ok,
+            )
+            raise WorkflowBudgetExceeded(
+                f"workflow budget exhausted: spent {self.budget.spent()} "
+                f"of {self.budget.total}"
+            )
+        if over_budget_ok and initial <= 0:
+            async with self._budget_escape_state.lock:
+                if self._budget_escape_state.used:
                     self._trace_budget_decision(
                         "budget_refusal",
                         cap=cap,
                         remaining=remaining,
                         label=label,
+                        over_budget_ok=True,
                     )
                     raise WorkflowBudgetExceeded(
                         f"workflow budget exhausted: spent {self.budget.spent()} "
-                        f"of {self.budget.total}"
+                        f"of {self.budget.total}; the one over-budget escape "
+                        "has already been used"
                     )
-                if over_budget_ok and available <= 0:
-                    async with self._budget_escape_state.lock:
-                        if self._budget_escape_state.used:
-                            self._trace_budget_decision(
-                                "budget_refusal",
-                                cap=cap,
-                                remaining=remaining,
-                                label=label,
-                                over_budget_ok=True,
-                            )
-                            raise WorkflowBudgetExceeded(
-                                f"workflow budget exhausted: spent {self.budget.spent()} "
-                                f"of {self.budget.total}; the one over-budget escape "
-                                "has already been used"
-                            )
-                        # Claim before tracing/building so failures cannot turn the
-                        # one-shot escape into a retry loop.
-                        self._budget_escape_state.used = True
-                    self._trace_budget_decision(
-                        "budget_escape",
-                        cap=cap,
-                        remaining=remaining,
-                        label=label,
-                        over_budget_ok=True,
-                    )
-                    total = max(0, cap) if cap is not None else UNBOUNDED_SESSION_BUDGET
-                    return _BudgetLease(total=total, reserved=0, sessions=[])
+                # Claim before tracing/building so failures cannot turn the
+                # one-shot escape into a retry loop.
+                self._budget_escape_state.used = True
+            self._trace_budget_decision(
+                "budget_escape",
+                cap=cap,
+                remaining=remaining,
+                label=label,
+                over_budget_ok=True,
+            )
+            total = max(0, cap) if cap is not None else UNBOUNDED_SESSION_BUDGET
+            return _BudgetLease(total=total, reserved=0, sessions=[])
 
-                if cap is None:
-                    collection_share = self._active_collection_budget.get()
-                    if collection_share is not None:
-                        total = min(collection_share, available)
-                    else:
-                        total = max(
-                            1,
-                            available // max(1, self._budget_waiters),
-                        )
-                else:
-                    total = min(max(0, cap), available)
-                lease = _BudgetLease(total=total, reserved=total, sessions=[])
-                self.budget.reserve(lease)
-                return lease
-        finally:
-            self._budget_waiters -= 1
+        collection = self._active_collection_budget.get()
+        recovery_limit = None
+        if cap is not None:
+            total = min(cap, initial)
+            if self.budget._parent_allocation is not None:
+                recovery_limit = cap
+        elif collection is not None:
+            total = min(collection.entry_share, initial)
+            recovery_limit = collection
+        else:
+            total = max(1, initial // max(1, self._budget_waiters))
+        lease = _BudgetLease(
+            total=total, reserved=total, sessions=[], recovery_limit=recovery_limit, collection=collection,
+        )
+        if total > available:
+            self.budget._claim_parent_capacity(total)
+        self.budget.reserve(lease)
+        return lease

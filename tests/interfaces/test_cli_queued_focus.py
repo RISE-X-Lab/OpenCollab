@@ -186,6 +186,59 @@ async def test_real_prompt_keeps_lead_draft_when_analyst_turn_starts(monkeypatch
     assert not (tmp_path / "cancelled.txt").exists()
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hold", [False, True])
+async def test_one_shot_only_accepts_a_follow_up_when_holding(monkeypatch, tmp_path, hold):
+    _, output, team, cfg = _install_cli(monkeypatch, tmp_path)
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    first_request, release_first = asyncio.Event(), asyncio.Event()
+    prompts, answers = ["Initial inventory", "Second inventory"], ["First count is 17", "Second count is 42"]
+    requests = []
+
+    async def respond(request):
+        body = json.loads(request.content)
+        requests.append(body["messages"][-1]["content"])
+        if len(requests) == 1:
+            first_request.set()
+            await release_first.wait()
+        return completion_http_response(request, text=answers[len(requests) - 1])
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    with create_pipe_input() as keyboard:
+        session = PromptSession(input=keyboard, output=DummyOutput(), erase_when_done=True)
+        monkeypatch.setattr(LivePrompt, "_ensure_session", lambda self: session)
+        run = asyncio.create_task(cli_main._run(
+            str(tmp_path), cfg, None, False, True, False, team_config_path=str(team),
+            one_shot_prompt=prompts[0], hold_after_run=hold,
+        ))
+        try:
+            await asyncio.wait_for(first_request.wait(), timeout=5)
+            await _wait_for(lambda: session.app.is_running)
+            keyboard.send_text(f"{prompts[1]}\r/help\r")
+            await _wait_for(lambda: "Interactive team help" in output.getvalue())
+            release_first.set()
+            if hold:
+                await _wait_for(lambda: answers[1] in output.getvalue())
+                keyboard.send_text("/exit\r")
+            await asyncio.wait_for(run, timeout=5)
+        finally:
+            release_first.set()
+            if not run.done():
+                run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+    expected_turns = 2 if hold else 1
+    assert requests == prompts[:expected_turns]
+    snapshot = _snapshot(tmp_path, 0)
+    assert [row["content"] for row in snapshot["messages"] if row["role"] == "user"] == prompts[:expected_turns]
+    assert [row["content"] for row in snapshot["messages"] if row["role"] == "assistant"] == answers[:expected_turns]
+    assert snapshot["session_state"]["used_tokens"] == 4 * expected_turns
+    rendered = output.getvalue()
+    assert [answer for answer in answers if answer in rendered] == answers[:expected_turns]
+    assert ("Typing during a turn queues it." in rendered) == hold
+    assert ("Use --hold for follow-up messages." in rendered) == (not hold)
+
+
+@pytest.mark.asyncio
 async def test_one_shot_prints_final_lead_answer_after_user_tabs_to_analyst(monkeypatch, tmp_path):
     tui, output, team, cfg = _install_cli(monkeypatch, tmp_path)
     final_entered, release_final = asyncio.Event(), asyncio.Event()

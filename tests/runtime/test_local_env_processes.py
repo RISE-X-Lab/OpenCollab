@@ -7,6 +7,7 @@ import os
 import shlex
 import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -225,6 +226,23 @@ async def test_process_output_limit_preserves_real_head_and_tail() -> None:
     assert result.stdout.endswith(b"TAIL")
     assert len(result.stdout) == 16
     assert result.stdout_dropped_bytes == len(payload) - 16
+
+async def test_process_accepts_regular_file_input_at_current_offset(tmp_path: Path) -> None:
+    source = tmp_path / "request"
+    payload = b"\x00\xffarchive\r\n" * 4096
+    source.write_bytes(b"prefix" + payload)
+    with source.open("rb") as input_file:
+        input_file.seek(len(b"prefix"))
+        result = await run_process(
+            (sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"),
+            shell=False,
+            timeout=5,
+            input_file=input_file,
+        )
+        assert not input_file.closed
+
+    assert result.returncode == 0
+    assert result.stdout == payload
 
 async def test_local_timeout_kills_descendant_before_it_mutates_workspace(local_environment_factory, tmp_path) -> None:
     ready = tmp_path / "ready"
@@ -571,24 +589,32 @@ async def test_run_process_retains_unquiesced_process_for_registry_retry(
     monkeypatch,
 ) -> None:
     registry = process_module.ProcessRegistry()
-    original_terminate = process_module.terminate_process
+    command = (sys.executable, "-c", "import time; time.sleep(30)")
+    process = await registry.spawn(
+        lambda: asyncio.create_subprocess_exec(
+            *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            start_new_session=os.name == "posix",
+        )
+    )
+
+    async def handoff(_factory):
+        return process
 
     async def fail_cleanup(_process, **_kwargs):
         return False
 
-    monkeypatch.setattr(process_module, "terminate_process", fail_cleanup)
-    with pytest.raises(ProcessCleanupError, match="did not quiesce"):
-        await run_process(
-            (sys.executable, "-c", "import time; time.sleep(5)"),
-            shell=False,
-            timeout=0.2,
-            registry=registry,
-        )
-    assert len(registry._processes) == 1
-
-    monkeypatch.setattr(process_module, "terminate_process", original_terminate)
-    await registry.abort()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(registry, "spawn", handoff)
+            patch.setattr(process_module, "terminate_process", fail_cleanup)
+            with pytest.raises(ProcessCleanupError, match="timed out command did not quiesce"):
+                await run_process(command, shell=False, timeout=0.2, registry=registry)
+        assert registry._processes == {process}
+        assert process.returncode is None
+    finally:
+        await registry.abort()
     assert not registry._processes
+    assert process.returncode is not None
 
 async def test_local_file_operations_reject_symlink_and_escape(local_environment_factory, tmp_path) -> None:
     outside = tmp_path.parent / f"{tmp_path.name}-outside"

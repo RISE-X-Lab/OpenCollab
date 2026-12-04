@@ -20,6 +20,7 @@ from opencollab.application.shaping.reactive import _snipped_exchange_text
 from opencollab.domain.session import SessionState, same_snapshot_value
 
 _THINKING_TYPES = frozenset({"thinking", "redacted_thinking"})
+_RUN_FINAL_PROMPT_FIELD = "_opencollab_run_final_prompt"
 
 def _strip_anthropic_thinking(messages: list[dict[str, Any]], start: int = 0) -> list[dict[str, Any]]:
     """Remove a suffix of native thinking while retaining text and tool blocks."""
@@ -35,13 +36,28 @@ def _strip_anthropic_thinking(messages: list[dict[str, Any]], start: int = 0) ->
             result[index] = {**message, "provider_state": {**state, "anthropic_content": kept}}
     return result
 
+def _is_run_final_prompt(message: dict) -> bool:
+    return (
+        message.get(_RUN_FINAL_PROMPT_FIELD) is True
+        and message.get("role") == "system"
+        and not message.get("compacted")
+    )
+
+def _anthropic_system_instructions(messages: list[dict]) -> list[dict]:
+    return [
+        message for message in messages
+        if message.get("role") in {"system", "developer"} and not message.get("compacted")
+    ]
+
 def _edited_anthropic_history(before: list[dict], after: list[dict]) -> list[dict]:
     """Drop thinking bound to a changed prefix, keeping the valid older run."""
-    before_system = [message for message in before if message.get("role") == "system" and not message.get("compacted")]
-    after_system = [message for message in after if message.get("role") == "system" and not message.get("compacted")]
-    if not same_snapshot_value(before_system, after_system):
+    if not same_snapshot_value(_anthropic_system_instructions(before), _anthropic_system_instructions(after)):
         return _strip_anthropic_thinking(after)
-    for index, (old, new) in enumerate(zip(before, after)):
+    # The provider hoists global instructions. Renewing the same final prompt can move
+    # its row past new tool results while leaving the native prefix intact.
+    old_prefix = (message for message in before if not _is_run_final_prompt(message))
+    new_prefix = ((index, message) for index, message in enumerate(after) if not _is_run_final_prompt(message))
+    for old, (index, new) in zip(old_prefix, new_prefix):
         if not same_snapshot_value(old, new):
             return _strip_anthropic_thinking(after, index)
     return after
@@ -625,13 +641,26 @@ def _rebase_anthropic_history(state: SessionState) -> tuple[list[dict], set[int]
     rebased.extend(chain.from_iterable(current[taken:]))
     return _edited_anthropic_history(view, rebased), retained
 
-def _anthropic_history_input(state: SessionState) -> list[dict]:
+def _anthropic_history_input(state: SessionState, *, include_final_prompt: bool = True) -> list[dict]:
     history = state.anthropic_history
     if history is None:
         return state.messages
     if _anthropic_source_changed(state):
-        return copy.deepcopy(_rebase_anthropic_history(state)[0])
-    return copy.deepcopy([*history["messages"], *state.messages[history["source_count"]:]])
+        messages, _snips = _rebase_anthropic_history(state)
+    else:
+        messages = [*history["messages"], *state.messages[history["source_count"]:]]
+    if not include_final_prompt:
+        # Retain the previous sent prompt for native prefix comparison only.
+        messages = [message for message in messages if message.get(_RUN_FINAL_PROMPT_FIELD) is not True]
+    return copy.deepcopy(messages)
+
+def _anthropic_completion_messages(messages: list[dict]) -> list[dict]:
+    """Project the kept history into model-port messages."""
+    return [
+        {key: value for key, value in message.items() if key != _RUN_FINAL_PROMPT_FIELD}
+        if _RUN_FINAL_PROMPT_FIELD in message else message
+        for message in messages
+    ]
 
 def _remember_anthropic_history(
     state: SessionState, messages: list[dict], tools: list[dict] | None,

@@ -97,6 +97,35 @@ def decode_anthropic_history(value: object, messages: list[dict]) -> dict | None
 def _restore_anthropic_history(value: object, messages: list[dict]) -> dict | None:
     return copy.deepcopy(decode_anthropic_history(value, messages))
 
+def _serialize_history_summary(state: SessionState) -> dict | None:
+    if state.history_summary is None:
+        return None
+    segment, summary = state.history_summary
+    source = state.messages
+    # Reuse transcript rows for unchanged input and store only the shaped differences.
+    start = next((index for index, row in enumerate(source) if same_snapshot_value(row, segment[0])), 0)
+    rows = [
+        index if index < len(source) and same_snapshot_value(row, source[index]) else row
+        for index, row in enumerate(segment, start)
+    ]
+    return {"segment": rows, "summary": summary}
+
+def _restore_history_summary(value: object, messages: list[dict]) -> tuple[list[dict], str] | None:
+    if not isinstance(value, dict):
+        return None
+    rows, summary = value.get("segment"), value.get("summary")
+    if not isinstance(rows, list) or not rows or not isinstance(summary, str) or not summary:
+        return None
+    segment = []
+    for row in rows:
+        if type(row) is int and 0 <= row < len(messages):
+            segment.append(messages[row])
+        elif isinstance(row, dict):
+            segment.append(row)
+        else:
+            return None
+    return copy.deepcopy(segment), summary
+
 def _restore_phase(raw: object) -> SessionPhase:
     value = str(raw)
     if value in _LEGACY_TERMINAL_PHASES:

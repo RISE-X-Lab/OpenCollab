@@ -7,6 +7,7 @@ import copy
 import inspect
 import logging
 import math
+import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -90,8 +91,12 @@ class _RunControlPolicyError(ValueError):
     """A host budget policy failed or returned an invalid decision."""
 
 class _SessionRunControlMixin:
+    def _run_deadline_expired(self) -> bool:
+        deadline = self.default_deadline_monotonic
+        return deadline is not None and time.monotonic() >= deadline
+
     def _run_cancellation_requested(self) -> bool:
-        return any(
+        return self._run_deadline_expired() or any(
             event is not None and event.is_set()
             for event in (self._run_cancel_event, self.default_cancel_event)
         )
@@ -114,7 +119,10 @@ class _SessionRunControlMixin:
             _request_admission_cancel_signals.reset(token)
 
     async def _stop_for_run_cancellation(self) -> None:
-        await self._stop_precheck("interrupted by user", message="[Session interrupted by user]")
+        if self._run_deadline_expired():
+            await self._stop_precheck("timeout", message="[Session timed out]")
+        else:
+            await self._stop_precheck("interrupted by user", message="[Session interrupted by user]")
 
     def _initialize_run_control(self, control: RunControl | None, run_id: str | None) -> None:
         if control is not None and not isinstance(control, RunControl):
@@ -122,11 +130,13 @@ class _SessionRunControlMixin:
         self._run_control = control
         self._run_event_receiver = None if control is None else control.on_event
         self._run_id = run_id
+        self.default_deadline_monotonic: float | None = None
         self.hard_budget_tokens = self.max_budget_tokens
         self._run_observation_errors: list[str] = []
         self._run_terminal_emitted = False
         self._run_cleanup_requested = False
         self._run_cleanup_emitted = False
+        self._run_cleanup_deferred = False
         self._run_cleanup_tasks: Callable[[], tuple[asyncio.Task[Any], ...]] | None = None
         self._run_cleanup_observers: set[asyncio.Task[Any]] = set()
         self._run_final_prompt: str | None = None
@@ -170,9 +180,11 @@ class _SessionRunControlMixin:
 
     def _record_usage_event(self, usage: Any, total_tokens: int, *, purpose: str, late: bool = False,
                             error: BaseException | None = None) -> None:
+        unallocated = getattr(usage, "unallocated_tokens", 0)
         self._emit_run_event(
             "usage", total_tokens=total_tokens, input_tokens=usage.input_tokens,
-            output_tokens=total_tokens - usage.input_tokens, purpose=purpose, late=late,
+            output_tokens=total_tokens - usage.input_tokens - unallocated, purpose=purpose, late=late,
+            **({"unallocated_tokens": unallocated} if unallocated else {}),
             cache_read_tokens=getattr(usage, "cache_read_tokens", 0),
             cache_creation_tokens=getattr(usage, "cache_creation_tokens", 0),
             reasoning_tokens=getattr(usage, "reasoning_tokens", None),
@@ -259,8 +271,13 @@ class _SessionRunControlMixin:
         self._run_cleanup_observers.discard(task)
         self._finish_run_control_if_quiesced()
 
+    def _defer_run_control_cleanup(self, deferred: bool) -> None:
+        self._run_cleanup_deferred = deferred
+        if not deferred:
+            self._finish_run_control_if_quiesced()
+
     def _finish_run_control_if_quiesced(self) -> None:
-        if not self._run_cleanup_requested or self._run_cleanup_emitted:
+        if not self._run_cleanup_requested or self._run_cleanup_emitted or self._run_cleanup_deferred:
             return
         pending = self._run_cleanup_tasks() if self._run_cleanup_tasks is not None else ()
         for task in pending:

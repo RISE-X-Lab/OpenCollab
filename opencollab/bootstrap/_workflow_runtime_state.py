@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 WORKFLOW_AGENT_PROMPT = (
@@ -28,3 +29,10 @@ class WorkflowRuntimeResult:
     agent_failures: tuple[dict[str, Any], ...]
     stop_reason: Literal["budget_exceeded"] | None = None
     evidence_complete: bool = True
+    body_returned_before_deadline: bool = False
+    environment_cleanup_owner: asyncio.Task[None] | None = field(default=None, repr=False, compare=False)
+    startup_cleanup_deferred: bool = False
+
+    @property
+    def environment_cleanup_deferred(self) -> bool:
+        return self.environment_cleanup_owner is not None

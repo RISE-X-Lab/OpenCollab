@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import math
 import os
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
@@ -13,7 +15,12 @@ from typing import Any
 
 from opencollab.application.isolation import isolation_name
 from opencollab.application.run_control import RunControl
-from opencollab.bootstrap.config import _optional_string, build_config, resolve_provider_base_url
+from opencollab.bootstrap.config import (
+    _optional_string,
+    build_config,
+    resolve_model_route,
+    resolve_provider_base_url,
+)
 from opencollab.bootstrap.environment_profiles import environment_cleanup_timeout
 from opencollab.bootstrap.programmatic import (
     ProgrammaticLifecycleError,
@@ -156,6 +163,7 @@ class OpenCollab:
     @property
     def configuration(self) -> Mapping[str, Any]:
         """Return read-only non-secret metadata with isolated nested values."""
+        effective = resolve_model_route(self._config)
         public_keys = (
             "model",
             "provider",
@@ -178,18 +186,20 @@ class OpenCollab:
             "request_capacity",
         )
         public = {
-            key: copy.deepcopy(self._config[key])
+            key: copy.deepcopy(effective[key])
             for key in public_keys
-            if key in self._config
+            if key in effective
         }
-        if self._config.get("model_routes"):
+        if effective.get("logical_model") is not None:
+            public["logical_model"] = effective["logical_model"]
+        if effective.get("model_routes"):
             public["model_routes"] = {
                 name: {key: route[key] for key in (
                     "model", "provider", "wire_protocol", "context_window", "request_capacity"
                 )}
-                for name, route in self._config["model_routes"].items()
+                for name, route in effective["model_routes"].items()
             }
-        base_url = self._config.get("base_url")
+        base_url = effective.get("base_url")
         public["base_url_sha256"] = (
             hashlib.sha256(base_url.encode("utf-8")).hexdigest()
             if isinstance(base_url, str) and base_url
@@ -234,6 +244,7 @@ class OpenCollab:
         Base currently selects Single2. Explicit tools and system prompts
         customize the selected implementation for this run.
         """
+        started_at = time.monotonic()
         _non_empty(prompt, "prompt")
         _optional_run_id(run_id)
         if run_control is not None and not isinstance(run_control, RunControl):
@@ -301,6 +312,7 @@ class OpenCollab:
                 agent_profile=agent_profile,
                 run_id=run_id,
                 run_control=run_control,
+                started_at=started_at,
             )
         except ProgrammaticLifecycleError as exc:
             raise RunError(str(exc)) from exc
@@ -351,6 +363,9 @@ class OpenCollab:
         ``budget`` supplies the shared token pool. Per-role ``budget.tokens`` in a
         team configuration instead defines independent allowances and their total.
         Combining those allowances with an explicit budget raises ValueError.
+
+        ``timeout`` covers workspace preparation and the team turn. Cleanup has
+        its own ``cleanup_timeout``.
 
         ``record_delivery_tree`` adds ``metrics["tree_snapshots"]`` for agent 0's
         tree before turns and at accepted messages. Serialized boundaries support
@@ -443,6 +458,7 @@ class OpenCollab:
         ``candidate_workspace`` injects an existing candidate workspace port,
         for environments whose result is more than a repository patch.
         """
+        started_at = asyncio.get_running_loop().time()
         _optional_run_id(run_id)
         from opencollab.bootstrap.agent_profiles import resolve_agent_profile
 
@@ -503,6 +519,7 @@ class OpenCollab:
                     else _positive_int(task_concurrency, "task_concurrency")
                 ),
                 timeout=_positive_timeout(timeout, "timeout"),
+                started_at=started_at,
                 max_steps=resolved_max_steps,
                 system_prompt=system_prompt,
                 agent_profile=resolved_agent_profile,

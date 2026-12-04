@@ -267,7 +267,7 @@ _RESPONSES_OTHER_ERROR = {
     "status": "failed", "error": {"code": "invalid_prompt", "message": "Unexpected content_filter option."},
 }
 _RESPONSES_FAILURE = {**_FAILURE, "exception_type": "ResponsesTerminalEventError"}
-_RESPONSES_OTHER_FAILURE = {**_RESPONSES_FAILURE, "provider_error_type": None}
+_RESPONSES_OTHER_FAILURE = {**_RESPONSES_FAILURE, "provider_error_type": "invalid_prompt"}
 
 
 @pytest.mark.parametrize("filtered", [True, False], ids=["filtered", "other-error"])

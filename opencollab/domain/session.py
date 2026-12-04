@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, TypeGuard
 
 from opencollab.domain.pending import PendingEventTable
 from opencollab.domain.tool_loops import LoopState
@@ -34,6 +34,14 @@ def same_snapshot_value(left: Any, right: Any) -> bool:
             return math.copysign(1, left) == math.copysign(1, right)
         return left == right
     return type(left) is type(right) and left == right
+
+
+def is_pending_user_message(message: object) -> TypeGuard[dict[str, Any]]:
+    return (
+        isinstance(message, dict)
+        and bool(message.get("content"))
+        and message.get("delivery_status") != "rejected"
+    )
 
 
 def _now_iso() -> str:
@@ -163,6 +171,7 @@ class _UserTurnCheckpoint:
     pending_external_user_turn: dict[str, Any] | None
     pending_step_latency: float | None
     submitted_summary: str | None
+    llm_step_started: bool
     # The per-turn enforcement window, snapshotted and rolled back as one unit.
     turn: TurnEnforcementState
     wind_down_done: bool
@@ -176,12 +185,14 @@ class SessionState:
     # Native Anthropic requests retain their compacted view beside the complete
     # transcript. Later thinking is bound to this view, including after restore.
     anthropic_history: dict[str, Any] | None = field(default=None, kw_only=True)
+    history_summary: tuple[list[dict[str, Any]], str] | None = field(default=None, kw_only=True)
     used_tokens: int = 0
     # Real size (provider ``input_tokens``) of the current context as of the
     # last LLM call. 0 means "no real measurement yet — fall back to estimate".
     context_tokens: int = 0
     # Lifetime count: a new user turn must not renew the max_steps allowance.
     step_count: int = 0
+    llm_step_started: bool = field(default=False, kw_only=True)
     # Lifetime count of calls with recovered tool markup; observability only.
     markup_recovered: int = 0
     # Checkpoint, restore, and reset the turn window as one unit.
@@ -217,9 +228,8 @@ class SessionState:
     # it yet. Unlike scheduler-owned ``pending_user_messages``, this records
     # the crash window between accepting a public turn and starting its driver.
     pending_external_user_turn: dict[str, Any] | None = None
-    # First message position *after* the history visible when the active turn
-    # began. It is retained only while a deferred turn is suspended so a
-    # restored runner can keep answer lookup within that turn.
+    # First message position after the initial turn context. Retained across
+    # suspension and restore to keep answer lookup within the same turn.
     active_turn_start_message_index: int | None = None
     # None retains whole-history answer lookup for legacy completed snapshots.
     completed_turn_start_message_index: int | None = field(default=None, kw_only=True)
@@ -333,6 +343,7 @@ class SessionState:
         self.messages = rebuilt_messages
         self.message_timestamps = timestamps
         self.anthropic_history = None
+        self.history_summary = None
 
     def add_used_tokens(self, tokens: int) -> None:
         if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
@@ -356,7 +367,7 @@ class SessionState:
         self.step_count = step_count
 
     def mark_done(self) -> None:
-        self.phase = SessionPhase.DONE
+        self.set_phase(SessionPhase.DONE)
         self.terminal_reason = "completed"
 
     def clear_done(self) -> None:
@@ -369,6 +380,8 @@ class SessionState:
         ``fail``/``cancel``. Prefer those over poking ``set_phase`` directly.
         """
         self.phase = phase
+        if phase.is_terminal():
+            self.llm_step_started = False
 
     def transition_to(self, phase: SessionPhase, *, reason: str | None = None) -> None:
         """Validated run-loop transition. Raises ``InvalidPhaseTransition`` if
@@ -377,7 +390,7 @@ class SessionState:
         """
         if phase not in PHASE_TRANSITIONS.get(self.phase, frozenset()):
             raise InvalidPhaseTransition(self.phase, phase)
-        self.phase = phase
+        self.set_phase(phase)
         if phase.is_terminal() and reason is not None:
             self.terminal_reason = reason
 
@@ -387,7 +400,7 @@ class SessionState:
         escape (and snapshot/restore). Callers pair it with a raised exception;
         ``reason`` typically carries that exception's description.
         """
-        self.phase = SessionPhase.ERROR
+        self.set_phase(SessionPhase.ERROR)
         self.terminal_reason = reason or "error"
 
     def cancel(self, reason: str | None = None) -> None:
@@ -395,7 +408,7 @@ class SessionState:
         when an agent task is killed mid-loop. The in-loop cancel uses the
         validated PRECHECK -> STOPPED edge via ``transition_to`` instead.
         """
-        self.phase = SessionPhase.STOPPED
+        self.set_phase(SessionPhase.STOPPED)
         self.terminal_reason = reason or "cancelled"
 
     def resume_to_idle(self) -> None:
@@ -417,6 +430,7 @@ class SessionState:
             pending_external_user_turn=copy.deepcopy(self.pending_external_user_turn),
             pending_step_latency=self.pending_step_latency,
             submitted_summary=self.submitted_summary,
+            llm_step_started=self.llm_step_started,
             # Deep-copy the whole per-turn window as one pristine, reusable unit.
             turn=copy.deepcopy(self.turn),
             wind_down_done=self.wind_down_done,
@@ -435,6 +449,7 @@ class SessionState:
         )
         self.pending_step_latency = checkpoint.pending_step_latency
         self.submitted_summary = checkpoint.submitted_summary
+        self.llm_step_started = checkpoint.llm_step_started
         # A fresh copy each restore, so the checkpoint stays reusable.
         self.turn = copy.deepcopy(checkpoint.turn)
         self.wind_down_done = checkpoint.wind_down_done
@@ -454,6 +469,7 @@ class SessionState:
         self.wind_down_token_mark = 0
         self.pending_step_latency = None
         self.submitted_summary = None
+        self.llm_step_started = False
 
     def record_evidence_signal(
         self,

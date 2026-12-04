@@ -5,6 +5,8 @@ from __future__ import annotations
 import shlex
 from collections.abc import Sequence
 
+_RAW_ATTRIBUTES = "-text -eol -filter -ident -working-tree-encoding"
+
 
 def _git_command_and_config_guard(*, allow_core_worktree: bool = False) -> tuple[str, str]:
     """Share existing repository configuration restrictions with Git tools."""
@@ -157,6 +159,7 @@ def guarded_staged_diff_command(
     exclude_paths: Sequence[str] = (),
     exclude_untracked_paths: Sequence[str] = (),
     reject_ignored_untracked: bool = True,
+    case_rename_files: tuple[str, str] | None = None,
 ) -> str:
     """Stage through a temporary index without repository-local diff hooks.
 
@@ -184,6 +187,9 @@ def guarded_staged_diff_command(
 
     git_command, unsafe_config_guard = _git_command_and_config_guard()
     git_index_command = f'GIT_INDEX_FILE="$idx" {git_command}'
+    case_renames = (
+        _stage_case_rename_command(git_index_command, case_rename_files) + " && " if case_rename_files else ""
+    )
     untracked_pathspec = ""
     if exclude_untracked_paths:
         untracked_pathspec = " -- . " + " ".join(
@@ -240,6 +246,7 @@ def guarded_staged_diff_command(
         f"{git_index_command} read-tree {shlex.quote(base_revision)} && "
         f'{git_command} ls-files --stage -z > "$tracked" && '
         f'{git_index_command} update-index -z --index-info < "$tracked" && '
+        f"{case_renames}"
         f'{git_index_command} add -u && '
         f"{ignored_guard}"
         f"{stage_untracked}"
@@ -250,5 +257,14 @@ def guarded_staged_diff_command(
         '--no-color --unified=3 --src-prefix=a/ --dst-prefix=b/ '
         f"{shlex.quote(base_revision)}"
     )
+
+
+def _stage_case_rename_command(git: str, path_lists: tuple[str, str]) -> str:
+    removed, added = map(shlex.quote, path_lists)
+    return (
+        f"{git} update-index --force-remove -z --stdin < {removed} && "
+        f"{git} --literal-pathspecs add --force --pathspec-from-file={added} --pathspec-file-nul"
+    )
+
 
 __all__ = ["guarded_staged_diff_command"]

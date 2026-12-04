@@ -35,7 +35,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from typing import Any
 
-from opencollab.application._session_run_shared import _FILTERED_OUTPUT_REASON
+from opencollab.application._session_run_shared import _FILTERED_OUTPUT_REASON, _RequestBudgetRecovery
 from opencollab.application.async_timeout import (
     CallerTimeoutError,
 )
@@ -51,6 +51,8 @@ from opencollab.application.ports import (
     WorkflowSessionFactoryPort,
     WorkingTreeProbe,
 )
+from opencollab.application.provider_failure import provider_http_failure_metadata
+from opencollab.application.session_lifecycle import _settled_session_output_before
 from opencollab.application.session_run import DEFAULT_COMMIT_RESERVE as DEFAULT_COMMIT_RESERVE
 from opencollab.application.session_run import ENFORCEMENT_OFF
 from opencollab.application.structured_output import TOOL_NAME as STRUCTURED_OUTPUT_TOOL_NAME
@@ -74,6 +76,7 @@ from opencollab.application.workflow_collections import (
 )
 from opencollab.application.workflow_collections import (
     WorkflowCollectionsMixin,
+    _CollectionBudget,
     _TaskConcurrencyPermit,
 )
 from opencollab.application.workflow_collections import (
@@ -193,6 +196,10 @@ class WorkflowContext(
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._task_semaphore = asyncio.Semaphore(task_concurrency)
         self._sessions: list[Any] = []
+        self._candidate_owned_session_ids: set[int] = set()
+        self._candidate_session_close_failed = False
+        self._candidate_cleanup_timeout: float | None = None
+        self._deferred_candidate_cleanups: set[asyncio.Task[None]] = set()
         # Attribute later agents to the most recently declared workflow phase.
         self._phase_title: str | None = None
         self.budget = WorkflowBudget(budget_total, self._sessions)
@@ -204,7 +211,7 @@ class WorkflowContext(
         self._active_budget_lease: contextvars.ContextVar[_BudgetLease | None] = (
             contextvars.ContextVar("workflow_budget_lease", default=None)
         )
-        self._active_collection_budget: contextvars.ContextVar[int | None] = (
+        self._active_collection_budget: contextvars.ContextVar[_CollectionBudget | None] = (
             contextvars.ContextVar("workflow_collection_budget", default=None)
         )
         self._active_concurrency_permit: contextvars.ContextVar[
@@ -214,9 +221,14 @@ class WorkflowContext(
             _TaskConcurrencyPermit | None
         ] = contextvars.ContextVar("workflow_task_concurrency_permit", default=None)
         self._pending_cleanup_tasks: set[asyncio.Task[Any]] = set()
+        self._task_slot_release_tasks: set[asyncio.Task[Any]] = set()
+        self._workspace_release_lock = asyncio.Lock()
         self._workflow_imports: ExitStack | None = None
-        self._active_call_tasks: set[asyncio.Task[Any]] = set()
+        self._workflow_body_task: asyncio.Task[Any] | None = None
+        self._active_call_tasks: dict[asyncio.Task[Any], asyncio.Future[None]] = {}
+        self._active_collection_calls: dict[asyncio.Task[Any], asyncio.Future[None]] = {}
         self._active_session_tasks: set[asyncio.Task[Any]] = set()
+        self._environment_acquisitions: set[asyncio.Future[Any]] = set()
         self._agent_failures: list[dict[str, Any]] = []
         self._trace_failures: list[dict[str, str]] = []
         self._tree_probe = tree_probe
@@ -239,7 +251,8 @@ class WorkflowContext(
             raise TypeError("tool must satisfy the verification tool contract")
         if not isinstance(params, Mapping):
             raise TypeError("verification params must be a mapping")
-        return await self._factory.execute_verification(tool, dict(params))
+        with self._own_workflow_call():
+            return await self._factory.execute_verification(tool, dict(params))
 
     async def tree_changed(self) -> bool | None:
         """Whether the working tree has uncommitted changes.
@@ -340,8 +353,9 @@ class WorkflowContext(
         *,
         label: str | None,
         budget: int | None,
-        tools: Sequence[Any] | None = None,
+        tools: str | Sequence[Any] | None = None,
         isolation: bool | str | None = None,
+        startup_deadline: float | None = None,
         **kwargs: Any,
     ) -> Any:
         """Build one one-shot session and record that this agent existed.
@@ -365,12 +379,20 @@ class WorkflowContext(
         explicit_strategy = isinstance(isolation, str) or default_isolation != "shared"
         strategy = isolation_name(isolation, default=default_isolation)
         acquire = getattr(self._factory, "acquire_environment", None)
-        if callable(acquire):
-            env = await acquire(isolation=strategy, label=label)
-        elif strategy in {"shared", "worktree"}:
-            env = await self._factory.acquire_isolated_env(label=label) if strategy == "worktree" else None
+        if strategy == "shared":
+            env = await acquire(isolation=strategy, label=label) if callable(acquire) else None
         else:
-            raise ValueError(f"session factory does not support isolation strategy {strategy!r}")
+            remaining = self._remaining_timeout(startup_deadline)
+            if callable(acquire):
+                acquisition = acquire(isolation=strategy, label=label)
+            elif strategy == "worktree":
+                acquisition = self._factory.acquire_isolated_env(label=label)
+            else:
+                raise ValueError(f"session factory does not support isolation strategy {strategy!r}")
+            owner = asyncio.ensure_future(acquisition)
+            self._environment_acquisitions.add(owner)
+            owner.add_done_callback(self._environment_acquisitions.discard)
+            env = await self._run_with_timeout(owner, remaining)
         isolation = strategy != "shared"
         session = self._factory.build_workflow_session(
             label=label,
@@ -381,6 +403,8 @@ class WorkflowContext(
             **kwargs,
         )
         state = getattr(session, "state", None)
+        if isinstance(tools, str):
+            tools = getattr(getattr(session, "agent", None), "tools", ())
         self._trace_step(
             "workflow_agent_started",
             {
@@ -401,6 +425,11 @@ class WorkflowContext(
         )
         return session
 
+    def _tools_for_capture(self, tools: str | Sequence[Any] | None) -> Sequence[Any]:
+        if isinstance(tools, str):
+            return self._factory.resolve_tool_preset(tools)
+        return tools or ()
+
     async def release_isolated_workspaces(self) -> None:
         """Give back every workspace the factory lent to an isolated agent.
 
@@ -411,24 +440,11 @@ class WorkflowContext(
         """
         release = getattr(self._factory, "release_isolated_envs", None)
         if callable(release):
-            await release()
+            async with self._workspace_release_lock:
+                await release()
 
     def _record_agent_failure(self, label: str | None, exc: Exception) -> None:
-        status_code = getattr(exc, "status_code", None)
-        if isinstance(status_code, bool) or not isinstance(status_code, int):
-            response = getattr(exc, "response", None)
-            status_code = getattr(response, "status_code", None)
-        if isinstance(status_code, bool) or not isinstance(status_code, int):
-            status_code = None
-        body = getattr(exc, "body", None)
-        error = body.get("error") if isinstance(body, dict) else None
-        if not isinstance(error, dict):
-            error = body if isinstance(body, dict) else {}
-        error_type = "content_filter" if self._agent_failure_filtered(exc) else error.get("type")
-        if not isinstance(error_type, str) or not error_type or len(error_type) > 128:
-            error_type = None
-        elif any(not (char.isalnum() or char in "._-") for char in error_type):
-            error_type = None
+        status_code, error_type = provider_http_failure_metadata(exc)
         record = {
             "label": str(label or "agent")[:240],
             "exception_type": type(exc).__name__[:128],
@@ -469,27 +485,33 @@ class WorkflowContext(
                 await asyncio.sleep(0)
                 continue
             saw_empty = False
-            await asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.wait(self._workflow_cleanup_waiters(pending))
             await asyncio.sleep(0)
 
     @property
     def pending_cleanup_tasks(self) -> tuple[asyncio.Task[Any], ...]:
-        """Snapshot of all active or cleaning context-owned execution tasks."""
+        """Snapshot of active or cleaning execution tasks for this workflow scope."""
         try:
             current = asyncio.current_task()
         except RuntimeError:
             current = None
         subscriber_tasks: set[asyncio.Task[Any]] = set()
         for session in self._sessions:
+            if id(session) in self._candidate_owned_session_ids:
+                continue
             for task in getattr(session, "pending_cleanup_tasks", ()):
                 if isinstance(task, asyncio.Task):
                     subscriber_tasks.add(task)
         owned = (
             self._pending_cleanup_tasks
-            | self._active_call_tasks
+            | self._active_call_tasks.keys()
             | self._active_session_tasks
+            | self._deferred_candidate_cleanups
             | subscriber_tasks
         )
+        # A collection can be among the workers a slot release waits for.
+        if self._active_collection_budget.get() is None:
+            owned |= self._active_collection_calls.keys() | self._task_slot_release_tasks
         return tuple(
             task
             for task in owned
@@ -523,7 +545,7 @@ class WorkflowContext(
         *,
         schema: dict[str, Any] | None = None,
         label: str | None = None,
-        tools: Sequence[Any] | None = None,
+        tools: str | Sequence[Any] | None = None,
         isolation: bool | str | None = None,
         tool_choice: Any = None,
         thinking: bool | None = None,
@@ -537,9 +559,13 @@ class WorkflowContext(
         """Run one session, returning text, a validated payload, or None on session failure.
 
         ``budget`` requests a per-call allowance from the remaining shared pool.
-        None shares the available pool. An exhausted pool raises WorkflowBudgetExceeded
-        before session creation unless ``over_budget_ok`` permits the call.
+        None shares the available pool. Independent workers can wait for outstanding
+        reservations. Where permitted, ``over_budget_ok=True`` attempts the one-shot
+        allowance when no tokens are available, including during outstanding reservations.
+        An exhausted pool without an applicable allowance raises WorkflowBudgetExceeded.
 
+        ``tools`` accepts a preset name or a sequence of tools. Structured output
+        and enforcement add their capture tool to that selection.
         ``schema`` requires structured_output and returns its validated dictionary.
         An unsatisfied capture gets one corrective retry carrying gathered history.
         ``tool_choice`` applies to free-text sessions. Schema sessions instead explore
@@ -567,9 +593,7 @@ class WorkflowContext(
         )
         timeout = self._normalize_timeout(timeout)
         call_task = asyncio.current_task()
-        already_owned = call_task in self._active_call_tasks
-        if call_task is not None:
-            self._active_call_tasks.add(call_task)
+        owner = self._begin_workflow_call(call_task)
         slot_acquired = False
         slot_handed_to_cleanup = False
         lease: _BudgetLease | None = None
@@ -589,6 +613,7 @@ class WorkflowContext(
                 budget,
                 over_budget_ok=over_budget_ok,
                 label=label,
+                wait_for_release=not (over_budget_ok and self._budget_escape_state.allowed),
             )
             permit = self._active_concurrency_permit.get()
             if permit is None or permit.owner is not call_task:
@@ -647,15 +672,14 @@ class WorkflowContext(
                 self._semaphore.release()
             if permit_token is not None:
                 self._active_concurrency_permit.reset(permit_token)
-            if call_task is not None and not already_owned:
-                self._active_call_tasks.discard(call_task)
+            self._finish_workflow_call(owner)
 
     async def _run_agent(
         self,
         prompt: str,
         *,
         label: str | None,
-        tools: Sequence[Any] | None,
+        tools: str | Sequence[Any] | None,
         isolation: bool | str | None,
         tool_choice: Any = None,
         thinking: bool | None = None,
@@ -673,7 +697,11 @@ class WorkflowContext(
                 label=label,
                 tool_choice=tool_choice,
                 thinking=thinking,
+                startup_deadline=deadline,
             )
+        except CallerTimeoutError:
+            await self.log(f"agent timed out during workspace setup ({label or 'agent'})")
+            return None
         except Exception as exc:  # noqa: BLE001 — factory failure must not abort the fleet
             self._record_agent_failure(label, exc)
             await self.log(f"agent build failed ({label or 'agent'}): {exc}")
@@ -691,7 +719,7 @@ class WorkflowContext(
             return await self._run_session_turn(session, prompt, deadline=deadline, label=label)
         except CallerTimeoutError:
             await self.log(f"agent timed out ({label or 'agent'}) after {timeout}s")
-            return None
+            return _settled_session_output_before(session, deadline)
         except Exception as exc:  # noqa: BLE001 — one dead agent never kills the fleet
             self._record_agent_failure(label, exc)
             await self.log(f"agent failed ({label or 'agent'}): {exc}")
@@ -707,14 +735,21 @@ class WorkflowContext(
         cancel_event: asyncio.Event | None = None,
     ) -> str:
         """Add one user turn and run it within a shared absolute deadline."""
+        runner = getattr(session, "runner", None)
+        if hasattr(runner, "default_deadline_monotonic"):
+            runner.default_deadline_monotonic = deadline
         add_timeout = self._remaining_timeout(deadline)
         await self._run_with_timeout(
             session.add_user_message(prompt),
             add_timeout,
         )
+
+        async def run_turn() -> tuple[str, float]:
+            output = await (session.run_loop() if cancel_event is None else session.run_loop(cancel_event))
+            return output, time.monotonic()
+
         run_timeout = self._remaining_timeout(deadline)
-        run_loop = session.run_loop() if cancel_event is None else session.run_loop(cancel_event)
-        output = await self._run_with_timeout(run_loop, run_timeout)
+        output, finished_at = await self._run_with_timeout(run_turn(), run_timeout)
         if self._agent_output_filtered(session):
             role = str(label or "agent")[:240]
             self._agent_failures.append({
@@ -724,6 +759,8 @@ class WorkflowContext(
                 "provider_error_type": "content_filter",
             })
             self._trace_step("workflow_log", {"message": f"agent stopped ({role}): {_FILTERED_OUTPUT_REASON}"})
+        if deadline is not None and finished_at >= deadline:
+            raise CallerTimeoutError
         return output
 
     def _internal_commit_deadline(self) -> float:
@@ -735,15 +772,30 @@ class WorkflowContext(
             timeout = min(timeout, remaining)
         return time.monotonic() + timeout
 
-    def _track_session(self, session: Any) -> None:
+    def _track_session(self, session: Any, *, continue_budget: bool = False) -> None:
         self.budget._track_session(session)
         lease = self._active_budget_lease.get()
         if lease is not None:
+            previous_spend = lease.spent()
             lease.sessions.append(session)
             runner = getattr(session, "runner", None)
             if lease.reserved and runner is not None:
                 # Other leases keep their allocation when a sibling overspends.
                 runner.budget_reservations.append(lambda: max(0, -int(self.budget.remaining())))
+                if (
+                    (lease.recovery_limit is not None or self.budget._parent_allocation is not None)
+                    and (len(lease.sessions) == 1 or continue_budget)
+                    and lease.total is not None
+                    and previous_spend <= lease.total
+                    and getattr(runner, "hard_budget_tokens", None) == lease.total - previous_spend
+                    and hasattr(runner, "_request_budget_recovery")
+                ):
+                    runner._request_budget_recovery = _RequestBudgetRecovery(
+                        available=lambda: self.budget._recovery_room(lease),
+                        claim=lambda minimum, preferred: self.budget._claim_recovered_budget(
+                            lease, minimum, preferred, previous_spend=previous_spend,
+                        ),
+                    )
 
     def _active_call_has_pending_cleanup(self) -> bool:
         lease = self._active_budget_lease.get()

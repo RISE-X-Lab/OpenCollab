@@ -29,6 +29,10 @@ Section 4.6) and adds optional verification disciplines borrowed from
    hard-coding penalties). Files left in that directory by an earlier run are
    ignored.
 
+Runs on the same host and user account that target the same candidate path take
+turns writing and selecting it. Choose distinct candidate paths for parallel
+runs. The archive returned by each run retains its selected version.
+
 The workflow queries the hidden program; the agent never does. One coding
 session replaces one DIO-Agent evolution iteration of the paper.
 
@@ -68,8 +72,119 @@ task = ReconstructionTask(
 )
 ```
 
-`evaluate` should run the candidate where the agent's own code runs (for
-example inside the agent's Docker container), never in the harness process.
+`evaluate` receives a temporary copy of the archived candidate with the same
+filename and permissions. Each evaluation also receives its own copies of
+regular files beside the candidate that share its stem, such as `candidate.state.json`.
+Relative same-stem links that stay in the staged tree retain their link chain
+and use an evaluation-local copy of the regular file target.
+The staged workspace preserves the package layout and linked resource destinations.
+It projects ordinary directories for recursive discovery and copies Git-tracked
+regular files with their metadata. Treat links into the source checkout as
+read-only during evaluation. Each evaluation keeps its own Git references, index, shallow
+boundary and newly written objects. Git reads existing objects from the source
+repository through an alternate. Git config
+includes preserve their order and Git directory selection. Branch conditions
+continue to follow the staged checkout's branch. When the workspace is a
+subdirectory of a Git checkout, native staging includes the containing checkout
+and preserves the workspace's Git path prefix. Staging
+excludes other evaluations' temporary checkouts and uses the workspace root
+when writable, then the candidate's parent, then the archive directory.
+Run the copy in the agent's execution environment, never in the harness process.
+The staging directory is removed when the evaluation ends.
+
+For a Python package, use the module's configured name and start the
+subprocess in the staged Python import root. The callback path can be under
+any of the staging locations above. A temporary directory name can include
+a dot. Module execution may use an alias path to the same staged file.
+Standalone files use the ordinary staging directory when the filesystem
+cannot create the alias. The final path components match
+`candidate_file` relative to the Python import root. This example assumes a
+local agent environment and a module that takes a JSON input list and prints
+a JSON output list.
+
+```python
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+candidate_file = "src/catalog/pricing/offer.py"
+module_path = Path(candidate_file).relative_to("src")
+module_name = ".".join(module_path.with_suffix("").parts)
+
+async def run_candidate(program_path, inputs):
+    import_root = program_path.parents[len(module_path.parts) - 1]
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", module_name, json.dumps(inputs),
+        cwd=import_root,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await process.communicate()
+    if process.returncode:
+        return [{"ok": False, "error": stderr.decode().strip()} for _ in inputs]
+    return [{"ok": True, "output": value} for value in json.loads(stdout)]
+```
+
+Set `module_path = Path(candidate_file)` when the workspace root is the project's
+Python import root. The subprocess imports the staged file under its usual
+package name, so relative and absolute imports share the same package.
+
+Native staging redirects absolute directory links that target the checkout
+into the staged copy. Absolute file links retain their literal targets by default.
+Set `relocate_absolute_file_links=True` on the task when a native evaluator
+edits a staged file that the candidate reads through an absolute link.
+Git reports changes to tracked links whose targets
+were rewritten. Use a private container at the original path when evaluation
+depends on the literal links or the original Git status. This preserves the
+link bytes and resolves the archived candidate within that container. The copy
+includes alternate spellings that the source filesystem resolves for internal
+links and the candidate path. When tracked entries resolve under a single
+indexed spelling, the copy stores their content at that spelling. Git can list
+the additional paths as untracked entries. A linked Git worktree carries its
+private index and the shared repository data into the evaluation container.
+When Git is available, both staging modes refresh file stats in the private
+index for paths with an unset or unspecified `filter` attribute. This lets Git
+drop clean files when narrowing the checkout and retain local edits.
+An initialized Git submodule can serve as the workspace and carries its own
+repository metadata. When Git metadata is relocated, location conditions retain
+their source checkout decisions. Included files in the archive use their copied
+paths.
+For a local shared object store, the archive includes the locally available
+objects used by the checkout's references and index. Partial clones retain
+their Git metadata for objects promised by their remotes.
+Use an image that contains the evaluator's tools and dependencies.
+
+```python
+import json
+import shlex
+
+from opencollab.environments import docker_evaluation_workspace
+
+async def run_candidate(program_path, inputs):
+    async with docker_evaluation_workspace(
+        workspace, program_path, candidate_file, image=evaluation_image,
+    ) as (environment, candidate):
+        result = await environment.exec_cmd(
+            shlex.join(("python3", candidate, json.dumps(inputs))),
+        )
+        if result.returncode:
+            return [{"ok": False, "error": result.stderr} for _ in inputs]
+        return [{"ok": True, "output": value} for value in json.loads(result.stdout)]
+```
+
+Bind this callback with `evaluate=run_candidate` and `stage_workspace=False`.
+Reconstruct supplies a fresh copy of the candidate file and the callback
+prepares the same-path checkout. The copy lasts through the callback and
+preserves the filename and file mode.
+
+Set `execution_workspace` to the original absolute path written into the links
+when it differs from the resolved host path. For an owned Docker agent container
+with the host checkout bind-mounted, pass `source=agent_environment` in place of
+`image` to carry over the agent's installed dependencies. Keep its dependencies
+in the container or its workspace. The copy includes the checkout's files and
+repository metadata. An evaluation image can provide additional files outside
+the workspace.
+
 `kind` is one of `list`, `two_lists`, `int`, `pair`, `string`, `points` or
 `other`; `other` disables the coverage gate and the domain check.
 

@@ -44,6 +44,8 @@ topology:
 
 显式隔离的入口 Agent 在工作区回收前保存完整补丁。SDK 通过 `result.metrics["entry_patch"]` 返回补丁位置。关闭轨迹记录时也会保存补丁，调用方省略产物目录时则创建恢复目录。调用方可以显式将补丁应用到源仓库。
 
+如果入口补丁写入失败且 VM 工作区已成功导出，`result.metrics["entry_patch"]` 指向宿主机上的导出目录。
+
 Workflow CLI 支持 `--isolation shared` 和 `--isolation worktree`。
 
 ## Session 快照

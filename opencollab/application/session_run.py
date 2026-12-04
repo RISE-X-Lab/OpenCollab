@@ -6,14 +6,18 @@ import logging
 import math
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from opencollab.application._session_run_completion import _SessionRunCompletionMixin
 from opencollab.application._session_run_shared import (
+    _BUDGET_EXCEEDED_PREFIX,
     _EMPTY_STOP_NUDGE,
     _EMPTY_STOP_PLACEHOLDER,
     _FILTERED_OUTPUT_REASON,
     _INCOMPLETE_RESPONSE_REASONS,
+    _OUTPUT_LIMIT_REASONS,
+    _REQUEST_BUDGET_REFUSAL_PREFIX,
+    _TRUNCATED_OUTPUT_REASON,
     _WIND_DOWN_NUDGE,
     _WIND_DOWN_RETRY,
     DEFAULT_COMMIT_RESERVE,
@@ -28,6 +32,7 @@ from opencollab.application._session_run_shared import (
     PendingStep,
     _ContextOverflowStop,
     _last_assistant_answer,
+    _RequestBudgetRecovery,
     _submit_tool_choice,
     _TeamBudgetStop,
     _TokenBudgetStop,
@@ -94,7 +99,9 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         deferrable_tool_names: frozenset[str] = DEFAULT_DEFERRABLE_TOOLS,
         shaper: ShaperPort | None = None,
         team_budget_exhausted: Callable[[], bool] | None = None,
+        team_budget_remaining: Callable[[], int | None] | None = None,
         is_context_overflow: Callable[[Exception], bool] | None = None,
+        is_retryable_provider_error: Callable[[Exception], bool] | None = None,
         per_call_timeout: float | None = None,
         enforcement_strength: str = ENFORCEMENT_OFF,
         commit_reserve: int = DEFAULT_COMMIT_RESERVE,
@@ -121,6 +128,11 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         self.tracer = tracer
         self.max_budget_tokens = max_budget_tokens
         self.budget_reservations: list[Callable[[], int]] = []
+        self._request_budget_recovery: _RequestBudgetRecovery | None = None
+        self._budget_replay_partial: tuple[float, str] | None = None
+        self._completed_turn_output: tuple[float, str] | None = None
+        if isinstance(tool_execution, ToolExecutionUseCase):
+            tool_execution._on_submission_accepted = self._remember_completed_turn_output
         self._initialize_run_control(run_control, run_id)
         self.max_steps = max_steps
         self.deferrable_tool_names = deferrable_tool_names
@@ -128,9 +140,11 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         # Inject the aggregate team ceiling without coupling this layer to Scheduler.
         # Standalone sessions use only their own cap.
         self._team_budget_exhausted = team_budget_exhausted
+        self._team_budget_remaining = team_budget_remaining
         # The adapter classifies provider context overflow without provider imports
         # in this layer. An unwired classifier leaves exceptions on the ERROR path.
         self._is_context_overflow = is_context_overflow or (lambda _exc: False)
+        self._is_retryable_provider_error = is_retryable_provider_error or (lambda _exc: False)
         # Bound each generation because an HTTP timeout may not bound a slow
         # streaming or thinking response within the run's wall-clock budget.
         if per_call_timeout is None:
@@ -161,6 +175,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         # Wind-down runs only when enforcement is enabled.
         self._enforcement_strength = enforcement_strength
         self._commit_reserve = commit_reserve
+        self._preserve_submit_reserve = False
         self._submit_tool_name = submit_tool_name
         # No-progress and low-yield limits share the budget wind-down actuator.
         self._watchdog_k = watchdog_k
@@ -175,7 +190,6 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         # deferred suspend/resume so the returned answer is scoped to this turn.
         self._turn_start_message_index: int | None = None
         self._provider_tasks: set[asyncio.Task[Any]] = set()
-        self._llm_step_started = False
         self._run_cancel_event: asyncio.Event | None = None
         self.default_cancel_event: asyncio.Event | None = None
         self._draining_provider_tasks: set[asyncio.Task[Any]] = set()
@@ -183,7 +197,9 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         # They count against the budget but never enter a later turn's history.
         self._late_provider_usage: tuple[int, ...] = ()
         # The session supplies its owned persistence queue after adopting this runner.
-        self.late_provider_usage_checkpoint: Callable[[], object] | None = None
+        self.provider_usage_checkpoint: Callable[[], asyncio.Task[None] | None] | None = None
+        self.provider_retry_usage_checkpoint: Callable[[], Awaitable[bool]] | None = None
+        self.tool_step_checkpoint: Callable[[SessionRuntimeEvent], Awaitable[None]] | None = None
         self._on_completion_tokens: Callable[[int], None] | None = None
 
     def reset_runtime_for_user_turn(self) -> None:
@@ -192,7 +208,11 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         self.agent.tool_choice = copy.deepcopy(self._initial_agent_tool_choice)
         self._pending_tool_allowlist = None
         self._pending_tool_gate_label = None
+        self._preserve_submit_reserve = False
         self._required_tool_retried = False
+        self._budget_replay_partial = None
+        self._completed_turn_output = None
+        self._run_final_prompt = None
 
     def reset_for_restore(self) -> None:
         """Discard process-local turn state before publishing a snapshot."""
@@ -204,7 +224,6 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         self._last_steering_level = None
         self._steering_prev_used_tokens = None
         self._turn_start_message_index = None
-        self._llm_step_started = False
         self._late_provider_usage = ()
 
     @property
@@ -285,6 +304,8 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         except _RunCancelled:
             await self._stop_for_run_cancellation()
         except asyncio.CancelledError:
+            if self.state.phase is SessionPhase.DONE:
+                self._trace_session_terminal()
             if self.tracer:
                 self.tracer.flush()
             raise
@@ -311,7 +332,8 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             self.state.resume_to_idle()
             self.state.set_phase(SessionPhase.AWAITING_EVENTS)
             entry_phase = SessionPhase.AWAITING_EVENTS
-        if self.state.pending_external_user_turn is not None and entry_phase.is_terminal():
+        queued_turn = self.state.pending_external_user_turn
+        if queued_turn is not None and entry_phase.is_terminal():
             self.state.resume_to_idle()
             entry_phase = SessionPhase.IDLE
         if entry_phase is SessionPhase.IDLE:
@@ -319,8 +341,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         read_final_answer = entry_phase is SessionPhase.DONE or (
             entry_phase is SessionPhase.STOPPED and self.state.terminal_reason == _FILTERED_OUTPUT_REASON
         )
-        if not read_final_answer:
-            self._session_terminal_traced = False
+        self._session_terminal_traced = read_final_answer
         if entry_phase is SessionPhase.AWAITING_EVENTS:
             self._turn_start_message_index = self.state.active_turn_start_message_index
         elif read_final_answer:
@@ -328,8 +349,11 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             if self._turn_start_message_index is None and entry_phase is SessionPhase.DONE:
                 self._turn_start_message_index = 0
         else:
-            self._turn_start_message_index = len(self.state.messages)
-            self.state.start_active_turn(self._turn_start_message_index)
+            turn_start = self.state.active_turn_start_message_index
+            if entry_phase is not SessionPhase.IDLE or queued_turn is not None or turn_start is None:
+                turn_start = len(self.state.messages)
+            self._turn_start_message_index = turn_start
+            self.state.start_active_turn(turn_start)
 
         if entry_phase is SessionPhase.AWAITING_EVENTS:
             self._resume_from_awaiting()
@@ -342,6 +366,10 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
 
     def _last_turn_answer(self) -> str:
         return _last_assistant_answer(self.state.messages, self._turn_start_message_index)
+
+    def _remember_completed_turn_output(self, answer: str) -> None:
+        if answer:
+            self._completed_turn_output = (time.monotonic(), answer)
 
     def is_terminal_phase(self) -> bool:
         """Whether the session has finished its turn (done/failed/limits)."""
@@ -388,6 +416,12 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         """
         return self.is_terminal_phase() or self.state.phase is SessionPhase.AWAITING_EVENTS
 
+    def _claim_followup_turn(self) -> None:
+        self.state.consume_queued_external_user_turn()
+        self._turn_start_message_index = len(self.state.messages)
+        self.state.start_active_turn(self._turn_start_message_index)
+        self._empty_stop_retried = False
+
     def _resume_from_awaiting(self) -> None:
         """Drain a complete pending table back into the message history as one
         contiguous tool-result block, then finish its suspended step through
@@ -397,16 +431,13 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         table = self.state.pending_events
         if not table.is_complete():
             return
+        if not table.is_empty() and self.state.pending_step_latency is None:
+            self.state.pending_step_latency = 0.0
         for message in table.ordered_results():
             self.state.append_message(message)
         table.clear()
-        queued_turn = self.state.pending_external_user_turn
-        if queued_turn is not None:
-            self.state.consume_queued_external_user_turn()
-            self._turn_start_message_index = len(self.state.messages)
-            self.state.start_active_turn(self._turn_start_message_index)
-            self._empty_stop_retried = False
-            self.state.submitted_summary = None
+        if self.state.pending_external_user_turn is not None and self.state.submitted_summary is None:
+            self._claim_followup_turn()
         self.state.transition_to(SessionPhase.AUTOSAVING)
 
     async def advance(self, cancel_event: asyncio.Event | None = None) -> None:
@@ -454,7 +485,9 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             and self.max_budget_tokens is not None
             and effective_reserve > self.max_budget_tokens
         ):
-            raise ValueError("commit_reserve cannot exceed max_budget_tokens")
+            missing = effective_reserve - self.max_budget_tokens
+            if not self._claim_request_budget(missing, missing):
+                raise ValueError("commit_reserve cannot exceed max_budget_tokens")
 
         self._enforcement_strength = enforcement_strength
         if commit_reserve is not None:
@@ -479,8 +512,11 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         is absent, retain the current tools and apply the nudge and turn limit.
         """
         self.state.wind_down_done = True
-        self.state.wind_down_attempts += 1
         self.state.wind_down_token_mark = self.state.used_tokens
+        self._restrict_to_submit_tool()
+        self.state.append_message({"role": "system", "content": _WIND_DOWN_NUDGE})
+
+    def _restrict_to_submit_tool(self) -> None:
         finder = getattr(self.agent, "find_tool", None)
         submit = finder(self._submit_tool_name) if callable(finder) else None
         if submit is not None:
@@ -489,7 +525,6 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             # for the retry turn too; ``_complete`` degrades it once to "auto" on a
             # 400, after which the retry's text instruction is the guarantee.
             self.agent.tool_choice = _submit_tool_choice(self._submit_tool_name)
-        self.state.append_message({"role": "system", "content": _WIND_DOWN_NUDGE})
 
     def _trace_brake_trip(
         self,
@@ -543,7 +578,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         await self.event_publisher.emit(self.event_factory.error(reason))
         self.state.transition_to(SessionPhase.STOPPED, reason=reason)
 
-    async def _apply_enforcement_gate(self) -> bool:
+    async def _apply_enforcement_gate(self, *, step_limit_reached: bool) -> bool:
         """Choose the next phase when an enforcement brake fires.
 
         With enforcement enabled and pending results consumed, budget reserve,
@@ -555,8 +590,10 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             return False
         if self.state.wind_down_done:
             if self.state.wind_down_attempts < 2:
+                self._restrict_to_submit_tool()
+                if self.state.wind_down_attempts:
+                    self.state.append_message({"role": "system", "content": _WIND_DOWN_RETRY})
                 self.state.wind_down_attempts += 1
-                self.state.append_message({"role": "system", "content": _WIND_DOWN_RETRY})
                 self.state.transition_to(SessionPhase.CALLING_LLM)
                 return True
             await self._stop_precheck("wind-down complete: forced commit within reserve")
@@ -577,6 +614,19 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             await self._decide_run_budget(reason="wind_down")
             budget_spent = (self.max_budget_tokens is not None
                             and self.state.used_tokens >= self.max_budget_tokens - self._commit_reserve)
+            if (
+                budget_spent
+                and not step_limit_reached
+                and not self.state.budget_reserve_consumed
+                and self.state.pending_events.is_empty()
+                and self.max_budget_tokens is not None
+            ):
+                missing = self.state.used_tokens + self._commit_reserve + 1 - self.max_budget_tokens
+                if self._claim_request_budget(missing, missing):
+                    self._preserve_submit_reserve = True
+                    return False
+        if self._preserve_submit_reserve and step_limit_reached:
+            budget_spent = True
         brake = budget_spent or watchdog_tripped or low_yield_tripped
         if not brake or not self.state.pending_events.is_empty():
             return False
@@ -586,6 +636,14 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             )
             return True
 
+        await self._begin_wind_down(budget_spent, watchdog_tripped, low_yield_tripped)
+        self.state.transition_to(SessionPhase.CALLING_LLM)
+        return True
+
+    async def _begin_wind_down(
+        self, budget_spent: bool, watchdog_tripped: bool, low_yield_tripped: bool, *,
+        defer_first_attempt: bool = False,
+    ) -> None:
         self._trace_brake_trip(budget_spent, watchdog_tripped, low_yield_tripped)
         if budget_spent:
             self.state.budget_reserve_consumed = True
@@ -600,8 +658,16 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
                 )
             )
         self._enter_wind_down()
-        self.state.transition_to(SessionPhase.CALLING_LLM)
-        return True
+        if not defer_first_attempt:
+            self.state.wind_down_attempts += 1
+
+    def _can_use_preserved_submit_budget(self) -> bool:
+        return (
+            self._preserve_submit_reserve
+            and not self.state.wind_down_done
+            and not self.state.budget_reserve_consumed
+            and self.state.pending_events.is_empty()
+        )
 
     def _ensure_tool_environment_active(self) -> None:
         if getattr(self.tool_execution, "environment_revoked", False):
@@ -638,9 +704,11 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             self.max_budget_tokens is not None
             and self.state.used_tokens >= self.max_budget_tokens
         ):
-            reason = f"budget exceeded: {self.state.used_tokens} tokens used"
-            await self._stop_precheck(reason)
-            return
+            recovery = self._budget_recovery_authority()
+            if self.state.used_tokens > self.max_budget_tokens or recovery is None or recovery.available() <= 0:
+                reason = f"{_BUDGET_EXCEEDED_PREFIX} {self.state.used_tokens} tokens used"
+                await self._stop_precheck(reason)
+                return
 
         # Stop at the aggregate team ceiling even if this session has allowance left,
         # since an overshooting generation can consume the shared pool.
@@ -649,10 +717,13 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             await self._stop_precheck(reason)
             return
 
-        if await self._apply_enforcement_gate():
+        # A restored provider attempt already occupies its logical step.
+        preceding_steps = self.state.step_count - int(self.state.llm_step_started)
+        step_limit_reached = self.max_steps is not None and preceding_steps >= self.max_steps
+        if await self._apply_enforcement_gate(step_limit_reached=step_limit_reached):
             return
 
-        if self.max_steps is not None and self.state.step_count >= self.max_steps:
+        if step_limit_reached:
             reason = f"step limit reached: {self.state.step_count} steps"
             await self._stop_precheck(reason)
             return
@@ -665,13 +736,19 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         If ``call_llm`` still overflows after forced compaction and one retry,
         catch ``_ContextOverflowStop`` and stop with CONTEXT_OVERFLOW.
         """
-        self._llm_step_started = False
         self._ensure_tool_environment_active()
         start = time.monotonic()
 
         tools = self.build_tool_schemas()
         try:
-            response = await self.call_llm(tools)
+            try:
+                response = await self.call_llm(tools)
+            except _TokenBudgetStop:
+                if not self._can_use_preserved_submit_budget():
+                    raise
+                self._raise_if_run_cancelled()
+                await self._begin_wind_down(budget_spent=True, watchdog_tripped=False, low_yield_tripped=False)
+                response = await self.call_llm(self.build_tool_schemas())
         except _RunCancelled:
             await self._stop_for_run_cancellation()
             return
@@ -689,7 +766,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
                 if exc.minimum_output_tokens > 1 else "leaving no output headroom"
             )
             reason = (
-                "budget exhausted before model call: conservative input reservation "
+                f"{_REQUEST_BUDGET_REFUSAL_PREFIX} conservative input reservation "
                 f"requires {exc.reserved_input_tokens} of {exc.remaining_budget} "
                 f"remaining tokens, {output_shortfall}"
             )
@@ -701,6 +778,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         except _TeamBudgetStop:
             await self._stop_precheck("team budget exceeded: aggregate spend reached the global cap")
             return
+        self.state.llm_step_started = False
         latency = time.monotonic() - start
         input_tokens, _total_tokens = _normalize_completion_usage(response.usage)
         self._run_final_prompt = None
@@ -714,9 +792,8 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             self.max_budget_tokens is not None
             and self.state.used_tokens > self.max_budget_tokens
         ):
-            if isinstance(response.content, str) and response.content.strip():
-                self.state.append_message({"role": "assistant", "content": response.content})
-                await self.event_publisher.emit(self.event_factory.text_delta(response.content))
+            if (content := self._append_visible_assistant_text(response)) is not None:
+                await self.event_publisher.emit(self.event_factory.text_delta(content))
             reason = (
                 "budget exceeded after model call: "
                 f"{self.state.used_tokens} tokens used"
@@ -734,9 +811,8 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         # Accept a new tool batch only while the turn is still active. Keep the
         # billed response in the trace and its usable text in the transcript.
         if response.tool_calls and self._run_cancellation_requested():
-            if isinstance(response.content, str) and response.content.strip():
-                self.state.append_message({"role": "assistant", "content": response.content})
-                await self.event_publisher.emit(self.event_factory.text_delta(response.content))
+            if (content := self._append_visible_assistant_text(response)) is not None:
+                await self.event_publisher.emit(self.event_factory.text_delta(content))
             await self.finish_step(latency)
             await self._stop_for_run_cancellation()
             return
@@ -761,9 +837,9 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             isinstance(response.content, str)
             and bool(response.content.strip())
         )
+        reply_start = len(self.state.messages) - int(has_content)
         if response.finish_reason == "content_filter":
             # Settle the filtered reply before observers can suspend the turn.
-            reply_start = len(self.state.messages) - int(has_content)
             self.state.append_message({
                 "role": "system", "content": "[Output filtered by the provider. Session stopped.]",
             })
@@ -778,26 +854,55 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             await self.finish_step(pending.latency)
             return
 
-        if has_content:
-            await self.event_publisher.emit(self.event_factory.text_delta(response.content))
-
-        if response.finish_reason in _INCOMPLETE_RESPONSE_REASONS:
-            reason = "output truncated: provider reached its generation limit"
+        truncated = response.finish_reason in _INCOMPLETE_RESPONSE_REASONS
+        use_submit_reserve = (
+            response.finish_reason in _OUTPUT_LIMIT_REASONS and self._can_use_preserved_submit_budget()
+        )
+        if truncated and not use_submit_reserve:
+            # Observers can export a snapshot as soon as they see the partial text.
             self.state.append_message({
                 "role": "system",
                 "content": "[Output truncated by the provider. Partial response preserved; session stopped.]",
             })
-            await self.event_publisher.emit(self.event_factory.error(reason))
             self.clear_pending_step()
-            self.state.transition_to(SessionPhase.STOPPED, reason=reason)
+            self.state.transition_to(SessionPhase.STOPPED, reason=_TRUNCATED_OUTPUT_REASON)
+            if has_content and not getattr(response, "content_from_reasoning", False):
+                # Team failure delivery reads this reply while the public turn keeps its answer lookup.
+                self.state.start_active_turn(reply_start)
+                self.state.clear_active_turn(retain_answer=True)
+                self._remember_completed_turn_output(response.content)
+
+        normal_stop = response.finish_reason in (None, "stop", "end_turn")
+        requires_tool = bool(self._pending_tool_allowlist) and normal_stop
+        completed_answer = has_content and not (truncated or response.tool_calls or requires_tool)
+        if completed_answer:
+            self._complete_answer(response.content)
+        commentary = getattr(response, "commentary", None)
+        if not truncated and isinstance(commentary, str) and commentary.strip():
+            await self.event_publisher.emit(self.event_factory.text_delta(commentary))
+        if has_content:
+            await self.event_publisher.emit(self.event_factory.text_delta(response.content))
+        if completed_answer:
             await self.finish_step(pending.latency)
+            return
+
+        if truncated:
+            if use_submit_reserve:
+                await self._begin_wind_down(
+                    budget_spent=True, watchdog_tripped=False, low_yield_tripped=False,
+                    defer_first_attempt=True,
+                )
+                self.state.transition_to(SessionPhase.AUTOSAVING)
+            else:
+                await self.event_publisher.emit(self.event_factory.error(_TRUNCATED_OUTPUT_REASON))
+                await self.finish_step(pending.latency)
             return
 
         if response.tool_calls:
             self.state.transition_to(SessionPhase.EXECUTING_TOOLS)
             return
 
-        if self._pending_tool_allowlist and response.finish_reason in (None, "stop", "end_turn"):
+        if requires_tool:
             if not self._required_tool_retried:
                 self._required_tool_retried = True
                 if self.tracer:
@@ -825,7 +930,7 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
         # Both Chat stop and native end_turn use this route through AUTOSAVING.
         # Budget and step limits still bound the retry.
         empty_stop = not has_content and not response.tool_calls
-        if empty_stop and response.finish_reason in (None, "stop", "end_turn") and not self._empty_stop_retried:
+        if empty_stop and normal_stop and not self._empty_stop_retried:
             self._empty_stop_retried = True
             if self.tracer:
                 self.tracer.log_step(
@@ -847,8 +952,12 @@ class SessionRunUseCase(_SessionRunControlMixin, _SessionRunCompletionMixin):
             self.state.transition_to(SessionPhase.AUTOSAVING)
             return
 
-        # Finalize the turn before step_end triggers autosave.
+        self._complete_answer(None)
+        await self.finish_step(pending.latency)
+
+    def _complete_answer(self, answer: str | None) -> None:
         self.clear_pending_step()
         self.state.transition_to(SessionPhase.DONE, reason="completed")
         self.state.clear_active_turn()
-        await self.finish_step(pending.latency)
+        if answer:
+            self._remember_completed_turn_output(answer)

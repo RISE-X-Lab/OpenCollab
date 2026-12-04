@@ -19,7 +19,7 @@ def estimate_tokens(text: str) -> int:
     mixed scripts.
     """
     n_chars = len(text)
-    wide = min(n_chars, len(text.encode("utf-8")) - n_chars)
+    wide = min(n_chars, len(text.encode("utf-8", "backslashreplace")) - n_chars)
     return max(1, (n_chars - wide) // 3 + wide)
 
 _REQUEST_MESSAGE_FIELDS = frozenset({

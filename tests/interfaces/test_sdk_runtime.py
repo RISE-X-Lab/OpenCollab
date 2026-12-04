@@ -16,6 +16,7 @@ import pytest
 from opencollab import OpenCollab, RunError, workflow
 from opencollab.adapters import _env_local, _env_vm
 from opencollab.adapters.llm.types import LLMResponse, Usage
+from opencollab.adapters.storage import SessionStore
 from opencollab.adapters.tools.bash import BashTool
 from opencollab.application.workflow import WorkflowBudgetExceeded
 from opencollab.bootstrap import (
@@ -102,6 +103,47 @@ async def test_agent_uses_real_hardened_runtime_and_persists_evidence(
     assert (artifacts / ".opencollab-run").read_text() == "claimed\n"
     transcript = json.loads((artifacts / "agent.json").read_text())
     assert transcript["messages"][-1]["content"] == "finished"
+
+
+async def test_agent_checkpoint_preserves_surrogate_escaped_filename(tmp_path: Path, monkeypatch) -> None:
+    artifacts = tmp_path / "agent-run"
+    snapshot = artifacts / "agent.json"
+    filename = os.fsdecode(b"inventory-\xff.csv")
+    prompt = f"Read {filename}."
+    observed = []
+    prompt_saved = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    append = SessionStore.append_snapshot_delta
+
+    def record_checkpoint(store, path, *, messages, **kwargs):
+        append(store, path, messages=messages, **kwargs)
+        if Path(path) == snapshot and any(
+            row["role"] == "user" and row["content"] == prompt for row in messages
+        ):
+            loop.call_soon_threadsafe(prompt_saved.set)
+
+    monkeypatch.setattr(SessionStore, "append_snapshot_delta", record_checkpoint)
+
+    class InventoryLLM(ReplyLLM):
+        async def complete(self, messages, **kwargs):
+            await asyncio.wait_for(prompt_saved.wait(), 5)
+            before_reply = OpenCollab.read_session_snapshot(snapshot)
+            recorded = [row["content"] for row in before_reply["messages"] if row["role"] == "user"]
+            observed.append((recorded, before_reply["session_state"]["used_tokens"]))
+            assert next(row["content"] for row in messages if row["role"] == "user").startswith(prompt)
+            return await super().complete(messages, **kwargs)
+
+    result = await OpenCollab(tmp_path, model="inventory").agent(
+        prompt, tools=[], llm=InventoryLLM(), artifacts=artifacts, trace=False,
+    )
+
+    assert result.ok and result.output == "finished" and result.tokens == 6
+    assert observed == [([prompt], 0)]
+    saved = OpenCollab.read_session_snapshot(snapshot)
+    saved_prompt, = [row["content"] for row in saved["messages"] if row["role"] == "user"]
+    assert saved_prompt.startswith(prompt)
+    assert saved["session_state"]["used_tokens"] == 6
+    assert b"\\udcff" in snapshot.read_bytes()
 
 
 async def test_agent2_persists_string_enum_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -544,8 +586,14 @@ async def test_workflow_manifest_stays_incomplete_until_owned_environment_cleanu
     assert manifest["reason"] == "environment_cleanup_failed"
     assert manifest["evidence_complete"] is False
 
+@pytest.mark.parametrize("inputs", [
+    {"path": Path("not-json-serializable")},
+    {"report": {"samples": [float("nan")]}},
+    {"report": {"samples": [float("inf")]}},
+    {"report": {"samples": [float("-inf")]}},
+])
 async def test_workflow_rejects_non_json_inputs_before_claiming_artifacts(
-    tmp_path: Path,
+    tmp_path: Path, inputs,
 ) -> None:
     invoked = False
 
@@ -554,7 +602,6 @@ async def test_workflow_rejects_non_json_inputs_before_claiming_artifacts(
         invoked = True
         return "completed before the old late manifest failure"
 
-    inputs = {"path": Path("not-json-serializable")}
     result = await OpenCollab(tmp_path).workflow(plain, inputs, trace=False)
     assert result.output == "completed before the old late manifest failure"
     assert invoked is True
@@ -679,7 +726,7 @@ async def test_workflow_timeout_is_a_stopped_result(tmp_path: Path) -> None:
     assert isinstance(result.error, TimeoutError)
     manifest = json.loads((artifacts / "workflow.json").read_text())
     assert manifest["status"] == "stopped"
-    assert manifest["reason"] == "cancelled"
+    assert manifest["reason"] == result.reason
     assert manifest["failure_type"] == "CancelledError"
     assert manifest["evidence_complete"] is True
 

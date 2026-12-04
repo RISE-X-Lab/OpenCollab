@@ -102,23 +102,14 @@ def _shared_public_records(
         for record in dual._candidate_records(candidate_b)
         if all(dual._record_key(record))
     }
+    identity_fields = {"target", "runner", "command"}
     return [
         {
             "target": key[0],
             "runner": key[1],
             "command": key[2],
-            "A": {
-                "exit_code": records_a[key].get("exit_code"),
-                "verified": records_a[key].get("verified") is True,
-                **{field: records_a[key][field] for field in ("applicability", "post_test_edits", "post_test_commands")
-                   if field in records_a[key]},
-            },
-            "B": {
-                "exit_code": records_b[key].get("exit_code"),
-                "verified": records_b[key].get("verified") is True,
-                **{field: records_b[key][field] for field in ("applicability", "post_test_edits", "post_test_commands")
-                   if field in records_b[key]},
-            },
+            "A": {field: value for field, value in records_a[key].items() if field not in identity_fields},
+            "B": {field: value for field, value in records_b[key].items() if field not in identity_fields},
         }
         for key in sorted(records_a.keys() & records_b.keys())
     ]
@@ -164,7 +155,7 @@ def _path_atom(char: str) -> bool:
     return char.isalnum() or char in "._-"
 
 
-def _bounded_path_mention(anchor: str, needle: str, *, slash_can_precede: bool) -> bool:
+def _bounded_path_mention(anchor: str, needle: str) -> bool:
     """True when ``needle`` occurs as its own path token, not as a suffix of a longer name."""
     if not needle:
         return False
@@ -176,7 +167,7 @@ def _bounded_path_mention(anchor: str, needle: str, *, slash_can_precede: bool) 
         end = index + len(needle)
         before = anchor[index - 1] if index else ""
         after = anchor[end] if end < len(anchor) else ""
-        before_ok = not before or (not _path_atom(before) and (slash_can_precede or before != "/"))
+        before_ok = not before or (not _path_atom(before) and before != "/")
         if after == ".":
             # A sentence-final dot is a boundary. ".bak" still extends the name.
             rest = anchor[end + 1] if end + 1 < len(anchor) else ""
@@ -195,12 +186,12 @@ def _evidence_mentions_changed_path(
     anchors = [str(item).replace("\\", "/") for item in evidence if str(item)]
     for path in paths:
         normalized = str(path).replace("\\", "/")
-        name = PurePosixPath(normalized).name
-        if any(
-            _bounded_path_mention(anchor, normalized, slash_can_precede=False)
-            or _bounded_path_mention(anchor, name, slash_can_precede=True)
-            for anchor in anchors
-        ):
+        if not normalized:
+            continue
+        spellings = {
+            normalized, PurePosixPath(normalized).name, f"./{normalized}", f"a/{normalized}", f"b/{normalized}",
+        }
+        if any(_bounded_path_mention(anchor, spelling) for anchor in anchors for spelling in spellings):
             return True
     return False
 
@@ -255,14 +246,23 @@ def _judge_issue(
 def _validated_judge_winner(result: Any, paths: dict[str, list[str]]) -> str | None:
     return result["winner"] if _judge_issue(result, paths) is None else None
 
-def _fallback_winner(*results: Any) -> str:
-    """Prefer B without overriding an already reported explicit B regression."""
-    for result in results:
+def _fallback_decision(paths: dict[str, list[str]], *results: Any) -> tuple[str, Any]:
+    """Retain the latest decision that supports an explicit B regression."""
+    for result in reversed(results):
         requirements = result.get("requirements") if isinstance(result, dict) else None
         if not isinstance(requirements, list):
             continue
         for item in requirements:
-            if (isinstance(item, dict) and item.get("a_coverage") == "covered"
-                    and item.get("b_coverage") == "not_covered"):
-                return "A"
-    return "B"
+            if not (
+                isinstance(item, dict) and item.get("a_coverage") == "covered"
+                and item.get("b_coverage") == "not_covered"
+                and isinstance(item.get("requirement"), str) and item["requirement"].strip()
+            ):
+                continue
+            evidence = item.get("a_evidence")
+            if (
+                isinstance(evidence, list) and all(isinstance(entry, str) for entry in evidence)
+                and _evidence_mentions_changed_path(evidence, paths["A"])
+            ):
+                return "A", result
+    return "B", results[-1] if results else None

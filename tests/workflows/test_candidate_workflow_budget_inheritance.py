@@ -16,7 +16,7 @@ from opencollab.adapters.llm.types import LLMResponse, Usage
 from opencollab.application.workflow import WorkflowBudgetExceeded, WorkflowContext
 from opencollab.bootstrap._workflow_runtime_session import WorkflowSessionFactory
 from tests.support.provider_sdk_http import completion_http_response, install_sdk_transport
-from tests.support.workflow_context_test_support import FakeFactory, FakeSession
+from tests.support.workflow_context_test_support import FakeFactory, FakeSession, _DeferredTokenSession
 
 
 @pytest.fixture
@@ -42,6 +42,128 @@ def _context(repository, factory, total):
         max_concurrency=2,
         candidate_workspace=EnvCandidateWorkspace(LocalEnvironment(str(repository))),
     )
+
+@pytest.mark.parametrize(("method", "slots", "first_spend"), [
+    ("agent", 1, 15),
+    ("agent", 2, 15),
+    ("agent", 1, 100),
+    ("agent_run", 1, 15),
+    ("candidate_agent", 1, 15),
+    ("candidate_workflow", 1, 15),
+    ("draft_findings", 2, 15),
+])
+async def test_full_reservation_waits_for_actual_budget_spend(repository, method, slots, first_spend):
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def mark_ready():
+        ready.set()
+        await release.wait()
+
+    first = _DeferredTokenSession(tokens=first_spend, on_enter=mark_ready)
+    first.reply = "prepared"
+    factory = FakeFactory([
+        first,
+        FakeSession(reply="reviewed", tokens=7),
+    ])
+    ctx = WorkflowContext(
+        factory, budget_total=100, max_concurrency=slots,
+        candidate_workspace=EnvCandidateWorkspace(LocalEnvironment(str(repository))),
+    )
+
+    async def review():
+        if method == "candidate_workflow":
+            async def child_review(child, _args):
+                return await child.agent("review")
+
+            return (await ctx.candidate_workflow(child_review, {}, label="review", budget=100)).output
+        if method in {"agent_run", "candidate_agent"}:
+            return (await getattr(ctx, method)("review", label="review", budget=100)).output
+        if method == "draft_findings":
+            return await ctx.draft_findings("review", budget=100)
+        return await ctx.agent("review", budget=100)
+
+    tasks = [asyncio.create_task(ctx.agent("prepare", budget=100))]
+    try:
+        await asyncio.wait_for(ready.wait(), 10)
+        reviewer = asyncio.create_task(review())
+        tasks.append(reviewer)
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not reviewer.done()
+        assert ctx.tokens_spent() == 0 and ctx.tokens_remaining() == 0
+        assert len(factory.builds) == 1
+        first.land_spend()
+        release.set()
+        prepared, reviewed = await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True), 10,
+        )
+        assert prepared == "prepared"
+        if first_spend == 100:
+            assert isinstance(reviewed, WorkflowBudgetExceeded)
+            assert "spent 100 of 100" in str(reviewed)
+            assert len(factory.builds) == 1
+        else:
+            assert reviewed == (None if method == "draft_findings" else "reviewed")
+            assert [build["budget"] for build in factory.builds] == [100, 85]
+            assert ctx.tokens_remaining() == 78
+        assert not ctx._budget_escape_state.used
+        assert ctx._semaphore._value == slots
+        assert not ctx.budget._leases
+    finally:
+        release.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await ctx.wait_for_pending_cleanup()
+
+async def test_cancelled_call_waiting_for_reserved_budget_keeps_capacity(repository):
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_session():
+        ready.set()
+        await release.wait()
+
+    first = _DeferredTokenSession(tokens=15, on_enter=hold_session)
+    factory = FakeFactory([first, FakeSession(reply="reviewed", tokens=7)])
+    ctx = _context(repository, factory, 100)
+    preparer = asyncio.create_task(ctx.agent("prepare", budget=100))
+    reviewer = None
+    try:
+        await asyncio.wait_for(ready.wait(), 10)
+        reviewer = asyncio.create_task(ctx.agent("cancelled review", budget=100))
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not reviewer.done()
+        reviewer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reviewer
+        first.land_spend()
+    finally:
+        release.set()
+        if reviewer is not None:
+            if not reviewer.done():
+                reviewer.cancel()
+            await asyncio.gather(reviewer, return_exceptions=True)
+        await asyncio.wait_for(preparer, 10)
+
+    assert await ctx.agent("new review", budget=100) == "reviewed"
+    assert [build["budget"] for build in factory.builds] == [100, 85]
+    assert ctx.tokens_remaining() == 78
+
+async def test_candidate_callback_cannot_wait_for_its_own_reservation(repository):
+    parent = _context(repository, FakeFactory([FakeSession(tokens=15)]), 100)
+
+    async def nested(child, _args):
+        with pytest.raises(WorkflowBudgetExceeded):
+            await asyncio.create_task(parent.agent("needs parent budget", budget=100))
+        return await child.agent("uses the candidate allowance")
+
+    candidate = await asyncio.wait_for(
+        parent.candidate_workflow(nested, {}, label="candidate", budget=100), 10,
+    )
+    assert candidate.output == "done"
+    assert parent.tokens_remaining() == 85
 
 @pytest.mark.parametrize(
     "total,spent,requested,approved",

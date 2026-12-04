@@ -14,15 +14,31 @@ See FromIO, arXiv 2605.15334, Section 4.6.
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import importlib
 import json
+import os
 import shutil
+import stat
+import subprocess
+import tokenize
 import uuid
+from collections.abc import AsyncIterator, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import mkdtemp, mkstemp
 from typing import Any, Awaitable, Callable, Sequence
 
+from filelock import AsyncFileLock
+
+from opencollab._git_config import _evaluation_git_environment, _evaluation_git_refresh, project_git_configurations
+from opencollab._path_spelling import _directory_entry, _path_alias_key
+from opencollab.application.async_timeout import await_owned_operation
+from opencollab.application.exception_notes import add_exception_note
+from opencollab.application.tool_execution import _TOOL_ERROR_PREFIXES, _WRITE_TOOLS, _bash_likely_mutates
 from opencollab.workflows import workflow
 
 from ._coverage import describe
@@ -36,6 +52,7 @@ from ._verification import (
     memorised_inputs,
     outputs_match,
     stage_score,
+    validate_evaluation_results,
 )
 
 # Defaults of the paper's run_active_dio_agent.py.
@@ -56,6 +73,7 @@ COMPLEXITY_PATIENCE = 3
 # Below this many remaining budget tokens another coder round cannot do useful work.
 MIN_TOKENS_FOR_ANOTHER_ROUND = 30_000
 CANDIDATES_DIR = ".oc_candidates"
+_OUTPUT_LOCK_ROOT = Path("/tmp") / f"opencollab-reconstruct-output-locks-{os.getuid()}"
 
 INPUTS_SCHEMA = {
     "type": "object",
@@ -122,12 +140,18 @@ class ReconstructionTask:
     ``oracle`` returns the hidden program's output for an input (raise for an
     invalid input). ``evaluate`` runs a candidate file on inputs and returns
     one ``{"ok": True, "output": ...}`` or ``{"ok": False, "error": ...}``
-    per input; it should execute the candidate where the agent's own code
-    runs, never in the harness process. ``tools`` are handed to every coding
-    session. ``random_inputs(k, exclude)`` draws fresh inputs from a source
+    per input. The evaluator receives a temporary copy in a staged workspace
+    with links to the candidate's sibling files and packages.
+    Set ``stage_workspace=False`` when the evaluator prepares its own workspace.
+    In that mode it receives a detached copy with the candidate filename and mode.
+    Execute the copy in the agent's environment, never in the harness process.
+    Set ``relocate_absolute_file_links=True`` when a native evaluator edits a
+    staged file that the candidate reads through an absolute link.
+    ``tools`` are handed to every coding session.
+    ``random_inputs(k, exclude)`` draws fresh inputs from a source
     independent of the agent (the benchmark's generator); it is required
-    when ``random_share`` is positive. ``on_example`` is told about every
-    observed example and its source (``agent`` or ``random``). ``kind``,
+    when ``random_share`` is positive. ``on_example`` receives detached input
+    and output values for every observed example and its source. ``kind``,
     ``lo``, ``hi`` and ``is_float`` describe the input for the coverage gate
     and the domain check (kinds: list, two_lists, int, pair, string, points).
     """
@@ -147,6 +171,8 @@ class ReconstructionTask:
     lo: float | None = None
     hi: float | None = None
     is_float: bool = False
+    stage_workspace: bool = True
+    relocate_absolute_file_links: bool = False
 
 
 _REGISTRY: dict[str, ReconstructionTask] = {}
@@ -219,6 +245,787 @@ def _input_key(value: Any) -> str:
         return repr(value)
 
 
+def _remove_candidate_file(path: Path, kind: str, error: BaseException | None = None) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as cleanup_error:
+        if error is None:
+            raise
+        add_exception_note(error, f"candidate {kind} cleanup failed for {path.name} ({cleanup_error})")
+
+
+def _remove_evaluation_directory(path: Path, error: BaseException | None) -> bool:
+    try:
+        try:
+            shutil.rmtree(path)
+        except PermissionError:
+            # Evaluators can leave read-only directories in the private stage.
+            # Directory descriptors keep permissions on linked dependencies intact.
+            for _, _, _, descriptor in os.fwalk(path, follow_symlinks=False):
+                info = os.fstat(descriptor)
+                mode = stat.S_IMODE(info.st_mode)
+                if info.st_uid == os.getuid() and mode & stat.S_IRWXU != stat.S_IRWXU:
+                    os.fchmod(descriptor, mode | stat.S_IRWXU)
+            shutil.rmtree(path)
+    except OSError as cleanup_error:
+        if error is None:
+            raise
+        add_exception_note(error, f"candidate evaluation directory cleanup failed for {path.name} ({cleanup_error})")
+        return False
+    return True
+
+
+def _archive_candidate(program: Path, candidates_dir: Path, iteration: int) -> Path:
+    stem = f"iter_{iteration:03d}"
+    path = candidates_dir / f"{stem}.py"
+    suffix = 2
+    while True:
+        try:
+            destination = path.open("xb")
+        except FileExistsError:
+            path = candidates_dir / f"{stem}_{suffix}.py"
+            suffix += 1
+            continue
+        try:
+            with destination, program.open("rb") as source:
+                shutil.copyfileobj(source, destination)
+            shutil.copymode(program, path)
+        except BaseException as error:
+            _remove_candidate_file(path, "archive", error)
+            raise
+        return path
+
+
+def _read_candidate_source(path: Path) -> str:
+    try:
+        with tokenize.open(path) as source:
+            return source.read()
+    except (LookupError, SyntaxError, UnicodeError):
+        # The evaluator supplies decoding errors as candidate feedback.
+        return ""
+
+
+def _read_candidate_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _coding_write_call(function: dict[str, Any]) -> bool:
+    name = function.get("name")
+    if name in _WRITE_TOOLS:
+        return True
+    if name != "bash":
+        return False
+    try:
+        arguments = json.loads(function.get("arguments") or "{}")
+    except (TypeError, ValueError):
+        return True
+    return isinstance(arguments, dict) and _bash_likely_mutates(arguments)
+
+
+def _coder_handed_off_existing_candidate(session: Any, reply: Any) -> bool:
+    state = getattr(session, "state", None)
+    if getattr(getattr(state, "turn", None), "has_landed_write", False):
+        return True
+    if reply is None or getattr(getattr(state, "phase", None), "value", None) in {"stopped", "error"}:
+        return False
+    messages = getattr(session, "messages", ())
+    write_calls = {
+        call.get("id"): call["function"]["name"] for message in messages if message.get("role") == "assistant"
+        for call in message.get("tool_calls") or ()
+        if _coding_write_call(call.get("function", {}))
+    }
+    for message in reversed(messages):
+        name = write_calls.get(message.get("tool_call_id"))
+        content = message.get("content")
+        if message.get("role") != "tool" or name is None or not isinstance(content, str):
+            continue
+        if content.startswith(_TOOL_ERROR_PREFIXES):
+            return False
+        first_line = content.partition("\n")[0]
+        if name == "bash" and first_line.startswith("Exit code: "):
+            return first_line == "Exit code: 0"
+        return True
+    return True
+
+
+def _project_git_objects(source: Path, destination: Path) -> None:
+    info = destination / "info"
+    info.mkdir(parents=True)
+    (destination / "pack").mkdir()
+    (destination / ".source").symlink_to(source.resolve(), target_is_directory=True)
+    alternates: list[bytes] = []
+    if (source / "info" / "alternates").is_file():
+        try:
+            report = subprocess.check_output(
+                ["git", "--no-optional-locks", "--git-dir", str(source.parent), "count-objects", "-v"],
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            report = b""
+        prefix = b"alternate: "
+        alternates = [line[len(prefix):] for line in report.split(b"\n") if line.startswith(prefix)]
+    # Register the original dependencies before the source adds another nesting level.
+    (info / "alternates").write_bytes(b"\n".join([*alternates, b".source", b""]))
+
+
+def _project_worktree_info(source: Path, destination: Path) -> None:
+    destination.mkdir()
+    patterns = source / "sparse-checkout"
+    if patterns.is_file():
+        shutil.copy2(patterns, destination / patterns.name)
+    for entry in source.iterdir():
+        if entry.name in {"sparse-checkout", "sparse-checkout.lock"}:
+            continue
+        (destination / entry.name).symlink_to(
+            os.path.relpath(entry, destination), target_is_directory=entry.is_dir(),
+        )
+
+
+def _project_git_entries(gitdir: Path, staged: Path, projected: Path, *, active_worktree: bool) -> None:
+    private_files = {
+        "config", "config.worktree", "index", "packed-refs", "shallow",
+        "HEAD", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "REBASE_HEAD", "REVERT_HEAD",
+        "CHERRY_PICK_HEAD", "BISECT_HEAD", "AUTO_MERGE",
+    }
+    private_directories = {"refs", "logs", "reftable"}
+    for entry in gitdir.iterdir():
+        target = projected / entry.name
+        if entry.name == "commondir" or (entry.suffix == ".lock" and entry.stem in private_files):
+            continue
+        # A split index still needs its shared base after the source expires it.
+        if entry.name in private_files or (
+            entry.name.startswith("sharedindex.") and entry.suffix != ".lock" and entry.is_file()
+        ):
+            shutil.copy2(entry, target, follow_symlinks=entry.name != "HEAD")
+        elif entry.name in private_directories and entry.is_dir():
+            shutil.copytree(entry, target, ignore=shutil.ignore_patterns("*.lock"))
+        elif active_worktree and entry.name == "info" and entry.is_dir():
+            _project_worktree_info(entry, target)
+        elif entry.name == "objects" and entry.is_dir():
+            _project_git_objects(entry, target)
+        elif entry.name == "gitdir":
+            target.write_bytes(os.fsencode(staged.resolve() / ".git") + b"\n")
+        else:
+            target.symlink_to(
+                os.path.relpath(entry, projected), target_is_directory=entry.is_dir(),
+            )
+
+
+def _project_worktree_gitdir(gitdir: Path, source: Path, staged: Path, projected: Path) -> None:
+    projected.mkdir(parents=True, exist_ok=True)
+    projected = projected.resolve()
+    _project_git_entries(gitdir, staged, projected, active_worktree=True)
+    admins = [(gitdir, projected)]
+    common = gitdir / "commondir"
+    if common.is_file():
+        source_common = (gitdir / os.fsdecode(common.read_bytes().rstrip(b"\r\n"))).resolve()
+        projected_common = Path(mkdtemp(dir=projected, prefix="common-"))
+        _project_git_entries(source_common, staged, projected_common, active_worktree=False)
+        (projected / common.name).write_bytes(os.fsencode(projected_common.name) + b"\n")
+        admins.append((source_common, projected_common))
+    project_git_configurations(admins, source, str(staged.resolve()))
+
+
+def _stage_evaluation_git(source: Path, destination: Path, metadata: Path) -> Path | None:
+    prefix = b"gitdir: "
+    is_directory = source.is_dir()
+    try:
+        if is_directory:
+            gitdir = source.resolve()
+        else:
+            if not source.is_file():
+                return None
+            contents = source.read_bytes()
+            if not contents.startswith(prefix):
+                return None
+            pointer = os.fsdecode(contents[len(prefix):].rstrip(b"\r\n"))
+            if not pointer:
+                return None
+            gitdir = (source.parent / pointer).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    head = gitdir / "HEAD"
+    if not (head.is_file() or head.is_symlink()):
+        return None
+    staged = destination.parent
+    if is_directory and not source.is_symlink():
+        _project_worktree_gitdir(gitdir, source.parent, staged, destination)
+        return destination
+    metadata.mkdir(parents=True, exist_ok=True)
+    projected = Path(mkdtemp(dir=metadata.resolve(), prefix="gitdir-"))
+    _project_worktree_gitdir(gitdir, source.parent, staged, projected)
+    relative = os.path.relpath(projected, start=staged.resolve())
+    if is_directory:
+        destination.symlink_to(relative, target_is_directory=True)
+    else:
+        destination.write_bytes(prefix + os.fsencode(relative) + b"\n")
+    return projected
+
+
+_EVALUATION_PREFIX = "_oc_evaluate_"
+_EVALUATION_OWNER_SUFFIX = ".reconstruct-stage"
+_EVALUATION_OWNER = b"OpenCollab Reconstruct evaluation\n"
+
+
+def _evaluation_owner_path(directory: Path) -> Path:
+    return directory.with_name(f".{directory.name}{_EVALUATION_OWNER_SUFFIX}")
+
+
+def _is_evaluation_owner(path: Path) -> bool:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        with path.open("rb") as owner:
+            return owner.read(len(_EVALUATION_OWNER) + 1) == _EVALUATION_OWNER
+    except OSError:
+        return False
+
+
+def _is_evaluation_artifact(path: Path) -> bool:
+    name = path.name
+    if name == "__pycache__":
+        return True
+    if name.startswith(_EVALUATION_PREFIX) and path.is_dir():
+        return _is_evaluation_owner(_evaluation_owner_path(path))
+    return (
+        name.startswith(f".{_EVALUATION_PREFIX}")
+        and path.suffix == _EVALUATION_OWNER_SUFFIX
+        and _is_evaluation_owner(path)
+    )
+
+
+def _link_evaluation_file(source: Path, destination: Path) -> None:
+    try:
+        os.link(source, destination)
+    except OSError as exc:
+        if exc.errno not in {errno.EXDEV, errno.EACCES, errno.EPERM, errno.EMLINK, errno.ENOTSUP, errno.EOPNOTSUPP}:
+            raise
+        shutil.copy2(source, destination)
+
+
+def _tracked_workspace_files(gitdir: Path, staged: Path, source: Path) -> set[str] | None:
+    try:
+        names = subprocess.check_output(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+             "--git-dir", str(gitdir), "--work-tree", str(staged), "ls-files", "--cached", "-z"],
+            cwd=staged, env=_evaluation_git_environment(), stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {os.fspath(source / os.fsdecode(name)) for name in names.split(b"\x00") if name}
+
+
+def _refresh_evaluation_index(worktree: Path, gitdir: Path) -> None:
+    if not (gitdir / "index").is_file():
+        return
+    env = _evaluation_git_environment()
+    env.update(GIT_OPTIONAL_LOCKS="1", GIT_ALLOW_PROTOCOL="")
+    try:
+        subprocess.run(
+            _evaluation_git_refresh(str(gitdir), str(worktree), os.devnull),
+            cwd=worktree, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    except OSError:
+        pass
+
+
+def _relative_to_physical_workspace(path: Path, workspace: Path) -> Path | None:
+    if path.is_relative_to(workspace):
+        return path.relative_to(workspace)
+    ancestor = Path(*path.parts[:len(workspace.parts)])
+    if _path_alias_key(os.fspath(ancestor)) != _path_alias_key(os.fspath(workspace)):
+        return None
+    try:
+        if ancestor.samefile(workspace):
+            return path.relative_to(ancestor)
+    except OSError:
+        pass
+    return None
+
+
+def _source_entry_path(
+    workspace: Path, relative: Path, source_entries: dict[Path, dict[str, Path]], spellings: dict[Path, Path],
+) -> Path:
+    parent = workspace
+    for name in relative.parts:
+        requested = parent / name
+        parent = _directory_entry(requested, source_entries)
+        if requested != parent:
+            spellings[requested.relative_to(workspace)] = parent.relative_to(workspace)
+    return parent.relative_to(workspace)
+
+
+def _resolve_relative_path_in_workspace(
+    path: Path, workspace: Path, source_entry: Callable[[Path], Path],
+) -> Path | None:
+    active: set[Path] = set()
+
+    def resolve(parent: Path, parts: tuple[str, ...]) -> Path | None:
+        for part in parts:
+            if part == "..":
+                if parent == workspace:
+                    return None
+                parent = parent.parent
+                continue
+            entry = source_entry(parent / part)
+            if not entry.is_symlink():
+                parent = entry
+                continue
+            pointer = entry.readlink()
+            if pointer.is_absolute() or entry in active:
+                return None
+            active.add(entry)
+            target = resolve(parent, pointer.parts)
+            active.remove(entry)
+            if target is None:
+                return None
+            parent = target
+        return parent
+
+    return resolve(workspace, path.relative_to(workspace).parts)
+
+
+def _allocate_evaluation_directory(parent: Path) -> tuple[Path, Path]:
+    while True:
+        fd, filename = mkstemp(dir=parent, prefix=f".{_EVALUATION_PREFIX}", suffix=_EVALUATION_OWNER_SUFFIX)
+        owner = Path(os.path.abspath(filename))
+        directory = owner.with_name(owner.name[1:].removesuffix(_EVALUATION_OWNER_SUFFIX))
+        try:
+            # Publish ownership before the directory can appear in another evaluation.
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(_EVALUATION_OWNER)
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            owner.unlink()
+            continue
+        except BaseException as error:
+            _remove_candidate_file(owner, "evaluation registration", error)
+            raise
+        return directory, owner
+
+
+def _evaluation_source_root(workspace: Path) -> tuple[Path, Path]:
+    physical = workspace.resolve()
+    if (physical / ".git").exists() or not any((parent / ".git").exists() for parent in physical.parents):
+        return workspace, Path()
+    try:
+        top_level = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=workspace, env=_evaluation_git_environment(), stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return workspace, Path()
+    root = Path(os.fsdecode(top_level.removesuffix(b"\n")))
+    prefix = _relative_to_physical_workspace(physical, root)
+    return (root, prefix) if prefix is not None else (workspace, Path())
+
+
+@contextmanager
+def _evaluation_directory(
+    archive: Path, program: Path, workspace: Path, *, relocate_absolute_file_links: bool = False,
+) -> Iterator[Path]:
+    original = Path(os.path.abspath(program))
+    workspace_source = Path(os.path.abspath(workspace))
+    source = workspace_source
+    if original.is_relative_to(source):
+        candidate_relative = original.relative_to(source)
+    else:
+        source = original.parent
+        candidate_relative = Path(original.name)
+    locations = [workspace, archive.parent]
+    if len(candidate_relative.parts) > 1:
+        locations.insert(1, workspace / candidate_relative.parent)
+    for parent in locations:
+        try:
+            directory, owner = _allocate_evaluation_directory(parent)
+        except OSError as exc:
+            if parent == archive.parent or exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS}:
+                raise
+        else:
+            break
+    error = None
+    try:
+        source_root, workspace_prefix = (source, Path())
+        if source == workspace_source:
+            source_root, workspace_prefix = _evaluation_source_root(source)
+        source = source_root
+        relative = workspace_prefix / candidate_relative
+        physical_root = source_root.resolve()
+        parent_relative = _relative_to_physical_workspace(original.parent.resolve(), physical_root)
+        placement = relative
+        source_entries: dict[Path, dict[str, Path]] = {}
+        spellings: dict[Path, Path] = {}
+        if parent_relative is not None:
+            # Install the archive once so every directory alias reaches it.
+            placement = _source_entry_path(source_root, parent_relative / original.name, source_entries, spellings)
+            if placement != relative:
+                _source_entry_path(source_root, relative, source_entries, spellings)
+        candidate_source = source_root / placement
+        dependency_base = directory / ".projected" / "dependencies"
+        git_metadata = dependency_base.with_name("gitdirs")
+
+        def dependency_path(path: Path) -> Path:
+            return dependency_base.joinpath(*path.parts[1:])
+
+        # Keep the source hierarchy for relative links that leave the workspace.
+        dependency_root = dependency_path(physical_root)
+        staged = dependency_root
+        visible = directory / "workspace.copy"
+        # Python -m resolves the dotted staging component as two packages.
+        module_path = directory / "workspace" / "copy"
+        module_path.parent.mkdir()
+        try:
+            module_path.symlink_to(Path("..") / visible.name, target_is_directory=True)
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, errno.EPERM, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}:
+                raise
+            staged = module_path.parent
+            visible = staged / workspace_prefix
+        else:
+            staged.mkdir(parents=True)
+            visible.symlink_to((staged / workspace_prefix).relative_to(directory), target_is_directory=True)
+        staged_root = staged
+        excluded = {
+            directory, owner, Path(os.path.abspath(archive.parent)),
+            Path(os.path.abspath(workspace / CANDIDATES_DIR)),
+        }
+        sidecar_prefix = f"{candidate_source.stem}."
+        linked_sidecars: set[tuple[int, int]] = set()
+        private_copies: dict[tuple[int, int], Path] = {}
+
+        def physical_entry(path: Path) -> Path:
+            local = _relative_to_physical_workspace(path, physical_root)
+            if local is None:
+                return path
+            return physical_root / _source_entry_path(source_root, local, source_entries, spellings)
+
+        candidate_entries = source_entries.get(candidate_source.parent)
+        if candidate_entries is None:
+            try:
+                candidate_entries = {entry.name: entry for entry in candidate_source.parent.iterdir()}
+            except (FileNotFoundError, PermissionError):
+                candidate_entries = {}
+        for sidecar in candidate_entries.values():
+            if not sidecar.name.startswith(sidecar_prefix):
+                continue
+            if placement.stem != relative.stem:
+                requested = relative.with_name(relative.stem + sidecar.name[len(placement.stem):])
+                _source_entry_path(source_root, requested, source_entries, spellings)
+            if not sidecar.is_symlink():
+                continue
+            try:
+                source_path = physical_root / sidecar.relative_to(source_root)
+                target = _resolve_relative_path_in_workspace(source_path, physical_root, physical_entry)
+                if target is not None:
+                    details = target.stat()
+                    if stat.S_ISREG(details.st_mode):
+                        linked_sidecars.add((details.st_dev, details.st_ino))
+            except (OSError, RuntimeError):
+                continue
+        worktrees: dict[Path, Path] = {}
+
+        def stage_git(marker: Path, destination: Path) -> bool:
+            if destination.parent in worktrees:
+                return True
+            gitdir = _stage_evaluation_git(marker, destination, git_metadata)
+            if gitdir is None:
+                return False
+            worktrees[destination.parent] = gitdir
+            return True
+
+        tracked = None
+        if parent == workspace and staged != module_path.parent:
+            marker = _directory_entry(source_root / ".git", source_entries)
+            if not marker.exists():
+                tracked = set()
+            elif marker.name == ".git" and stage_git(marker, staged_root / ".git"):
+                tracked = _tracked_workspace_files(worktrees[staged_root], staged_root, source_root)
+        tracked_files = tracked or set()
+        tracked_aliases: dict[str, list[Path]] = {}
+        for name in tracked_files:
+            tracked_aliases.setdefault(_path_alias_key(name), []).append(Path(name))
+        directory_names: dict[Path, set[str]] = {}
+        dependency_directories: set[Path] = set()
+        dependency_references: dict[Path, tuple[Path, bool]] = {}
+
+        def is_tracked(path: Path) -> bool:
+            name = os.fspath(path)
+            if name in tracked_files:
+                return True
+            if not tracked_aliases:
+                return False
+            for indexed in tracked_aliases.get(_path_alias_key(name), ()):
+                try:
+                    if not path.samefile(indexed):
+                        continue
+                    # Separate directory entries can share an inode through hard links.
+                    for actual, alias in zip((path, *path.parents), (indexed, *indexed.parents)):
+                        if actual.name == alias.name:
+                            continue
+                        names = directory_names.get(actual.parent)
+                        if names is None:
+                            names = directory_names[actual.parent] = set(os.listdir(actual.parent))
+                        if alias.name in names:
+                            break
+                    else:
+                        return True
+                except OSError:
+                    continue
+            return False
+
+        def preserve_relative_pointer(sibling: Path, destination: Path, pointer: Path, is_directory: bool) -> bool:
+            cursor = physical_root / sibling.parent.relative_to(source_root)
+            if dependency_path(cursor) != destination.parent:
+                target = _resolve_relative_path_in_workspace(cursor / sibling.name, physical_root, physical_entry)
+                if target is None:
+                    return False
+                if is_directory:
+                    return True
+                try:
+                    details = target.stat()
+                    return (details.st_dev, details.st_ino) in linked_sidecars
+                except OSError:
+                    return False
+
+            parents: set[Path] = set()
+            references: dict[Path, tuple[Path, bool]] = {}
+            for index, component in enumerate(pointer.parts):
+                if component == "..":
+                    if cursor.parent == cursor:
+                        return False
+                    cursor = cursor.parent
+                    continue
+                cursor = physical_entry(cursor / component)
+                if cursor.is_symlink():
+                    alias = dependency_path(cursor)
+                    try:
+                        external_absolute = cursor.readlink().is_absolute()
+                        cursor = physical_entry(cursor.resolve(strict=True))
+                    except (OSError, RuntimeError):
+                        return True
+                    # An absolute external link already continues on the source filesystem.
+                    if external_absolute and _relative_to_physical_workspace(cursor, physical_root) is None:
+                        references[alias] = (cursor, cursor.is_dir())
+                        break
+                    references[alias] = (dependency_path(cursor), cursor.is_dir())
+                if index < len(pointer.parts) - 1 and cursor.is_dir():
+                    parents.add(dependency_path(cursor))
+            else:
+                if cursor.exists():
+                    relative_target = _relative_to_physical_workspace(cursor, physical_root)
+                    target = staged_root / relative_target if relative_target is not None else cursor
+                    references[dependency_path(cursor)] = (target, cursor.is_dir())
+
+            dependency_directories.update(parents)
+            dependency_references.update(references)
+            return True
+
+        def stage_dependency(sibling: Path, destination: Path, *, materialize_files: bool) -> None:
+            if sibling in excluded or _is_evaluation_artifact(sibling):
+                return
+            try:
+                details = sibling.lstat()
+            except FileNotFoundError:
+                return
+            mode = details.st_mode
+            if sibling.name == ".git" and stage_git(sibling, destination):
+                return
+            if stat.S_ISREG(mode):
+                identity = details.st_dev, details.st_ino
+                if (
+                    identity in linked_sidecars
+                    or (sibling.parent == candidate_source.parent and sibling.name.startswith(sidecar_prefix))
+                    or materialize_files
+                    or is_tracked(sibling)
+                ):
+                    private_copy = private_copies.get(identity)
+                    if private_copy is None:
+                        shutil.copy2(sibling, destination)
+                        private_copies[identity] = destination
+                    else:
+                        _link_evaluation_file(private_copy, destination)
+                else:
+                    destination.symlink_to(os.path.relpath(sibling, destination.parent))
+            elif stat.S_ISLNK(mode):
+                is_directory = sibling.is_dir()
+                pointer_text = os.readlink(sibling)
+                pointer = Path(pointer_text)
+                absolute = pointer.is_absolute()
+                if absolute or not preserve_relative_pointer(sibling, destination, pointer, is_directory):
+                    relative_target = None
+                    if is_directory or (absolute and relocate_absolute_file_links):
+                        with suppress(OSError, RuntimeError):
+                            relative_target = _relative_to_physical_workspace(
+                                physical_entry(sibling.resolve()), physical_root,
+                            )
+                    if relative_target is not None:
+                        project_target = staged_root / relative_target
+                        pointer_text = os.path.relpath(project_target, destination.parent)
+                    elif not absolute:
+                        pointer_text = os.path.relpath(sibling, destination.parent)
+                destination.symlink_to(pointer_text, target_is_directory=is_directory)
+            elif stat.S_ISDIR(mode):
+                if sibling.name != ".git":
+                    try:
+                        entries = list(sibling.iterdir())
+                    except PermissionError:
+                        pass
+                    except FileNotFoundError:
+                        return
+                    else:
+                        destination.mkdir()
+                        # Git checks regular file types in nested repositories.
+                        materialize_files = materialize_files or any(entry.name == ".git" for entry in entries)
+                        for entry in entries:
+                            stage_dependency(entry, destination / entry.name, materialize_files=materialize_files)
+                        return
+                destination.symlink_to(os.path.relpath(sibling, destination.parent), target_is_directory=True)
+
+        materialize_files = tracked is None
+        for part in placement.parts:
+            target = source / part
+            entries = source_entries.get(source)
+            if entries is None:
+                try:
+                    siblings = list(source.iterdir())
+                except PermissionError:
+                    siblings = []
+            else:
+                siblings = list(entries.values())
+            if source != source_root:
+                materialize_files = materialize_files or any(sibling.name == ".git" for sibling in siblings)
+            for sibling in siblings:
+                if sibling != target:
+                    stage_dependency(sibling, staged / sibling.name, materialize_files=materialize_files)
+            source = target
+            staged /= part
+            if source != candidate_source:
+                staged.mkdir()
+        shutil.copy(archive, staged)
+        # Install spelling aliases in their physical directory, ahead of links that use them.
+        for spelling, actual in tuple(spellings.items()):
+            source_parent = physical_entry((source_root / spelling.parent).resolve())
+            local_parent = _relative_to_physical_workspace(source_parent, physical_root)
+            if local_parent is None:
+                continue
+            destination = staged_root / local_parent
+            dependency_references[destination / spelling.name] = (
+                destination / actual.name, (source_parent / actual.name).is_dir(),
+            )
+        if dependency_references or dependency_directories:
+            temporary_root = directory.resolve()
+            paths = dependency_directories | dependency_references.keys()
+            for alias in sorted(paths, key=lambda path: (len(path.parts), path)):
+                if alias.exists() or alias.is_symlink():
+                    continue
+                try:
+                    alias_parent = alias.parent.resolve()
+                except (OSError, RuntimeError):
+                    continue
+                if alias_parent.is_relative_to(temporary_root):
+                    reference = dependency_references.get(alias)
+                    if reference is None:
+                        alias.mkdir(parents=True, exist_ok=True)
+                    else:
+                        target, is_directory = reference
+                        if target == alias:
+                            continue
+                        if target.is_relative_to(directory):
+                            target = temporary_root / target.relative_to(directory)
+                        alias.parent.mkdir(parents=True, exist_ok=True)
+                        pointer = os.path.relpath(target, start=alias_parent)
+                        alias.symlink_to(pointer, target_is_directory=is_directory)
+        for worktree, gitdir in worktrees.items():
+            _refresh_evaluation_index(worktree, gitdir)
+        directory.chmod((parent.stat().st_mode & 0o777) | 0o700)
+        yield parent / visible.relative_to(directory.parent) / candidate_relative
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        if _remove_evaluation_directory(directory, error):
+            _remove_candidate_file(owner, "evaluation registration", error)
+
+
+@asynccontextmanager
+async def _open_candidate_copy(archive: Path, program: Path) -> AsyncIterator[Path]:
+    directory = Path(mkdtemp(prefix="evaluation-copy-", dir=archive.parent))
+    candidate = directory / program.name
+    error = None
+    try:
+        await await_owned_operation(
+            asyncio.to_thread(shutil.copy2, archive, candidate), propagate_cancellation=True,
+        )
+        yield candidate
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        _remove_evaluation_directory(directory, error)
+
+
+@asynccontextmanager
+async def _open_evaluation_directory(
+    archive: Path, program: Path, workspace: Path, *, relocate_absolute_file_links: bool = False,
+) -> AsyncIterator[Path]:
+    stage = _evaluation_directory(
+        archive, program, workspace, relocate_absolute_file_links=relocate_absolute_file_links,
+    )
+    path: Path | None = None
+
+    async def prepare() -> Path:
+        nonlocal path
+        path = await asyncio.to_thread(stage.__enter__)
+        return path
+
+    error: BaseException | None = None
+    try:
+        yield await await_owned_operation(prepare(), propagate_cancellation=True)
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        if path is not None:
+            await await_owned_operation(
+                asyncio.to_thread(
+                    stage.__exit__, type(error) if error is not None else None,
+                    error, error.__traceback__ if error is not None else None,
+                ),
+                propagate_cancellation=error is None,
+            )
+
+
+@asynccontextmanager
+async def _own_reconstruct_output(ctx: Any, program: Path) -> AsyncIterator[None]:
+    _OUTPUT_LOCK_ROOT.mkdir(mode=0o700, exist_ok=True)
+    root_info = _OUTPUT_LOCK_ROOT.lstat()
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != os.getuid() or root_info.st_mode & 0o077:
+        raise PermissionError(f"Reconstruct needs a user-owned private lock directory at {_OUTPUT_LOCK_ROOT}")
+    lock_path = _OUTPUT_LOCK_ROOT.joinpath(*program.resolve().parts[1:], "owner.lock")
+    lock = AsyncFileLock(lock_path, mode=0o600, run_in_executor=False)
+    await lock.acquire()
+    try:
+        yield
+    finally:
+        if getattr(ctx, "pending_cleanup_tasks", ()):
+            async def release_after_execution() -> None:
+                while True:
+                    try:
+                        await ctx.wait_for_pending_cleanup()
+                        break
+                    except asyncio.CancelledError:
+                        # Teardown can cancel work while a writer still owns the output.
+                        continue
+                await lock.release()
+
+            ctx._track_pending_cleanup(asyncio.create_task(release_after_execution()))
+        else:
+            await lock.release()
+
+
 @workflow(
     name="reconstruct",
     description="Reconstruct a hidden program from input/output observations with batched active exploration",
@@ -235,6 +1042,11 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     early_stop, propose_attempts, examples_shown and random_share. The coverage_gate,
     memorisation_gate, complexity_gate and domain_check flags default to false.
     """
+    async with AsyncExitStack() as resources:
+        return await _run_reconstruction(ctx, args, resources)
+
+
+async def _run_reconstruction(ctx: Any, args: dict[str, Any], resources: AsyncExitStack) -> dict[str, Any]:
     task = resolve_task(args)
     initial_batch = _positive_int(args, "initial_batch", INITIAL_BATCH)
     batch_step = _positive_int(args, "batch_step", BATCH_STEP)
@@ -253,6 +1065,7 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     workspace = Path(task.workspace)
     program = workspace / task.candidate_file
     candidates_dir = workspace / CANDIDATES_DIR
+    await resources.enter_async_context(_own_reconstruct_output(ctx, program))
     candidates_dir.mkdir(parents=True, exist_ok=True)
     examples: list[tuple[Any, Any]] = []
     sources: list[str] = []
@@ -294,23 +1107,27 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             examples.append((inp, out))
             sources.append(source)
             if task.on_example is not None:
-                task.on_example(inp, out, source)
+                task.on_example(deepcopy(inp), deepcopy(out), source)
 
-    async def failures(path: Path) -> list[str]:
-        if not path.is_file():
+    async def failures(path: Path | None) -> list[str]:
+        if path is None or not path.is_file():
             return [f"{task.candidate_file} is missing"]
-        results = await task.evaluate(path, [i for i, _ in examples])
-        if len(results) != len(examples):
-            raise RuntimeError(
-                f"candidate evaluator returned {len(results)} results for {len(examples)} inputs"
+        staging = (
+            _open_evaluation_directory(
+                path, program, workspace, relocate_absolute_file_links=task.relocate_absolute_file_links,
             )
-        out = []
-        for (inp, expected), res in zip(examples, results):
-            if not res.get("ok"):
-                out.append(f"{inp!r}: expected {expected!r}, got {res.get('error')}")
-            elif not task.outputs_match(res.get("output"), jsonable(expected)):
-                out.append(f"{inp!r}: expected {expected!r}, got {res.get('output')!r}")
-        return out
+            if task.stage_workspace else _open_candidate_copy(path, program)
+        )
+        async with staging as evaluation_path:
+            results = await task.evaluate(evaluation_path, deepcopy([inp for inp, _ in examples]))
+            validate_evaluation_results(results, len(examples))
+            out = []
+            for (inp, expected), res in zip(examples, results):
+                if not res.get("ok"):
+                    out.append(f"{inp!r}: expected {expected!r}, got {res.get('error')}")
+                elif not task.outputs_match(res["output"], jsonable(expected)):
+                    out.append(f"{inp!r}: expected {expected!r}, got {res['output']!r}")
+            return out
 
     async def request_examples(n: int, round_no: int) -> bool:
         """Fill a batch of n new inputs: a random share first, the rest proposed by the agent."""
@@ -423,18 +1240,37 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             function_name=task.function_name,
             next_batch=next_batch,
         )
-        await call_agent(prompt=prompt, label=f"code:{iteration}", tools=list(task.tools))
+        had_candidate = program.is_file()
+        prior_contents = _read_candidate_bytes(program) if had_candidate else None
+        session_count = len(getattr(ctx, "sessions", ()))
+        reply = await call_agent(prompt=prompt, label=f"code:{iteration}", tools=list(task.tools))
         if stop_reason:
             break
-        fails = await failures(program)
-        candidate_exists = program.is_file()
-        passed = len(examples) - len(fails) if candidate_exists else 0
+        sessions = getattr(ctx, "sessions", ())
+        coder = sessions[session_count] if len(sessions) > session_count else None
+        candidate_present = program.is_file()
+        handoff = candidate_present and (
+            not had_candidate or _coder_handed_off_existing_candidate(coder, reply)
+        )
+        if candidate_present and not handoff and prior_contents is not None:
+            current_contents = _read_candidate_bytes(program)
+            handoff = current_contents is not None and current_contents != prior_contents
+        archive = _archive_candidate(program, candidates_dir, iteration) if handoff else None
+        try:
+            if candidate_present and not handoff:
+                fails = ["The coding session did not hand off a candidate."]
+            else:
+                fails = await failures(archive)
+        except BaseException as error:
+            if archive is not None:
+                _remove_candidate_file(archive, "archive", error)
+            raise
+        passed = len(examples) - len(fails) if archive is not None else 0
         score = None
         source = ""
-        if candidate_exists:
-            archived.append(candidates_dir / f"iter_{iteration:03d}.py")
-            shutil.copy(program, archived[-1])
-            source = program.read_text(encoding="utf-8")
+        if archive is not None:
+            archived.append(archive)
+            source = _read_candidate_source(archive)
             score = round(stage_score(source, passed / len(examples) if examples else 0.0, examples), 4)
         promoted = not fails
         miss = uncovered() if promoted else set()
@@ -490,7 +1326,7 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
                     stop_reason = stop_reason or "proposer_failed"
                     break
                 next_batch += batch_step
-                new_fails = await failures(program)
+                new_fails = await failures(archive)
                 if new_fails:
                     feedback += "\nYour candidate fails these new examples:\n" + "\n".join(new_fails[:10])
                 continue
@@ -512,7 +1348,7 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
             stop_reason = stop_reason or "proposer_failed"
             break
         next_batch += batch_step
-        new_fails = await failures(program)
+        new_fails = await failures(archive)
         feedback = (
             "Your current candidate fails these known examples:\n" + "\n".join(new_fails[:10])
             if new_fails
@@ -531,7 +1367,7 @@ async def reconstruct(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
     for path in archived:
         fails = await failures(path) if examples else []
         acc = (len(examples) - len(fails)) / len(examples) if examples else 0.0
-        score = stage_score(path.read_text(encoding="utf-8"), acc, examples)
+        score = stage_score(_read_candidate_source(path), acc, examples)
         if score >= best_score:
             best_path, best_score = path, score
     if best_path is not None:

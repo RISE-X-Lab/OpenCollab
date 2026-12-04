@@ -99,12 +99,17 @@ async def _real_message_scheduler(tmp_path, *, max_steps=100):
     sender = await scheduler.spawn(0, "worker", "Prepare an update.")
     return scheduler, lead, sender, release, provider
 
-async def _wait_for_external_append(lead):
-    for _ in range(100):
-        if lead.state.pending_external_user_turn is not None:
-            return
-        await asyncio.sleep(0)
-    raise AssertionError("external user append did not start")
+def _pause_first_user_append(lead):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def observe(event):
+        if event.type == "user_message_appended" and not started.is_set():
+            started.set()
+            await release.wait()
+
+    lead.event_bus.subscribe(observe)
+    return started, release
 
 async def _message_tool_send(scheduler, sender, content):
     from opencollab.adapters.tools.message import MessageAgentTool
@@ -126,9 +131,11 @@ def _delivered_updates(messages):
 
 async def test_message_tool_queues_during_default_autosave_append_and_delivers_fifo(tmp_path):
     scheduler, lead, sender, release, provider = await _real_message_scheduler(tmp_path)
+    append_started, release_append = _pause_first_user_append(lead)
     active = asyncio.create_task(scheduler.run("external question"))
     try:
-        await _wait_for_external_append(lead)
+        await asyncio.wait_for(append_started.wait(), 3)
+        assert lead.state.pending_external_user_turn["content"] == "external question"
         owner = scheduler._message_delivery_tasks[0]
         assert owner is active
         for content in ("first update", "second update"):
@@ -139,6 +146,7 @@ async def test_message_tool_queues_during_default_autosave_append_and_delivers_f
             "first update",
             "second update",
         ]
+        release_append.set()
         release.set()
         assert await asyncio.wait_for(active, 2) == "answer-2"
         assert len(provider.calls) == 2
@@ -155,6 +163,7 @@ async def test_message_tool_queues_during_default_autosave_append_and_delivers_f
         assert _delivered_updates(durable["messages"]) == delivered
         assert not durable.get("pending_messages")
     finally:
+        release_append.set()
         release.set()
         await scheduler.cleanup()
         await asyncio.gather(active, return_exceptions=True)
@@ -167,14 +176,17 @@ async def test_accepted_message_append_race_keeps_stopped_turn_explicit(tmp_path
         tmp_path,
         max_steps=0 if ending == "step_limit" else 100,
     )
+    append_started, release_append = _pause_first_user_append(lead)
     cancel_event = asyncio.Event()
     active = asyncio.create_task(scheduler.run("external question", cancel_event=cancel_event))
     try:
-        await _wait_for_external_append(lead)
+        await asyncio.wait_for(append_started.wait(), 3)
+        assert lead.state.pending_external_user_turn["content"] == "external question"
         ack = await _message_tool_send(scheduler, sender, "accepted update")
         assert ack.startswith("Message queued to aid 0.")
         if ending == "cancel":
             cancel_event.set()
+        release_append.set()
         release.set()
         with pytest.raises(SchedulerTurnError) as stopped:
             await asyncio.wait_for(active, 2)
@@ -202,6 +214,7 @@ async def test_accepted_message_append_race_keeps_stopped_turn_explicit(tmp_path
             assert not lead.state.pending_user_messages
             assert not scheduler._message_inbox[0]
     finally:
+        release_append.set()
         release.set()
         await scheduler.cleanup()
         await asyncio.gather(active, return_exceptions=True)

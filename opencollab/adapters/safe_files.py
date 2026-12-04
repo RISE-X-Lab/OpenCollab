@@ -184,6 +184,7 @@ def acquire_exclusive_lock(
     *,
     timeout_seconds: float = _LOCK_TIMEOUT_SECONDS,
     context: str = "file lock",
+    on_contention: Callable[[], None] | None = None,
 ) -> None:
     """Acquire an advisory lock with a bounded non-blocking retry loop."""
     if (
@@ -202,6 +203,9 @@ def acquire_exclusive_lock(
                 raise
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"timed out acquiring {context}") from exc
+            if on_contention is not None:
+                on_contention()
+                on_contention = None
             time.sleep(0.01)
 
 def _acquire_append_lock(fd: int) -> None:
@@ -253,6 +257,7 @@ def write_regular_file_atomic(
     mode: int = 0o600,
     context: str = "atomic output",
     create_only: bool = False,
+    on_replace: Callable[[], None] | None = None,
 ) -> None:
     """Write a bounded temporary and publish it with one atomic rename."""
     target = _absolute(path)
@@ -283,6 +288,8 @@ def write_regular_file_atomic(
             os.unlink(temporary)
         else:
             os.replace(temporary, target)
+            if on_replace is not None:
+                on_replace()
         _fsync_directory(target.parent)
     finally:
         if fd >= 0:

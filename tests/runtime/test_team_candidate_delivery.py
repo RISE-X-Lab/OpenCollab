@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from opencollab.adapters import candidate_workspace
+from opencollab.adapters._env_base import ENV_FILE_WRITE_LIMIT_BYTES
 from opencollab.adapters.env import DockerWorkspaceEnvironment
 from opencollab.adapters.trace import Tracer
 from opencollab.adapters.worktree_pool import WorktreePool
@@ -295,6 +296,104 @@ async def test_git_subdirectory_and_local_port_keep_source_index(tmp_path):
     await pool.release()
     assert (subdir / "module.py").read_text() == "value = 42\n"
     assert (root / "answer.py").read_text() == "def answer():\n    return 1\n"
+
+@pytest.mark.parametrize("staged", [False, True], ids=["committed", "staged"])
+async def test_linked_team_delivers_increments_beside_ignored_cache_with_large_index(tmp_path, staged):
+    primary = _project(tmp_path / "primary", True)
+    package = primary / "package"
+    package.mkdir()
+    (package / "run.sh").write_text("#!/bin/sh\nprintf 'original\\n'\n")
+    (primary / ".gitignore").write_text("/.build/\n")
+    generated = Path("vendor", "generated_schema_" * 11)
+    last_resource = generated / f"resource_02899_{'field_' * 30}.json"
+    resource_bytes = b"last resource \xc4\xe3\n"
+
+    def add_resources(repo):
+        (repo / generated).mkdir(parents=True)
+        for number in range(2_900):
+            (repo / generated / f"resource_{number:05d}_{'field_' * 30}.json").touch()
+        (repo / last_resource).write_bytes(resource_bytes)
+
+    if not staged:
+        add_resources(primary)
+    _git(primary, "add", ".")
+    _git(primary, "commit", "-qm", "Add generated resources and runner")
+    _git(primary, "config", "core.ignorecase", "true")
+    source = tmp_path / "linked"
+    _git(primary, "worktree", "add", "--detach", str(source))
+    if staged:
+        add_resources(source)
+        _git(source, "add", "vendor")
+        patch_size = len(_git(source, "diff", "--cached", "--binary", "--full-index", "HEAD"))
+        assert 1024 * 1024 < patch_size < ENV_FILE_WRITE_LIMIT_BYTES
+    assert len(_git(source, "ls-files", "--cached", "-z")) > 1024 * 1024
+
+    cache = source / ".build"
+    cache.mkdir()
+    (cache / "cache.txt").write_text("local build artifact\n")
+    notes = source / "notes.txt"
+    notes.write_text("staged\n")
+    _git(source, "add", "notes.txt")
+    notes.write_text("staged\nunstaged\n")
+    git_directory = Path(os.fsdecode(_git(source, "rev-parse", "--absolute-git-dir").removesuffix(b"\n")))
+    index = (git_directory / "index").read_bytes()
+    worktrees = _git(source, "worktree", "list", "--porcelain")
+    delivered = source / "package/run.sh"
+
+    pool = WorktreePool(str(delivered.parent), use_worktrees=True, enable_adoption=True)
+    try:
+        coder = await pool.acquire("coder")
+        script = Path(coder.workspace) / "run.sh"
+        assert (script.parent.parent / last_resource).read_bytes() == resource_bytes
+        script.chmod(0o755)
+        execution = await coder.exec_cmd("./run.sh")
+        assert (execution.returncode, execution.stdout) == (0, "original\n")
+        first = await coder.get_diff()
+        assert "old mode 100644\nnew mode 100755" in first
+        await pool.adopt(first)
+        assert subprocess.check_output([str(delivered)], text=True) == execution.stdout
+
+        script.write_text("#!/bin/sh\nprintf 'follow-up\\n'\n")
+        bulk_update = b"generated data\n" * 75_000
+        if staged:
+            (script.parent / "resources.txt").write_bytes(bulk_update)
+        execution = await coder.exec_cmd("./run.sh")
+        assert (execution.returncode, execution.stdout) == (0, "follow-up\n")
+        second = await coder.get_diff()
+        await pool.adopt(await coder.diff_captured(first, second))
+        assert subprocess.check_output([str(delivered)], text=True) == execution.stdout
+        if staged:
+            assert (delivered.parent / "resources.txt").read_bytes() == bulk_update
+    finally:
+        await pool.release()
+
+    assert (git_directory / "index").read_bytes() == index
+    assert _git(source, "worktree", "list", "--porcelain") == worktrees
+    assert notes.read_text() == "staged\nunstaged\n"
+    assert (cache / "cache.txt").read_text() == "local build artifact\n"
+    assert (package / "run.sh").stat().st_mode & 0o111 == 0
+
+
+async def test_team_source_patch_keeps_temporary_file_size_limit(tmp_path):
+    source = _project(tmp_path / "repository", True)
+    draft = source / "draft.txt"
+    draft.write_bytes(b"0123456789abcde\n" * (ENV_FILE_WRITE_LIMIT_BYTES // 16))
+    _git(source, "add", "draft.txt")
+    index = (source / ".git/index").read_bytes()
+    worktrees = _git(source, "worktree", "list", "--porcelain")
+
+    pool = WorktreePool(str(source), use_worktrees=True, enable_adoption=True)
+    try:
+        with pytest.raises(RuntimeError, match="patch exceeds temporary file limit"):
+            await pool.acquire("coder")
+    finally:
+        await pool.release()
+
+    assert (source / ".git/index").read_bytes() == index
+    assert _git(source, "worktree", "list", "--porcelain") == worktrees
+    assert draft.stat().st_size == ENV_FILE_WRITE_LIMIT_BYTES
+    assert not list((source / ".git").glob("opencollab-candidate-*"))
+
 
 @pytest.mark.parametrize("key,value", [
     ("filter.probe.clean", "touch FILTER_EXECUTED; cat"),

@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from opencollab.application.async_timeout import await_owned_operation
+from opencollab.application.async_timeout import await_owned_operation, consume_task_result
 
 Thunk = Callable[[], Awaitable[Any]]
 
@@ -19,6 +19,27 @@ class WorkflowBudgetExceeded(Exception):
 
 class WorkflowEnvironmentRevoked(RuntimeError):
     """The shared workflow environment can no longer execute agent work."""
+
+@dataclass(eq=False)
+class _CollectionBudget:
+    size: int
+    entry_balance: int
+    parent: _CollectionBudget | None
+    recovered_share: int = 0
+
+    @property
+    def entry_share(self) -> int:
+        balance = self.entry_balance
+        if self.parent is not None:
+            balance = min(balance, self.parent.entry_share)
+        return max(1, balance // self.size)
+
+    def includes(self, member: _CollectionBudget | None) -> bool:
+        while member is not None:
+            if member is self:
+                return True
+            member = member.parent
+        return False
 
 @dataclass
 class _TaskPermitState:
@@ -33,7 +54,7 @@ class _TaskConcurrencyPermit:
 
     owner: asyncio.Task[Any] | None
     state: _TaskPermitState
-    child_lock: asyncio.Lock
+    child_slot: asyncio.Semaphore
     closed: bool = False
 
 class WorkflowCollectionsMixin:
@@ -46,6 +67,41 @@ class WorkflowCollectionsMixin:
         await state.borrowers_done.wait()
         self._task_semaphore.release()
 
+    async def _acquire_child_task_slot(self, inherited: asyncio.Semaphore) -> asyncio.Semaphore:
+        shared = self._task_semaphore
+        if self._task_concurrency == 1 or not inherited.locked():
+            await inherited.acquire()
+            return inherited
+        if not shared.locked():
+            await shared.acquire()
+            return shared
+
+        requests = {asyncio.create_task(slot.acquire()): slot for slot in (inherited, shared)}
+        selected = None
+
+        async def release_unused() -> None:
+            unused = [task for task in requests if task is not selected]
+            for task in unused:
+                task.cancel()
+            await asyncio.gather(*unused, return_exceptions=True)
+            for task in unused:
+                if not task.cancelled() and task.exception() is None:
+                    requests[task].release()
+
+        try:
+            done, _ = await asyncio.wait(requests, return_when=asyncio.FIRST_COMPLETED)
+            winner = next(task for task in requests if task in done)
+            winner.result()
+            selected = winner
+            return requests[winner]
+        finally:
+            # Both reservations can succeed before the waiting task is scheduled.
+            try:
+                await await_owned_operation(release_unused(), propagate_cancellation=True)
+            except BaseException:
+                if selected is not None:
+                    requests[selected].release()
+                raise
     async def _run_with_task_concurrency_permit(
         self,
         operation: Callable[[], Awaitable[Any]],
@@ -57,10 +113,13 @@ class WorkflowCollectionsMixin:
             if active.owner is current:
                 return await operation()
 
-            # ContextVars are copied into child Tasks. Let one child at a time
-            # borrow the parent's live slot, which keeps nested gather()
-            # compositions deadlock-free at task_concurrency=1.
-            async with active.child_lock:
+            # Child tasks may borrow a parent's slot or use spare global capacity.
+            slot = await self._acquire_child_task_slot(active.child_slot)
+            if slot is self._task_semaphore:
+                # A caller can keep running after the collection unit releases its slot.
+                with self._own_workflow_call(collection=True):
+                    return await self._run_with_acquired_task_slot(operation)
+            try:
                 if not active.closed:
                     state = active.state
                     state.borrowers += 1
@@ -68,7 +127,7 @@ class WorkflowCollectionsMixin:
                     borrowed = _TaskConcurrencyPermit(
                         owner=current,
                         state=state,
-                        child_lock=asyncio.Lock(),
+                        child_slot=asyncio.Semaphore(1),
                     )
                     token = self._active_task_concurrency_permit.set(borrowed)
                     try:
@@ -79,6 +138,8 @@ class WorkflowCollectionsMixin:
                         state.borrowers -= 1
                         if state.borrowers == 0:
                             state.borrowers_done.set()
+            finally:
+                slot.release()
 
         await self._task_semaphore.acquire()
         return await self._run_with_acquired_task_slot(operation)
@@ -98,7 +159,7 @@ class WorkflowCollectionsMixin:
         permit = _TaskConcurrencyPermit(
             owner=current,
             state=state,
-            child_lock=asyncio.Lock(),
+            child_slot=asyncio.Semaphore(1),
         )
         token = self._active_task_concurrency_permit.set(permit)
         try:
@@ -110,9 +171,18 @@ class WorkflowCollectionsMixin:
                 release_task = asyncio.create_task(
                     self._release_task_slot_after_borrowers(state)
                 )
-                self._track_pending_cleanup(release_task)
+                self._task_slot_release_tasks.add(release_task)
+                release_task.add_done_callback(self._task_slot_release_tasks.discard)
+                release_task.add_done_callback(consume_task_result)
             else:
                 self._task_semaphore.release()
+
+    def _start_collection_worker(self, worker: Callable[[], Awaitable[Any]]) -> asyncio.Task[Any]:
+        async def run() -> Any:
+            with self._own_workflow_call(collection=True):
+                return await worker()
+
+        return asyncio.create_task(run())
 
     def _start_acquired_task_worker(
         self,
@@ -130,7 +200,7 @@ class WorkflowCollectionsMixin:
             if not started:
                 self._task_semaphore.release()
 
-        task = asyncio.create_task(run())
+        task = self._start_collection_worker(run)
         task.add_done_callback(release_unstarted)
         return task
 
@@ -143,21 +213,16 @@ class WorkflowCollectionsMixin:
         if size == 0:
             return []
 
-        remaining = self.budget.remaining()
-        if remaining == float("inf"):
-            planned_budget = None
-        else:
-            available = max(0, int(remaining))
-            parent_budget = self._active_collection_budget.get()
-            if parent_budget is not None:
-                available = min(available, parent_budget)
-            planned_budget = max(1, available // size) if available else 0
+        starting_balance = self.budget.remaining()
+        available_at_entry = int(starting_balance) if 0 < starting_balance < float("inf") else 0
+        collection_budget = _CollectionBudget(size, available_at_entry, self._active_collection_budget.get())
+
         results: list[Any] = [None] * size
         next_index = iter(range(size))
         errors: dict[int, BaseException] = {}
 
         async def execute(index: int) -> None:
-            budget_token = self._active_collection_budget.set(planned_budget)
+            budget_token = self._active_collection_budget.set(collection_budget)
             try:
                 results[index] = await self._run_with_task_concurrency_permit(
                     lambda: run_unit(index)
@@ -198,11 +263,12 @@ class WorkflowCollectionsMixin:
                     task.add_done_callback(observe_worker_cancellation)
 
             if extra_count == 0:
-                await worker()
+                with self._own_workflow_call(collection=True):
+                    await worker()
             else:
                 # Borrow the parent slot in a child task so another worker's
                 # cancellation can interrupt it before its operation finishes.
-                inline_worker = asyncio.create_task(worker())
+                inline_worker = self._start_collection_worker(worker)
                 allocator = asyncio.create_task(allocate_workers())
                 try:
                     done, _pending = await asyncio.wait(
@@ -227,7 +293,7 @@ class WorkflowCollectionsMixin:
                     raise
         else:
             workers = [
-                asyncio.create_task(worker())
+                self._start_collection_worker(worker)
                 for _ in range(min(size, self._task_concurrency))
             ]
             group = asyncio.gather(*workers)

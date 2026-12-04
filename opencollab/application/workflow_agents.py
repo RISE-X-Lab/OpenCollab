@@ -18,6 +18,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from opencollab.application.async_timeout import CallerTimeoutError
+from opencollab.application.session_lifecycle import _settled_session_output_before
 from opencollab.application.session_run import DEFAULT_COMMIT_RESERVE
 from opencollab.application.submit_findings import (
     SUBMIT_TOOL_NAME,
@@ -38,7 +39,7 @@ class WorkflowAgentsMixin:
         prompt: str,
         *,
         label: str | None,
-        tools: Sequence[Any] | None,
+        tools: str | Sequence[Any] | None,
         isolation: bool | str | None,
         tool_choice: Any,
         thinking: bool | None,
@@ -61,17 +62,20 @@ class WorkflowAgentsMixin:
                 commit_reserve = max(1, session_budget // 4)
         capture_done = asyncio.Event()
         submit_tool = SubmitFindingsTool(on_capture=capture_done.set)
-        combined_tools = [*(tools or []), submit_tool]
         try:
             session = await self._build_workflow_session(
                 prompt=prompt,
                 budget=session_budget,
-                tools=combined_tools,
+                tools=[*self._tools_for_capture(tools), submit_tool],
                 isolation=isolation,
                 label=label,
                 tool_choice=tool_choice,
                 thinking=thinking,
+                startup_deadline=deadline,
             )
+        except CallerTimeoutError:
+            await self.log(f"agent timed out during workspace setup ({label or 'agent'})")
+            return harvest_fallback or None
         except Exception as exc:  # noqa: BLE001 — factory failure must not abort the fleet
             self._record_agent_failure(label, exc)
             await self.log(f"agent build failed ({label or 'agent'}): {exc}")
@@ -92,6 +96,7 @@ class WorkflowAgentsMixin:
                 cancel_event=capture_done,
             )
         except CallerTimeoutError:
+            text = _settled_session_output_before(session, deadline)
             await self.log(f"agent timed out ({label or 'agent'}) after {timeout}s")
         except Exception as exc:  # noqa: BLE001 — one dead agent never kills the fleet
             filtered_failure = self._agent_failure_filtered(exc)
@@ -99,16 +104,17 @@ class WorkflowAgentsMixin:
             await self.log(f"agent failed ({label or 'agent'}): {exc}")
 
         # Salvage gathered evidence even after a timeout or exception.
+        captured = submit_tool.captured_before(deadline)
         ledger = self._scout_ledger(session)
         report = harvest_findings(
-            submit_tool.captured, text or "", self._session_messages(session), ledger=ledger,
+            captured, text or "", self._session_messages(session), ledger=ledger,
             draft=harvest_fallback,
         )
         # A scout with evidence but no structured commit gets one bounded salvage
         # call with submit_findings as its only tool. The original deadline still
         # bounds recovery, and every finding must cite existing evidence or abstain.
         if (
-            submit_tool.captured is None
+            captured is None
             and ledger
             and not filtered_failure
             and not self._agent_output_filtered(session)
@@ -122,7 +128,7 @@ class WorkflowAgentsMixin:
             )
             if synthesized and synthesized.strip():
                 report = synthesized
-        self._emit_commitment_terminus(session, label, submit_tool, report)
+        self._emit_commitment_terminus(session, label, captured, report)
         return report if report else text
 
     async def _synthesize_dead_scout(
@@ -169,6 +175,7 @@ class WorkflowAgentsMixin:
             return None
 
         self._track_session(session)
+        deadline = None
         try:
             deadline = self._internal_commit_deadline()
             if caller_deadline is not None:
@@ -183,9 +190,10 @@ class WorkflowAgentsMixin:
         except Exception as exc:  # noqa: BLE001 — one dead salvage never kills the fleet
             self._record_agent_failure(synth_label, exc)
             await self.log(f"dead-scout synth failed ({synth_label}): {exc}")
-            return None
+            if not isinstance(exc, CallerTimeoutError) or submit_tool.captured is None:
+                return None
 
-        captured = submit_tool.captured
+        captured = submit_tool.captured_before(deadline)
         report = format_findings_report(captured) if captured is not None else ""
         self._emit_dead_scout_synthesis(synth_label, ledger, captured, bool(report.strip()))
         return report if report.strip() else None
@@ -203,15 +211,14 @@ class WorkflowAgentsMixin:
         # SDK-exported WorkflowBudgetExceeded raised by _acquire_budget_lease.
         from opencollab.application.workflow import WorkflowBudgetExceeded
 
-        call_task = asyncio.current_task()
-        already_owned = call_task in self._active_call_tasks
-        if call_task is not None:
-            self._active_call_tasks.add(call_task)
+        owner = self._begin_workflow_call(asyncio.current_task())
+        lease = None
 
         async def run_with_lease() -> dict[str, Any] | None:
+            nonlocal lease
             try:
-                lease = await self._acquire_budget_lease(
-                    budget, over_budget_ok=False, label=label
+                lease = await self._refresh_budget_lease(
+                    lease, cap=budget, over_budget_ok=False, label=label,
                 )
             except WorkflowBudgetExceeded:
                 return None
@@ -228,12 +235,20 @@ class WorkflowAgentsMixin:
                     lease,
                     release_slot=False,
                 )
+                lease = None
 
         try:
+            try:
+                lease = await self._acquire_budget_lease(
+                    budget, over_budget_ok=False, label=label, wait_for_release=True,
+                )
+            except WorkflowBudgetExceeded:
+                return None
             return await self._run_with_concurrency_permit(run_with_lease)
         finally:
-            if call_task is not None and not already_owned:
-                self._active_call_tasks.discard(call_task)
+            if lease is not None:
+                self.budget.release(lease)
+            self._finish_workflow_call(owner)
 
     async def _draft_findings_with_lease(
         self, prompt: str, *, label: str | None, budget: int | None
@@ -270,7 +285,7 @@ class WorkflowAgentsMixin:
             self._record_agent_failure(draft_label, exc)
             await self.log(f"draft failed ({label or 'draft'}): {exc}")
             return None
-        return submit_tool.captured
+        return submit_tool.captured_before(deadline)
 
     @staticmethod
     def _scout_ledger(session: Any) -> list[dict[str, Any]]:
@@ -327,14 +342,14 @@ class WorkflowAgentsMixin:
         return list(messages) if messages else []
 
     def _emit_commitment_terminus(
-        self, session: Any, label: str | None, submit_tool: SubmitFindingsTool, report: str | None
+        self, session: Any, label: str | None, captured: dict[str, Any] | None, report: str | None
     ) -> None:
         """Emit one ``commitment_terminus`` event per scout to orchestration.jsonl
         (no-op when no tracer is wired)."""
         state = getattr(session, "state", None)
         payload = commitment_terminus_payload(
             role=label,
-            captured=submit_tool.captured,
+            captured=captured,
             wind_down_done=bool(getattr(state, "wind_down_done", False)),
             used_tokens=int(getattr(state, "used_tokens", 0) or 0),
             max_budget_tokens=getattr(session, "max_budget_tokens", None),

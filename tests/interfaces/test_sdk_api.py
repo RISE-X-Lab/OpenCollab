@@ -173,6 +173,7 @@ def test_advanced_capabilities_live_in_small_opt_in_modules() -> None:
         # of it is asked of the environment rather than walked here.
         "build_repo_map_via_env",
         "docker_environment",
+        "docker_evaluation_workspace",
         "docker_isolation_provider",
         "local_environment",
         "worktree_environment",

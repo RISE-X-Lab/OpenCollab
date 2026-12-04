@@ -9,13 +9,18 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from opencollab.adapters._candidate_case_publish import (
+    _case_identity,
+    _case_move,
+    _case_targets,
+    _normalized_case_patch,
+)
+from opencollab.adapters._candidate_casepaths import _case_workspace_hint, _find_case_renames, _stage_case_renames
 from opencollab.adapters._env_worktree_submodules import _source_available_submodule_paths
 from opencollab.adapters._git_patch_bytes import _complete, _complete_patch, _patch_temporary
-from opencollab.adapters.git_patch import _submodule_patch_guard
+from opencollab.adapters.git_patch import _RAW_ATTRIBUTES, _submodule_patch_guard
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.patches import patch_paths, split_patch_blocks
-
-_RAW_ATTRIBUTES = "-text -eol -filter -ident -working-tree-encoding"
 
 
 def _git_prefix(workspace: str, strict: bool = False) -> str:
@@ -176,9 +181,16 @@ async def _physical_tree(
                 timeout=900,
             ), "physical candidate file enumeration")
             async with _physical_git(environment, workspace, strict=strict, metadata=metadata) as (git, _directory):
-                _complete(await environment.exec_cmd(
+                ignore_case = _complete(await environment.exec_cmd(
                     f"{git} read-tree {shlex.quote(base_revision)} && "
                     f"{git} update-index -z --index-info < {shlex.quote(staged_file)} && "
+                    f"{_case_workspace_hint(workspace, real_git)}",
+                    timeout=900,
+                ), "physical candidate index initialization").strip()
+                if ignore_case == "true":
+                    aliases = await _find_case_renames(environment, workspace, git, base_revision=base_revision)
+                    await _stage_case_renames(environment, workspace, git, aliases)
+                _complete(await environment.exec_cmd(
                     f"{git} add -u && "
                     f"if [ -s {shlex.quote(paths_file)} ]; then "
                     f"{git} --literal-pathspecs add --force --pathspec-from-file={shlex.quote(paths_file)} "
@@ -396,15 +408,39 @@ async def _replay_physical_tree(environment: Any, workspace: str, before: str, p
             f"mkdir -- {shlex.quote(snapshot)} && {physical} read-tree {shlex.quote(before)} && "
             f"{physical} checkout-index --all --prefix={shlex.quote(snapshot + '/')}", timeout=900,
         ), "worktree physical replay setup")
+        paths = patch_paths(patch)
+        aliases = await _case_targets(environment, snapshot, paths, repository=False)
+
+        async def apply(path: str) -> None:
+            _complete(await environment.exec_cmd(
+                f"{replay} read-tree {shlex.quote(before)} && "
+                f"{replay} apply --binary --whitespace=nowarn -- {shlex.quote(path)}", timeout=900,
+            ), "worktree physical patch replay")
+
         async with _patch_temporary(
             environment, workspace, patch, prefix=".worktree-replay-", suffix=".patch",
         ) as patch_file:
-            _complete(await environment.exec_cmd(
-                f"{replay} read-tree {shlex.quote(before)} && "
-                f"{replay} apply --binary --whitespace=nowarn -- {shlex.quote(patch_file)}", timeout=900,
-            ), "worktree physical patch replay")
+            if aliases:
+                async with _normalized_case_patch(
+                    environment, snapshot, physical, patch_file, paths, aliases,
+                    has_private_index=True, repository=False,
+                ) as (normalized, _worktree_paths, moves):
+                    if normalized is not None:
+                        await apply(normalized)
+                    for source, target in moves:
+                        identity = await _case_identity(environment, snapshot, source)
+                        await _case_move(environment, snapshot, source, target, identity)
+                _complete(await environment.exec_cmd(
+                    f"{physical} read-tree {shlex.quote(before)}", timeout=900,
+                ), "worktree physical replay index")
+                renames = await _find_case_renames(environment, snapshot, physical, repository=False)
+                await _stage_case_renames(environment, snapshot, physical, renames, repository=False)
+                removed = {old for old, _new in renames}
+                paths = [path for path in paths if path not in removed]
+            else:
+                await apply(patch_file)
         _complete(await environment.exec_cmd(
-            f"{physical} --literal-pathspecs add --all --force -- {shlex.join(patch_paths(patch))}", timeout=900,
+            f"{physical} --literal-pathspecs add --all --force -- {shlex.join(paths)}", timeout=900,
         ), "worktree replay contents capture")
         return _complete(await environment.exec_cmd(
             f"{physical} write-tree",

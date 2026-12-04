@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import logging
 import re
@@ -11,6 +12,8 @@ from dataclasses import replace
 from typing import Any, Awaitable, Callable
 
 from opencollab.application._anthropic_history import (
+    _RUN_FINAL_PROMPT_FIELD,
+    _anthropic_completion_messages,
     _anthropic_history_input,
     _capture_anthropic_snips,
     _edited_anthropic_history,
@@ -19,12 +22,16 @@ from opencollab.application._anthropic_history import (
     _strip_anthropic_thinking,
 )
 from opencollab.application._session_run_shared import (
+    _CONTEXT_WINDOW_LIMIT_REASON,
     _INCOMPLETE_RESPONSE_REASONS,
+    _OUTPUT_LIMIT_REASONS,
     _STRUCTURED_OUTPUT_TOOL,
     _WRITE_TOOLS,
     GenerationTimeoutError,
     _ContextOverflowStop,
+    _recorded_tool_call,
     _request_tool_names,
+    _RequestBudgetRecovery,
     _submit_tool_choice,
     _TeamBudgetStop,
     _TokenBudgetStop,
@@ -36,7 +43,8 @@ from opencollab.application._session_run_usage import (
     _normalize_completion_usage,
 )
 from opencollab.application._tool_loop_execution import _apply_completed_prefix_progress
-from opencollab.application.async_timeout import CallerTimeoutError, abandon_on_timeout
+from opencollab.application.async_timeout import CallerTimeoutError, abandon_on_timeout, await_owned_operation
+from opencollab.application.exception_notes import add_exception_note
 from opencollab.application.ports import (
     _NATIVE_COMPLETION_CAPABILITY,
     _NATIVE_REQUEST_ADMISSION,
@@ -48,6 +56,7 @@ from opencollab.application.ports import (
     _native_completion_controls,
     _NativeCompletionControls,
 )
+from opencollab.application.provider_failure import provider_rejected_output_limit
 from opencollab.application.shaping import ShaperPipeline
 from opencollab.application.shaping.pipeline import context_token_estimator
 from opencollab.application.steering import (
@@ -269,6 +278,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             else (self.state.pending_step_latency or 0.0)
         )
         submitted = self.state.submitted_summary
+        queued_submission = submitted is not None and self.state.pending_external_user_turn is not None
         if submitted is not None:
             # The assistant response also survives deferred work and reloads,
             # where the in-memory pending response has already been cleared.
@@ -279,12 +289,22 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             if isinstance(response_content, str):
                 response_content = response_content.strip()
             self.state.append_message({"role": "assistant", "content": submitted})
+            if queued_submission:
+                self.state.reset_for_user_turn()
+                self.reset_runtime_for_user_turn()
+                self._claim_followup_turn()
             if submitted and submitted != response_content:
                 await self.event_publisher.emit(self.event_factory.text_delta(submitted))
-        await self.finish_step(latency)
+        checkpoint_tools = queued_submission or (
+            submitted is None and (
+                self.state.pending_step_latency is not None
+                or (pending is not None and bool(pending.response.tool_calls))
+            )
+        )
+        await self.finish_step(latency, checkpoint_tools=checkpoint_tools)
         self.clear_pending_step()
         self._ensure_tool_environment_active()
-        if submitted is not None:
+        if submitted is not None and not queued_submission:
             self.state.submitted_summary = None
             self.state.transition_to(SessionPhase.DONE, reason="submitted")
             return
@@ -557,7 +577,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         elif steering is not None and self._requires_thinking_prefix():
             self.state.append_message(steering)
         preserve_history = self._requires_thinking_prefix()
-        history = _anthropic_history_input(self.state)
+        history = _anthropic_history_input(self.state, include_final_prompt=False)
         with _capture_anthropic_snips(self.state if preserve_history else None) as adopted_snips:
             messages = await self._shape_and_trace(history)
             snipped = adopted_snips(history, messages)
@@ -585,7 +605,7 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             context_token_estimator(self._context_pressure),
             _capture_anthropic_snips(self.state if preserve_history else None) as adopted_snips,
         ):
-            history = _anthropic_history_input(self.state)
+            history = _anthropic_history_input(self.state, include_final_prompt=False)
             forced = (
                 await ShaperPipeline((self.shaper,)).ashape(history, force=True)
                 if self.shaper is not None else history
@@ -649,7 +669,11 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             )
             try:
                 return await self._complete_with_choice(messages, tools, "auto", snipped_exchanges)
+            except (_TokenBudgetStop, _TeamBudgetStop):
+                raise
             except Exception as fallback_exc:
+                if self._is_context_overflow(fallback_exc) or self._is_retryable_provider_error(fallback_exc):
+                    raise fallback_exc from exc
                 if hasattr(exc, "add_note"):
                     exc.add_note(
                         "Retrying with tool_choice='auto' also failed: "
@@ -681,11 +705,15 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             extra.update(thinking=thinking, thinking_params=params)
         else:
             params = None
-        await self._prepare_request_budget(messages, tools, thinking=thinking, thinking_params=params)
-        if self._requires_thinking_prefix():
+        preserve_history = self._requires_thinking_prefix()
+        messages = await self._prepare_request_budget(
+            messages, tools, thinking=thinking, thinking_params=params, mark_final_prompt=preserve_history,
+        )
+        if preserve_history:
             messages = _remember_anthropic_history(self.state, messages, tools, snipped_exchanges)
+        request = _anthropic_completion_messages(messages) if preserve_history and self._run_control else messages
         max_output_tokens = self._request_output_limit(
-            messages, tools, thinking=thinking, thinking_params=params,
+            request, tools, thinking=thinking, thinking_params=params,
         )
         reasoning_effort = getattr(self.agent, "reasoning_effort", None)
         if reasoning_effort is not None:
@@ -693,8 +721,8 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         if getattr(self.llm, "supports_response_session_identity", False):
             extra["response_session_id"] = self._response_session_id
         try:
-            return await self._invoke_llm(
-                messages=messages,
+            return await self._invoke_with_budget_recovery(
+                messages=request,
                 tools=tools,
                 temperature=self.agent.temperature,
                 max_output_tokens=max_output_tokens,
@@ -703,16 +731,19 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         except Exception as exc:
             recovery = (
                 _recover_anthropic_history(self.state, messages, tools, exc)
-                if self._requires_thinking_prefix() else None
+                if preserve_history else None
             )
             if recovery is None:
                 raise
             rejected_by = type(exc).__name__
         messages, removed = recovery
-        await self._prepare_request_budget(messages, tools, thinking=thinking, thinking_params=params)
+        messages = await self._prepare_request_budget(
+            messages, tools, thinking=thinking, thinking_params=params, mark_final_prompt=True,
+        )
         messages = _remember_anthropic_history(self.state, messages, tools)
+        request = _anthropic_completion_messages(messages) if self._run_control else messages
         max_output_tokens = self._request_output_limit(
-            messages, tools, thinking=thinking, thinking_params=params,
+            request, tools, thinking=thinking, thinking_params=params,
         )
         payload = {
             "reason": "prefix_binding_mismatch", "removed_blocks": removed, "retry": 1,
@@ -728,8 +759,8 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
                 step_type="thinking_prefix_recovery",
                 payload={"aid": self.state.aid, "session_step": self.state.step_count, **payload},
             )
-        return await self._invoke_llm(
-            messages=messages,
+        return await self._invoke_with_budget_recovery(
+            messages=request,
             tools=tools,
             temperature=self.agent.temperature,
             max_output_tokens=max_output_tokens,
@@ -772,10 +803,12 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
 
     async def _prepare_request_budget(
         self, messages: list[dict], tools: list[dict] | None, *, thinking: bool,
-        thinking_params: dict[str, Any] | None = None,
-    ) -> None:
+        thinking_params: dict[str, Any] | None = None, mark_final_prompt: bool = False,
+    ) -> list[dict]:
         if self._run_control is None:
-            return
+            return messages
+        if any(message.get(_RUN_FINAL_PROMPT_FIELD) is True for message in messages):
+            messages = [message for message in messages if message.get(_RUN_FINAL_PROMPT_FIELD) is not True]
         _configured, minimum, reserved = self._request_budget_requirements(
             messages, tools, thinking=thinking, thinking_params=thinking_params,
         )
@@ -786,23 +819,33 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         if self._run_final_prompt is not None:
             prompt = {"role": "system", "content": self._run_final_prompt}
             if prompt not in messages:
-                messages.append(prompt)
+                if mark_final_prompt:
+                    prompt[_RUN_FINAL_PROMPT_FIELD] = True
+                return [*messages, prompt]
+        return messages
 
     def _request_output_limit(
         self, messages: list[dict], tools: list[dict] | None, *, thinking: bool,
         thinking_params: dict[str, Any] | None = None,
+        required_output_tokens: int = 0,
+        allow_budget_recovery: bool = True,
     ) -> int:
         if self._team_budget_exhausted is not None and self._team_budget_exhausted():
             raise _TeamBudgetStop
+        remaining_budget = self._remaining_request_budget()
         max_output_tokens, minimum_output_tokens, reserved_input_tokens = self._request_budget_requirements(
             messages, tools, thinking=thinking, thinking_params=thinking_params,
-            estimate_input=self.max_budget_tokens is not None or (
-                self._run_control is not None and self.hard_budget_tokens is not None
-            ),
+            estimate_input=remaining_budget is not None,
         )
-        remaining_budget = self.remaining_budget_tokens
+        minimum_output_tokens = max(minimum_output_tokens, required_output_tokens)
         if remaining_budget is not None:
             output_budget = remaining_budget - reserved_input_tokens
+            if allow_budget_recovery and self._request_budget_recovery is not None and self._reclaim_output_budget(
+                output_budget, minimum_output_tokens, max_output_tokens,
+            ):
+                remaining_budget = self._remaining_request_budget()
+                assert remaining_budget is not None
+                output_budget = remaining_budget - reserved_input_tokens
             if output_budget < minimum_output_tokens:
                 raise _TokenBudgetStop(
                     reserved_input_tokens=reserved_input_tokens, remaining_budget=remaining_budget,
@@ -810,6 +853,130 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
                 )
             max_output_tokens = min(max_output_tokens, output_budget)
         return max_output_tokens
+
+    def _remaining_request_budget(self) -> int | None:
+        remaining = self.remaining_budget_tokens
+        if remaining is not None and self._preserve_submit_reserve and not self.state.wind_down_done:
+            remaining -= self._commit_reserve
+        shared = self._team_budget_remaining() if self._team_budget_remaining is not None else None
+        if shared is None:
+            return remaining
+        return shared if remaining is None else min(remaining, shared)
+
+    def _budget_recovery_authority(self) -> _RequestBudgetRecovery | None:
+        control = self._run_control
+        if self.max_budget_tokens != self.hard_budget_tokens:
+            return None
+        if control is not None and (
+            control.initial_soft_budget_tokens is not None or control.decide_budget is not None
+        ):
+            return None
+        return self._request_budget_recovery
+
+    def _reclaim_output_budget(self, output: int, minimum_output: int, configured_output: int) -> bool:
+        recovery = self._budget_recovery_authority()
+        if recovery is None:
+            return False
+        if not recovery.observed:
+            recovery.available()
+            recovery.observed = True
+        if output >= minimum_output:
+            return False
+        return self._claim_request_budget(
+            minimum_output - output, max(configured_output, minimum_output) - output,
+        )
+
+    def _claim_request_budget(self, minimum: int, preferred: int) -> bool:
+        recovery = self._budget_recovery_authority()
+        if recovery is None:
+            return False
+        self._raise_if_run_cancelled()
+        grant = recovery.claim(minimum, preferred)
+        if grant is None:
+            return False
+        self.max_budget_tokens = grant
+        self.hard_budget_tokens = grant
+        return True
+
+    async def _invoke_with_budget_recovery(
+        self, *, messages: list[dict], tools: list[dict] | None, max_output_tokens: int, **kwargs: Any,
+    ) -> CompletionResponse:
+        start = time.monotonic()
+        response = await self._invoke_llm(
+            messages=messages, tools=tools, max_output_tokens=max_output_tokens, **kwargs,
+        )
+        first_reply_at = time.monotonic()
+        recovery = self._budget_recovery_authority()
+        if response.finish_reason not in _OUTPUT_LIMIT_REASONS or recovery is None:
+            return response
+        configured, minimum, reserved = self._request_budget_requirements(
+            messages, tools, thinking=kwargs.get("thinking", False), thinking_params=kwargs.get("thinking_params"),
+        )
+        remaining = self._remaining_request_budget()
+        if remaining is None or max_output_tokens >= configured:
+            return response
+        original_text = response.content.strip() if isinstance(response.content, str) else ""
+        user_text = bool(original_text) and not getattr(response, "content_from_reasoning", False)
+        partial_answer = user_text and not getattr(response, "content_from_commentary", False)
+        # Keep shared capacity available for later roles once this one has an answer to deliver.
+        replay_room = remaining if partial_answer else remaining + recovery.available()
+        retry_limit = min(configured, replay_room - reserved)
+        if retry_limit <= max_output_tokens or retry_limit < minimum:
+            return response
+        missing = reserved + retry_limit - remaining
+        if missing > 0 and not self._claim_request_budget(missing, missing):
+            return response
+        retry_started = time.monotonic()
+        if user_text:
+            self._budget_replay_partial = (first_reply_at, response.content)
+        try:
+            self._raise_if_run_cancelled()
+            replacement = await self._invoke_llm(
+                messages=messages, tools=tools, max_output_tokens=retry_limit,
+                required_output_tokens=retry_limit, allow_budget_recovery=not partial_answer, **kwargs,
+            )
+        except BaseException as exc:
+            if not isinstance(exc, asyncio.CancelledError):
+                self._budget_replay_partial = None
+            if isinstance(exc, (_TokenBudgetStop, _TeamBudgetStop)):
+                return response
+            recoverable = isinstance(exc, Exception) and (
+                isinstance(exc, GenerationTimeoutError)
+                or self._is_context_overflow(exc)
+                or self._is_retryable_provider_error(exc)
+                or provider_rejected_output_limit(exc, retry_limit=retry_limit)
+            )
+            if recoverable and not self._run_cancellation_requested():
+                logger.warning("completion budget retry failed on aid=%s (%s)", self.state.aid, type(exc).__name__)
+                return response
+            try:
+                self.record_llm_trace(response, retry_started - start, purpose="budget_recovery")
+            except Exception as trace_error:
+                add_exception_note(exc, f"completion trace failed: {type(trace_error).__name__}")
+            if recoverable:
+                self._raise_if_run_cancelled()
+            raise
+        self._budget_replay_partial = None
+        replacement_text = replacement.content.strip() if isinstance(replacement.content, str) else ""
+        replacement_has_text = bool(replacement_text)
+        if user_text:
+            replacement_has_text = replacement_has_text and not getattr(replacement, "content_from_reasoning", False)
+        if partial_answer:
+            replacement_has_text = replacement_has_text and not getattr(replacement, "content_from_commentary", False)
+            if replacement.finish_reason == _CONTEXT_WINDOW_LIMIT_REASON:
+                replacement_has_text = replacement_has_text and (
+                    len(replacement_text) > len(original_text) and replacement_text.startswith(original_text)
+                )
+            elif replacement.finish_reason in _OUTPUT_LIMIT_REASONS:
+                replacement_has_text = replacement_has_text and len(replacement_text) >= len(original_text)
+        replacement_has_action = (
+            replacement.tool_calls and replacement.finish_reason not in _INCOMPLETE_RESPONSE_REASONS
+        )
+        if replacement.finish_reason != "content_filter" and not (replacement_has_text or replacement_has_action):
+            self.record_llm_trace(replacement, time.monotonic() - retry_started, purpose="budget_recovery")
+            return response
+        self.record_llm_trace(response, retry_started - start, purpose="budget_recovery")
+        return replacement
 
     @property
     def remaining_budget_tokens(self) -> int | None:
@@ -896,11 +1063,23 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
     def _revalidate_request(
         self, messages: list[dict], tools: list[dict] | None, *, thinking: bool = False,
         thinking_params: dict[str, Any] | None = None,
+        required_output_tokens: int = 0,
+        allow_budget_recovery: bool = True,
     ) -> int:
         self._raise_if_run_cancelled()
         return self._request_output_limit(
             messages, tools, thinking=thinking, thinking_params=thinking_params,
+            required_output_tokens=required_output_tokens, allow_budget_recovery=allow_budget_recovery,
         )
+
+    async def _checkpoint_history_summary(self, segment: list[dict], summary: str) -> None:
+        if not segment:
+            return
+        self.state.history_summary = copy.deepcopy(segment), summary
+        if self.provider_usage_checkpoint is not None:
+            checkpoint = self.provider_usage_checkpoint()
+            if checkpoint is not None:
+                await await_owned_operation(checkpoint, propagate_cancellation=True)
 
     async def _invoke_summary(
         self, complete: Callable[..., Awaitable[CompletionResponse]], messages: list[dict],
@@ -911,7 +1090,9 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             messages = _strip_anthropic_thinking(messages)
         thinking = kwargs.get("thinking", False)
         thinking_params = kwargs.get("thinking_params")
-        await self._prepare_request_budget(messages, None, thinking=thinking, thinking_params=thinking_params)
+        messages = await self._prepare_request_budget(
+            messages, None, thinking=thinking, thinking_params=thinking_params,
+        )
         max_output_tokens = self._request_output_limit(
             messages, None, thinking=thinking, thinking_params=thinking_params,
         )
@@ -942,14 +1123,14 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             })
 
         def account_response(response: CompletionResponse) -> None:
-            input_tokens, _total_tokens = _normalize_completion_usage(response.usage)
             usage_accounting.finish(
                 response.usage, purpose="summary", late=abandoned,
                 response=response,
             )
             self.state.add_markup_recovered(getattr(response.usage, "markup_recovered", 0))
-            self.state.set_context_tokens(input_tokens)
-            self.record_llm_trace(response, time.monotonic() - start, purpose="summary", thinking=thinking)
+            self.record_llm_trace(
+                response, time.monotonic() - start, purpose="summary", thinking=thinking, late=abandoned,
+            )
 
         async def complete_owned() -> CompletionResponse:
             try:
@@ -968,16 +1149,18 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             operation = _with_native_completion_controls(operation, scope)
         owner = asyncio.create_task(operation)
         self._track_provider_task(owner)
+        summary_error: Exception | None = None
         try:
             if self._per_call_timeout is None:
                 await asyncio.wait({owner})
-                return owner.result()
-            return await abandon_on_timeout(
-                owner, self._per_call_timeout,
-                late_task_tracker=self._mark_provider_task_draining,
-                late_result_handler=self._provider_task_done,
-                start_event=admitted,
-            )
+                response = owner.result()
+            else:
+                response = await abandon_on_timeout(
+                    owner, self._per_call_timeout,
+                    late_task_tracker=self._mark_provider_task_draining,
+                    late_result_handler=self._provider_task_done,
+                    start_event=admitted,
+                )
         except CallerTimeoutError as exc:
             abandoned = True
             raise GenerationTimeoutError(
@@ -990,8 +1173,29 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
                     owner.cancel()
                 self._mark_provider_task_draining(owner)
             raise
+        except Exception as exc:
+            summary_error = exc
+            raise
+        else:
+            input_tokens, _total_tokens = _normalize_completion_usage(response.usage)
+            self.state.set_context_tokens(input_tokens)
+        finally:
+            # A failed summary can also be followed by a paid answer request.
+            if not abandoned and usage_accounting.tokens and self.provider_usage_checkpoint is not None:
+                try:
+                    checkpoint = self.provider_usage_checkpoint()
+                    if checkpoint is not None:
+                        await await_owned_operation(checkpoint, propagate_cancellation=True)
+                except Exception as checkpoint_error:
+                    if summary_error is None:
+                        raise
+                    add_exception_note(summary_error, f"summary usage checkpoint failed: {checkpoint_error}")
+        return response
 
-    async def _invoke_llm(self, *, max_output_tokens: int, **kwargs: Any) -> CompletionResponse:
+    async def _invoke_llm(
+        self, *, max_output_tokens: int, required_output_tokens: int = 0,
+        allow_budget_recovery: bool = True, **kwargs: Any,
+    ) -> CompletionResponse:
         """Bound one provider generation by ``_per_call_timeout``.
 
         ``None`` disables the ceiling. Expiry raises ``GenerationTimeoutError``
@@ -1003,21 +1207,29 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         protected_call = self.state.wind_down_done
         usage_accounting = _CompletionUsageAccounting(self, protected_call=protected_call)
         complete = self.llm.complete
+
+        def revalidate() -> int:
+            return self._revalidate_request(
+                kwargs["messages"], kwargs.get("tools"), thinking=kwargs.get("thinking", False),
+                thinking_params=kwargs.get("thinking_params"), required_output_tokens=required_output_tokens,
+                allow_budget_recovery=allow_budget_recovery,
+            )
+
         admitted, scope = self._add_completion_controls(
             complete, kwargs, max_output_tokens=max_output_tokens,
-            usage_accounting=usage_accounting,
-            revalidate=lambda: self._revalidate_request(
-                kwargs["messages"], kwargs.get("tools"), thinking=kwargs.get("thinking", False),
-                thinking_params=kwargs.get("thinking_params"),
-            ),
+            usage_accounting=usage_accounting, revalidate=revalidate,
         )
         if scope is not None:
             kwargs["messages"] = scope.prepare_messages(kwargs["messages"])
         late_accounted = False
+        started = time.monotonic()
+        request_fields = self._llm_trace_request_fields() if self.tracer else None
 
         async def complete_owned() -> CompletionResponse:
             nonlocal late_accounted
             try:
+                if required_output_tokens:
+                    revalidate()
                 response = await _complete_with_error_usage(
                     self, complete, usage_accounting=usage_accounting, **kwargs,
                 )
@@ -1036,12 +1248,21 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
                 self._provider_task_done(task)
             else:
                 self._record_late_provider_result(task, accounting=usage_accounting)
+            if self.tracer and not task.cancelled() and task.exception() is None:
+                try:
+                    self.record_llm_trace(
+                        task.result(), time.monotonic() - started,
+                        purpose="completion", thinking=kwargs.get("thinking"),
+                        late=True, request_fields=request_fields,
+                    )
+                except Exception:
+                    logger.exception("late completion trace failed for aid=%s", self.state.aid)
 
         operation = complete_owned()
         if scope is not None or _native_completion_controls.get() is not None:
             operation = _with_native_completion_controls(operation, scope)
         try:
-            response = await operation if self._per_call_timeout is None else await abandon_on_timeout(
+            response = await abandon_on_timeout(
                 operation,
                 self._per_call_timeout,
                 task_tracker=self._track_provider_task,
@@ -1058,9 +1279,10 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
 
     async def _start_llm_step(self) -> None:
         """Record one step immediately before the first provider attempt."""
-        if self._llm_step_started:
+        if self.state.llm_step_started:
             return
         self.state.advance_step()
+        self.state.llm_step_started = True
         await self.event_publisher.emit(
             self.event_factory.step_start(self.state.step_count)
         )
@@ -1081,7 +1303,6 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
             flush = getattr(self.tracer, "flush", None)
             if callable(flush):
                 flush()
-        self._llm_step_started = True
 
     async def _stop_on_context_overflow(self) -> None:
         """Graceful terminal stop when a prompt overflows the model window even
@@ -1097,16 +1318,29 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         self.clear_pending_step()
         self.state.transition_to(SessionPhase.STOPPED, reason=reason)
 
+    def _append_visible_assistant_text(self, response: CompletionResponse) -> str | None:
+        content = response.content
+        phase = getattr(response, "content_phase", None)
+        commentary = getattr(response, "commentary", None)
+        if not isinstance(content, str) or not content.strip():
+            content = commentary
+            phase = "commentary"
+        elif phase != "commentary" and isinstance(commentary, str) and commentary.strip():
+            self.state.append_message({"role": "assistant", "content": commentary, "phase": "commentary"})
+        if not isinstance(content, str) or not content.strip():
+            return None
+        message = {"role": "assistant", "content": content}
+        if phase is not None:
+            message["phase"] = phase
+        self.state.append_message(message)
+        return content
+
     def append_assistant_message(self, response: CompletionResponse) -> None:
-        has_content = (
-            isinstance(response.content, str)
-            and bool(response.content.strip())
-        )
         # Keep interrupted calls out of the transcript and later tool execution.
         if response.finish_reason in _INCOMPLETE_RESPONSE_REASONS:
-            if has_content:
-                self.state.append_message({"role": "assistant", "content": response.content})
+            self._append_visible_assistant_text(response)
             return
+        has_content = isinstance(response.content, str) and bool(response.content.strip())
         # An empty-stop turn (no content, no tool calls) would append a bare
         # ``{"role": "assistant"}`` message that some providers reject on the
         # next request. Skip it — handle_pending_response decides retry-vs-DONE.
@@ -1122,12 +1356,15 @@ class _SessionRunCompletionMixin(_SessionRunTraceMixin):
         if has_content:
             assistant_msg["content"] = response.content
         if response.tool_calls:
-            assistant_msg["tool_calls"] = response.tool_calls
+            assistant_msg["tool_calls"] = [_recorded_tool_call(call) for call in response.tool_calls]
         provider_items = getattr(response, "provider_items", None)
         if provider_items:
             assistant_msg["response_items"] = provider_items
         self._context_pressure.observe_output(assistant_msg, response.usage)
         self.state.append_message(assistant_msg)
 
-    async def finish_step(self, latency: float) -> None:
-        await self.event_publisher.emit(self.event_factory.step_end(self.state.step_count, latency))
+    async def finish_step(self, latency: float, *, checkpoint_tools: bool = False) -> None:
+        event = self.event_factory.step_end(self.state.step_count, latency)
+        await self.event_publisher.emit(event)
+        if checkpoint_tools and self.tool_step_checkpoint is not None:
+            await self.tool_step_checkpoint(event)

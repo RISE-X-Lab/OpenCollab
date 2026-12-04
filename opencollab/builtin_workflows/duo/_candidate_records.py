@@ -24,7 +24,7 @@ def _public_record(record: dict[str, Any]) -> dict[str, Any]:
         "exit_code": record.get("exit_code"),
         "verified": record.get("verified") is True,
     }
-    for field in ("applicability", "post_test_edits", "post_test_commands"):
+    for field in ("applicability", "post_test_edits", "post_test_commands", "timed_out", "failure_unconfirmed"):
         if field in record:
             public[field] = copy.deepcopy(record[field])
     return public
@@ -48,17 +48,42 @@ def _record_key(record: dict[str, Any]) -> tuple[str, str, str]:
         str(record.get("command") or "").strip(),
     )
 
-def _record_state(record: dict[str, Any]) -> str | None:
+def _record_state(record: dict[str, Any], *, unverified_is_incomplete: bool = False) -> str | None:
     if record.get("applicability", "current") != "current":
         return None
     exit_code = record.get("exit_code")
     if not all(_record_key(record)) or isinstance(exit_code, bool) or not isinstance(exit_code, int):
         return None
-    if exit_code == 0 and record.get("verified") is True:
-        return "green"
-    if exit_code != 0 and record.get("verified") is False:
+    if record.get("timed_out") is True or record.get("failure_unconfirmed") is True:
+        return "incomplete"
+    if exit_code == 0:
+        if record.get("verified") is True:
+            return "green"
+        return "incomplete" if unverified_is_incomplete else None
+    if record.get("verified") is False:
         return "red"
     return None
+
+def _verified_for_budget_fallback(candidate: CandidateRun) -> bool:
+    if not candidate.effective_diff.strip() or candidate.lifecycle_errors:
+        return False
+    passed = False
+    incomplete: set[tuple[str, str, str, str | None]] = set()
+    for record in candidate.test_records:
+        if not isinstance(record, dict):
+            continue
+        state = _record_state(_public_record(record), unverified_is_incomplete=True)
+        if state is None:
+            continue
+        if state == "red" or record.get("failure_reported") is True:
+            return False
+        key = (*_record_key(record), record.get("workspace"))
+        if state == "green":
+            passed = True
+            incomplete.discard(key)
+        else:
+            incomplete.add(key)
+    return passed and not incomplete
 
 def _public_red_winner(
     candidate_a: CandidateRun,
@@ -93,8 +118,8 @@ async def _adopt(
     order = [winner, *(label for label in ("A", "B") if label != winner)]
     attempts: list[str] = []
     for label in order:
-        candidate = candidates[label]
-        if not candidate.effective_diff.strip():
+        candidate = candidates.get(label)
+        if candidate is None or not candidate.effective_diff.strip():
             continue
         attempts.append(label)
         try:

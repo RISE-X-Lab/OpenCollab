@@ -10,6 +10,7 @@ from opencollab.bootstrap.programmatic import (
     local_environment,
     worktree_environment,
 )
+from opencollab.bootstrap.reconstruct import docker_evaluation_workspace
 from opencollab.bootstrap.vm import VMConnection, VMEnvironment, VMResource, vm_isolation_provider
 
 __all__ = [
@@ -23,6 +24,7 @@ __all__ = [
     "attach_container",
     "build_repo_map_via_env",
     "docker_environment",
+    "docker_evaluation_workspace",
     "docker_isolation_provider",
     "local_environment",
     "worktree_environment",

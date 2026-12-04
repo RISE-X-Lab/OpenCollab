@@ -18,11 +18,11 @@ from opencollab.adapters.env import Environment, LocalEnvironment
 from opencollab.adapters.llm import LLMClient, is_context_overflow_error
 from opencollab.adapters.llm.anthropic_provider import _anthropic_thinking_is_always_on
 from opencollab.adapters.llm.providers import is_anthropic
-from opencollab.adapters.llm.retry import RetryTimeBudget
+from opencollab.adapters.llm.retry import RetryTimeBudget, is_retryable_error
 from opencollab.adapters.skills.file_skill_store import FileSkillStore
 from opencollab.adapters.skills.null_skill_store import NullSkillStore
 from opencollab.adapters.storage import SessionStore
-from opencollab.application.autosave import AutoSaveSubscriber
+from opencollab.application.autosave import AutoSaveSubscriber, PrepareSave
 from opencollab.application.compaction_summary import ReadTimeSummarizer
 from opencollab.application.event_bus import EventBus
 from opencollab.application.exception_notes import add_exception_note
@@ -146,6 +146,7 @@ def _build_summarizer(
     provider_retry_budget: Any | None = None,
     completion_handler: Callable[..., Awaitable[Any]] | None = None,
     output_limit: Callable[..., int] | None = None,
+    on_summary: Callable[[list[dict[str, Any]], str], Awaitable[None]] | None = None,
 ) -> ReadTimeSummarizer:
     """Build the read-time summarizer that powers ``AutoCompactShaper``.
 
@@ -231,6 +232,7 @@ def _build_summarizer(
         return output_limit(
             request, None, thinking=summary_extra.get("thinking", False),
             thinking_params=summary_extra.get("thinking_params"),
+            allow_budget_recovery=False,
         )
 
     context_window = getattr(resolved_llm, "context_window", lambda: None)()
@@ -242,6 +244,7 @@ def _build_summarizer(
         max_output_tokens=max_output_tokens,
         estimate_tokens=_estimate_summary_tokens,
         output_limit=_summary_output_limit if output_limit is not None else None,
+        on_summary=on_summary,
     )
 
 
@@ -436,14 +439,13 @@ def build_session_runtime(
     provider_retry_budget: Any | None = None,
     store: SessionStorePort | None = None,
     auto_save_callback: Callable[[], None] | None = None,
-    auto_save_prepare_callback: Callable[
-        [], Callable[[], None] | None
-    ] | None = None,
+    auto_save_prepare_callback: PrepareSave | None = None,
     aid: int = -1,
     seed_user_messages: list[dict[str, Any]] | None = None,
     seed_system_messages: list[dict[str, Any]] | None = None,
     shaper: ShaperPort | None = None,
     team_budget_exhausted: Callable[[], bool] | None = None,
+    team_budget_remaining: Callable[[], int | None] | None = None,
     agent_profile: Any | None = None,
     context_policy: ContextPolicy | None = None,
     run_id: str | None = None,
@@ -523,6 +525,7 @@ def build_session_runtime(
             max_steps=max_steps,
             shaper=shaper,
             team_budget_exhausted=team_budget_exhausted,
+            team_budget_remaining=team_budget_remaining,
             run_control=run_control,
             run_id=run_id,
             # The context-overflow classifier lives in the adapter layer; injected
@@ -530,6 +533,7 @@ def build_session_runtime(
             # boundary pattern as the team-budget predicate). Enables the
             # force-compact-and-retry + graceful-stop safety net in ``call_llm``.
             is_context_overflow=is_context_overflow_error,
+            is_retryable_provider_error=is_retryable_error,
             # Cooperative per-generation ceiling: bound a single model call to the
             # configured provider timeout so one slow (thinking) generation cannot
             # eat the whole run wall (P7).
@@ -546,6 +550,7 @@ def build_session_runtime(
             provider_retry_budget,
             completion_handler=runner._invoke_summary,
             output_limit=runner._request_output_limit,
+            on_summary=runner._checkpoint_history_summary if auto_save_path else None,
         )
         shaper_options = resolved_context.shaper_options()
         shaper_options["max_output_tokens"] = getattr(agent, "max_tokens_per_step", DEFAULT_MAX_TOKENS_PER_STEP)

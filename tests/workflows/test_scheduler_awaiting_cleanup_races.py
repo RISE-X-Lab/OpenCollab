@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 
 import pytest
 
@@ -178,6 +179,10 @@ def test_cleanup_does_not_release_pool_while_session_owned_task_survives():
         finally:
             release.set()
             await asyncio.wait_for(owner, timeout=0.5)
+        deferred = scheduler._deferred_worktree_release
+        assert deferred is not None
+        await asyncio.wait_for(asyncio.shield(deferred), timeout=0.5)
+        assert pool.release_calls == 1
 
     run(scenario())
 
@@ -253,6 +258,26 @@ def test_cleanup_surfaces_synchronous_worktree_release_failure():
         ) as caught:
             await scheduler.cleanup(cleanup_timeout=0.01)
         assert "worktree pool" in str(caught.value)
+
+    run(scenario())
+
+
+def test_cleanup_keeps_the_original_transport_close_error():
+    failure = OSError(errno.EIO, "reviewer transport close failed")
+
+    class Reviewer(ScriptedSession):
+        async def aclose(self):
+            raise failure
+
+    lead = ScriptedSession("lead", [])
+    scheduler, _ = build_scheduler(lead, [])
+    scheduler._sessions[1] = Reviewer("reviewer", [])
+
+    async def scenario():
+        with pytest.raises(RuntimeError, match="session resource close failed") as caught:
+            await scheduler.cleanup()
+        assert caught.value.__cause__ is failure
+        assert "worktree pool release skipped" in str(caught.value)
 
     run(scenario())
 
@@ -397,6 +422,38 @@ def test_cleanup_uses_public_revoke_on_slotted_environment():
     run(scenario())
     assert environment.revoked is True
     assert environment.abort_calls == 1
+
+@pytest.mark.parametrize("share_entry", [False, True])
+async def test_entry_capture_distinguishes_shared_and_independent_worktree_abort(share_entry):
+    class RecordingEnvironment:
+        def __init__(self):
+            self.operations = []
+
+        def revoke(self):
+            self.operations.append("revoke")
+
+        async def abort(self):
+            self.operations.append("abort")
+
+        async def abort_execution(self):
+            self.operations.append("abort_execution")
+
+    entry = RecordingEnvironment()
+    sibling = entry if share_entry else RecordingEnvironment()
+    lead = ScriptedSession("lead", [])
+    reviewer = ScriptedSession("reviewer", [])
+    lead.env, reviewer.env = entry, sibling
+    scheduler, _ = build_scheduler(lead, [reviewer])
+    scheduler._sessions[1] = reviewer
+    scheduler.preserve_entry_changes = True
+    scheduler._entry_patch_capturing = True
+
+    assert await scheduler._abort_session_environments({0, 1}, timeout=0.5)
+    if share_entry:
+        assert entry.operations == ["revoke", "abort_execution"]
+    else:
+        assert entry.operations == []
+        assert sibling.operations == ["revoke", "abort"]
 
 def test_spawn_blocked_in_acquire_cannot_resurrect_after_cleanup():
     class BlockingAcquirePool:

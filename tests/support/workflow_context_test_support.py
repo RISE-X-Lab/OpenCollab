@@ -6,7 +6,20 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
+from opencollab.application.session import Session
 from opencollab.domain.session import TurnEnforcementState
+
+
+def reserve_request_tokens_until(monkeypatch, prompt: str, tokens: int, released: asyncio.Event) -> None:
+    """Temporarily reduce request capacity inside an already granted session allowance."""
+    add_user_message = Session.add_user_message
+
+    async def add_with_reservation(session: Session, content: str) -> None:
+        if content == prompt:
+            session.runner.budget_reservations.append(lambda: 0 if released.is_set() else tokens)
+        await add_user_message(session, content)
+
+    monkeypatch.setattr(Session, "add_user_message", add_with_reservation)
 
 
 class FakeState:

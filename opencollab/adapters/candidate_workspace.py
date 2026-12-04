@@ -14,6 +14,13 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from opencollab.adapters._candidate_adoption import _mounted_recovery_paths
+from opencollab.adapters._candidate_casepaths import (
+    _capture_case_renames,
+    _case_key,
+    _case_rename_files,
+    _case_workspace_hint,
+    _seed_case_rename_index,
+)
 from opencollab.adapters._candidate_increment import _apply_increment as _apply_increment
 from opencollab.adapters._candidate_increment import _safe_path
 from opencollab.adapters._candidate_physical import (
@@ -28,7 +35,7 @@ from opencollab.adapters._candidate_physical import (
     _submodule_base_tree,
     _tree_patch,
 )
-from opencollab.adapters._candidate_source import _source_snapshot
+from opencollab.adapters._candidate_source import _apply_owned_source_patch, _source_snapshot, _strict_worktree_patch
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters._env_local import LocalEnvironment
 from opencollab.adapters._env_process import ProcessCleanupError
@@ -39,12 +46,13 @@ from opencollab.adapters._git_patch_bytes import _patch_temporary as _candidate_
 from opencollab.adapters.env import DockerWorkspaceEnvironment
 from opencollab.adapters.git_patch import (
     _git_command_and_config_guard,
+    _stage_case_rename_command,
     _submodule_patch_guard,
     _submodule_status_command,
-    guarded_staged_diff_command,
 )
 from opencollab.application.async_timeout import await_owned_operation
 from opencollab.application.exception_notes import add_exception_note
+from opencollab.patches import patch_paths
 
 CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS = 900.0
 
@@ -266,22 +274,25 @@ class _CandidateLease:
             )
             # Stage the current contents in an owned temporary index. Candidate
             # commits and index resets leave the same delivered file changes.
-            _complete(
+            ignore_case = _complete(
                 await self.base_environment.exec_cmd(
-                    f"{git} read-tree HEAD && {git} add --all -- .",
+                    f"{git} read-tree HEAD && {git} add --all -- . && "
+                    f"{_case_workspace_hint(self.candidate_workspace, git)}",
                     timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
                 ),
                 "candidate contents capture",
-            )
+            ).strip()
+            if ignore_case == "true":
+                await _capture_case_renames(self.base_environment, self.candidate_workspace, git)
             original_git = f"git -C {shlex.quote(self.candidate_workspace)}"
-            known = _complete(
-                await self.base_environment.exec_cmd(
-                    f"{original_git} ls-tree -r --name-only -z {shlex.quote(self.base_revision)} "
-                    f"&& {original_git} ls-files --cached -z",
-                    timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
-                ),
-                "candidate known paths",
-            )
+            known: set[str] = set()
+            for query in (f"ls-tree -r --name-only -z {shlex.quote(self.base_revision)}", "ls-files --cached -z"):
+                known.update(_complete(
+                    await self.base_environment.exec_cmd(
+                        f"{original_git} {query}", timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
+                    ),
+                    "candidate known paths",
+                ).split("\0"))
             remaining = _complete(
                 await self.base_environment.exec_cmd(
                     f"{git} ls-files --others -z",
@@ -292,7 +303,7 @@ class _CandidateLease:
             # Retain existing source and staged files when new ignore rules hide
             # them. The remaining listing supplies current files, so deletions
             # and file/directory replacements follow their actual contents.
-            omitted = sorted(set(known.split("\0")).intersection(remaining.split("\0")) - {""})
+            omitted = sorted(known.intersection(remaining.split("\0")) - {""})
             if omitted:
                 async with _candidate_temporary(
                     self.base_environment, self.source_workspace,
@@ -473,16 +484,20 @@ class EnvCandidateWorkspace:
                 f"GIT_INDEX_FILE={shlex.quote(source_index)} "
                 f"git --no-optional-locks -c core.filemode=true -C {shlex.quote(repository_root)}"
             )
-            _complete(
-                await self._environment.exec_cmd(
-                    f"{git} read-tree {shlex.quote(base_revision)} && "
-                    f"{repository_git} ls-files --stage -z > {shlex.quote(source_paths)} && "
-                    f"{git} update-index -z --index-info < {shlex.quote(source_paths)} && "
-                    f"{git} add -u",
-                    timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
-                ),
-                "candidate source contents staging",
+            aliases = await _seed_case_rename_index(
+                self._environment, repository_root, git, base_revision, worktree_git=repository_git,
             )
+            async with _case_rename_files(self._environment, repository_root, aliases) as names:
+                recase = _stage_case_rename_command(git, names) + " && " if names else ""
+                _complete(
+                    await self._environment.exec_cmd(
+                        f"{repository_git} ls-files --stage -z > {shlex.quote(source_paths)} && "
+                        f"{git} update-index -z --index-info < {shlex.quote(source_paths)} && "
+                        f"{recase}{git} add -u",
+                        timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
+                    ),
+                    "candidate source contents staging",
+                )
             await _assert_patchable_submodules(
                 self._environment, repository_root, base_revision,
                 index_file=source_index, reject_ignored_untracked=False,
@@ -558,18 +573,10 @@ class EnvCandidateWorkspace:
             *await _mounted_recovery_paths(self._environment, repository_root),
         )
         if strict_capture:
-            source_patch = await _complete_patch(
-                await self._environment.exec_cmd(
-                    f"cd -- {shlex.quote(repository_root)} && "
-                    + guarded_staged_diff_command(
-                        base_revision=base_revision,
-                        reject_ignored_untracked=False,
-                        exclude_untracked_paths=source_untracked,
-                    ),
-                    timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
-                ),
-                "team source contents capture", self._environment, repository_root,
-                base_revision, None, captured_blobs=True,
+            source_patch = await _strict_worktree_patch(
+                self._environment, repository_root, base_revision,
+                operation="team source contents capture", timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
+                untracked_exclusions=source_untracked, reject_ignored_untracked=False,
             )
         async with AsyncExitStack() as capture_resources:
             converted = await _has_worktree_conversions(
@@ -640,18 +647,6 @@ class EnvCandidateWorkspace:
                     timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
                 )
                 _complete(result, f"candidate worktree setup for {label}")
-                candidate_workspace = path
-                if workspace_prefix:
-                    candidate_workspace = posixpath.join(path, _safe_path(workspace_prefix))
-                    _complete(
-                        await self._environment.exec_cmd(
-                            f"mkdir -p -- {shlex.quote(candidate_workspace)}",
-                            timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
-                        ),
-                        "candidate workspace directory",
-                    )
-                lease.environment = await self._candidate_environment(candidate_workspace)
-                await lease.environment.setup()
                 if isinstance(self._environment, LocalEnvironment):
                     source_repository = os.path.realpath(repository_root)
                     source_workspace = os.path.realpath(self._workspace)
@@ -660,6 +655,31 @@ class EnvCandidateWorkspace:
                             raise RuntimeError("candidate source workspace is outside its Git repository")
                     except ValueError as exc:
                         raise RuntimeError("candidate source workspace is outside its Git repository") from exc
+
+                candidate_workspace = posixpath.join(path, _safe_path(workspace_prefix)) if workspace_prefix else path
+
+                async def start_environment() -> None:
+                    if workspace_prefix:
+                        _complete(
+                            await self._environment.exec_cmd(
+                                f"mkdir -p -- {shlex.quote(candidate_workspace)}",
+                                timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
+                            ),
+                            "candidate workspace directory",
+                        )
+                    lease.environment = await self._candidate_environment(candidate_workspace)
+                    await lease.environment.setup()
+
+                # Source materialization can replace a scoped local directory.
+                scope = _case_key(workspace_prefix.rstrip("/"))
+                defer_anchor = isinstance(self._environment, LocalEnvironment) and bool(scope) and (
+                    source_capture is not None or any(
+                        relative == scope or relative.startswith(scope + "/") or scope.startswith(relative + "/")
+                        for relative in map(_case_key, patch_paths(source_patch))
+                    )
+                )
+                if not defer_anchor:
+                    await start_environment()
 
                 async def git_in(workspace: str, *arguments: str) -> Any:
                     return await self._environment.exec_cmd(
@@ -702,22 +722,13 @@ class EnvCandidateWorkspace:
                         self._environment, repository_root, source_patch,
                         prefix=".candidate-source-", suffix=".patch",
                     ) as source_file:
-                        apply_command = (
-                            f"git -C {shlex.quote(path)} apply --index --binary --whitespace=nowarn "
-                            f"-- {shlex.quote(source_file)}"
-                        )
+                        git = f"git -C {shlex.quote(path)}"
+                        guard = ""
                         if strict_capture:
                             git, guard = _git_command_and_config_guard()
-                            apply_command = (
-                                f"cd -- {shlex.quote(path)} && {guard}{git} "
-                                f"apply --index --binary --whitespace=nowarn -- {shlex.quote(source_file)}"
-                            )
-                        _complete(
-                            await self._environment.exec_cmd(
-                                apply_command,
-                                timeout=CANDIDATE_WORKSPACE_GIT_TIMEOUT_SECONDS,
-                            ),
-                            "candidate source contents",
+                        await _apply_owned_source_patch(
+                            self._environment, path, base_revision, source_patch, source_file,
+                            git=git, guard=guard,
                         )
                     # The candidate's index records its starting contents, including
                     # source untracked files, while the source index stays untouched.
@@ -743,8 +754,6 @@ class EnvCandidateWorkspace:
                         strict=strict_capture,
                     )
                     if physical_source_patch.strip():
-                        from opencollab.patches import patch_paths
-
                         async with _candidate_temporary(
                             self._environment, path, physical_source_patch,
                             prefix=".candidate-physical-source-", suffix=".patch",
@@ -757,6 +766,8 @@ class EnvCandidateWorkspace:
                         f"git -C {shlex.quote(path)} update-ref refs/worktree/opencollab-physical-source "
                         f"{shlex.quote(source_capture.tree)}",
                     ), "candidate physical source reference")
+                if defer_anchor:
+                    await start_environment()
                 # A worktree-local ref retains the original contents for recovery
                 # throughout the lease, including after commits or Git collection.
                 _complete(
@@ -952,6 +963,8 @@ class EnvCandidateWorkspace:
         self,
         patch: str,
         preserve_paths: Sequence[str] = (),
+        *,
+        expected_revision: str | None = None,
     ) -> None:
         if not isinstance(patch, str) or not patch.strip():
             raise ValueError("candidate patch must be non-empty")
@@ -961,11 +974,12 @@ class EnvCandidateWorkspace:
         )
         await _apply_increment(
             self._environment, await self._repository_root(), patch, preserved,
+            expected_revision=expected_revision,
         )
 
     async def adopt_run(self, candidate: Any, preserve_paths: Sequence[str] = ()) -> None:
         if candidate.delivery_diff is None or candidate.delivery_source_diff != candidate.diff:
-            await self.adopt(candidate.diff, preserve_paths)
+            await self.adopt(candidate.diff, preserve_paths, expected_revision=candidate.source_revision)
             return
         patch = candidate.effective_diff
         if not patch.strip():
@@ -977,6 +991,7 @@ class EnvCandidateWorkspace:
         root = await self._repository_root()
         await _apply_increment(
             self._environment, root, patch, preserved,
+            expected_revision=candidate.source_revision,
             physical_paths=tuple(dict.fromkeys((
                 *candidate.delivery_paths,
                 *await _physical_paths(self._environment, root, patch),

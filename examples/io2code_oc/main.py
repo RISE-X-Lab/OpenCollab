@@ -39,6 +39,7 @@ from io2code_oc.tools import (  # noqa: E402
 from io2code_oc.workflow import CANDIDATE_FILE, make_workflow  # noqa: E402
 from opencollab import OpenCollab  # noqa: E402
 from opencollab.builtin_workflows import ReconstructionTask, reconstruct, register_task  # noqa: E402
+from opencollab.builtin_workflows.reconstruct._verification import validate_evaluation_results  # noqa: E402
 from opencollab.environments import docker_environment  # noqa: E402
 from opencollab.tools import builtin_tools  # noqa: E402
 
@@ -89,12 +90,12 @@ def is_finished(record: dict[str, Any]) -> bool:
     return record.get("status") not in UNFINISHED_STATUSES and not _failed_without_output(record)
 
 
-def _failed_without_output(record: dict[str, Any]) -> bool:
+def _failed_without_output(record: dict[str, Any], *, unselected: bool = False) -> bool:
     """Recognise failed agent calls while preserving successful zero-usage runs."""
     if record.get("status") != "completed" or record.get("candidate"):
         return False
     workflow = record.get("workflow")
-    if not isinstance(workflow, dict) or workflow.get("candidate_exists") is not False:
+    if not isinstance(workflow, dict) or (not unselected and workflow.get("candidate_exists") is not False):
         return False
     if any(round_.get("reply") is not None for round_ in workflow.get("rounds", [])):
         return False
@@ -123,9 +124,12 @@ def make_reconstruction_task(
     task: Task, workspace: Path, runner: CandidateRunner, tools: list[Any], log: QueryLog
 ) -> ReconstructionTask:
     """Bind one IO2Code task to the built-in workflow."""
+    run_archive = getattr(runner, "run_archive", None)
+    stage_workspace = not callable(run_archive)
+    run_candidate = runner.run if stage_workspace else run_archive
 
     async def evaluate(program: Path, inputs: list[Any]) -> list[dict[str, Any]]:
-        return await runner.run(program, task.function_name, inputs)
+        return await run_candidate(program, task.function_name, inputs)
 
     def on_example(inp: Any, out: Any, source: str) -> None:
         log.entries.append({"input": inp, "output": out, "source": source})
@@ -142,6 +146,7 @@ def make_reconstruction_task(
         outputs_match=outputs_match,
         on_example=on_example,
         candidate_file=CANDIDATE_FILE,
+        stage_workspace=stage_workspace,
         kind=task.kind,
         lo=task.lo,
         hi=task.hi,
@@ -149,16 +154,18 @@ def make_reconstruction_task(
     )
 
 
-async def score_held_out(task: Task, program: Path, runner: CandidateRunner) -> dict[str, Any]:
+async def score_held_out(task: Task, program: Path | None, runner: CandidateRunner) -> dict[str, Any]:
     """Run the final candidate on the held-out cases exactly as IO2Code scores them (all must pass)."""
-    if not program.is_file():
-        return {"passed": 0, "total": len(task.held_out), "solved": False, "failures": [f"{CANDIDATE_FILE} missing"]}
+    if program is None or not program.is_file():
+        reason = "Reconstruct did not select a candidate" if program is None else f"{CANDIDATE_FILE} missing"
+        return {"passed": 0, "total": len(task.held_out), "solved": False, "failures": [reason]}
     inputs = [inp for inp, _ in task.held_out]
     results = await runner.run(program, task.function_name, inputs)
+    validate_evaluation_results(results, len(inputs))
     failures = []
     for (inp, expected), res in zip(task.held_out, results):
         if not res["ok"]:
-            failures.append(f"{inp!r}: expected {expected!r}, got {res['error']}")
+            failures.append(f"{inp!r}: expected {expected!r}, got {res.get('error')}")
         elif not outputs_match(res["output"], jsonable(expected)):
             failures.append(f"{inp!r}: expected {expected!r}, got {res['output']!r}")
     passed = len(task.held_out) - len(failures)
@@ -192,9 +199,7 @@ async def run_task(
         log.entries = [{"input": i, "output": o} for i, o in task.visible]
         log.preloaded = len(log.entries)
 
-    # The caller owns the Docker environment's lifecycle: the task workspace is
-    # bind-mounted into the container (network off) for the whole run, and the
-    # same container executes every candidate program.
+    # The agent and its candidate checks use the task's network-isolated container.
     environment = docker_environment(docker_image)
     await environment.setup(mount_dir=str(workspace))
     runner = DockerCandidateRunner(environment, workspace)
@@ -209,7 +214,8 @@ async def run_task(
     try:
         client = OpenCollab(workspace, environment=environment)
         if mode == "paper-active":
-            binding = make_reconstruction_task(task, workspace, runner, tools, log)
+            evaluator = runner.for_reconstruction(CANDIDATE_FILE, docker_environment)
+            binding = make_reconstruction_task(task, workspace, evaluator, tools, log)
             # Workflow arguments are recorded with the artifacts, so the live
             # binding travels through a registry token, not the args dict.
             result = await client.workflow(
@@ -220,12 +226,24 @@ async def run_task(
                 artifacts=task_dir / "artifacts",
             )
         else:
+            evaluator = runner
             flow = make_workflow(
                 task, tools, log, workspace, runner, max_queries=max_queries, max_rounds=max_rounds, mode=mode
             )
             result = await client.workflow(flow, budget=budget, max_steps=max_steps, artifacts=task_dir / "artifacts")
-        program = workspace / CANDIDATE_FILE
-        score = await score_held_out(task, program, runner)
+        program: Path | None = workspace / CANDIDATE_FILE
+        status, reason = result.status, result.reason
+        selected = isinstance(result.output, dict) and bool(result.output.get("final_program"))
+        if mode == "paper-active" and not selected and program.is_file():
+            program = None
+        score = None
+        if mode == "paper-active" and not selected and result.status == "failed":
+            status = "crashed"
+        else:
+            try:
+                score = await score_held_out(task, program, evaluator)
+            except Exception as exc:  # noqa: BLE001 - retain the completed run's evidence for retry
+                status, reason = "crashed", str(exc) or type(exc).__name__
     finally:
         await environment.cleanup()
     elapsed = time.time() - started
@@ -236,21 +254,22 @@ async def run_task(
         "mode": mode,
         "protocol": protocol,
         "max_steps": max_steps,
-        "status": result.status,
-        "reason": result.reason,
-        "solved": score["solved"],
-        "held_out_passed": f"{score['passed']}/{score['total']}",
+        "status": status,
+        "reason": reason,
+        "solved": bool(score and score["solved"]),
+        "held_out_passed": f"{score['passed']}/{score['total']}" if score else "-",
         "queries": log.count,
         "tokens": result.tokens,
         "seconds": round(elapsed, 1),
         "workflow": result.output,
         "agent_failures": list(result.agent_failures),
-        "held_out_failures": score["failures"][:5],
-        "candidate": program.read_text(encoding="utf-8") if program.is_file() else None,
+        "held_out_failures": score["failures"][:5] if score else [],
+        "candidate": program.read_text(encoding="utf-8") if program is not None and program.is_file() else None,
     }
-    if _failed_without_output(record):
+    if _failed_without_output(record, unselected=mode == "paper-active" and not selected):
         record["status"] = "infrastructure_error"
         record["reason"] = "Agent calls failed before producing a candidate or successful output. See agent_failures."
+        record["held_out_passed"] = "-"
     persist_record(run_dir, record)
     (task_dir / "oracle_queries.json").write_text(json.dumps(log.entries, indent=2, default=str), encoding="utf-8")
     return record

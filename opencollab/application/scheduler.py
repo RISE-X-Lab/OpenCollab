@@ -87,6 +87,8 @@ class Scheduler(
         self.preserve_entry_changes = False
         self._cleanup_timeout = self._validate_cleanup_timeout(cleanup_timeout)
         self.entry_patch_path: str | None = None
+        self._entry_patch_publication: asyncio.Task[str] | None = None
+        self._entry_patch_capturing = False
         self._session_factory = session_factory
         self._worktree_pool = worktree_pool
         self._event_sink = event_sink
@@ -179,7 +181,8 @@ class Scheduler(
         # cancelling a child turn must never terminalize the Lead by default.
         self._active_run_tasks: dict[asyncio.Task[Any], int] = {}
         # An inbox follow-up can replace the addressed session's terminal state.
-        self._completed_public_turn_answers: dict[int, str] = {}
+        # None leaves transcript lookup available. An empty string records an answerless checkpoint failure.
+        self._completed_public_turn_answers: dict[int, str | None] = {}
         self._lead_session: Any | None = None
         # child aid -> (parent aid, tool_call_id) for deferred spawns: lets a
         # child's completion fill the exact pending row that suspended its
@@ -237,7 +240,15 @@ class Scheduler(
         self._manifest_writer: Callable[[], None] | None = None
         self._manifest_subscriber: AutoSaveSubscriber | None = None
         self._shutting_down = False
+        self._finishing_drivers: dict[int, asyncio.Task[None]] = {}
         self._cleanup_task: asyncio.Task[None] | None = None
+        self._pending_shutdown_tasks: set[asyncio.Future[object]] = set()
+        self._shutdown_environment_abort: asyncio.Task[bool] | None = None
+        self._deferred_turn_cleanup: asyncio.Task[None] | None = None
+        self._terminal_persistence_task: asyncio.Task[None] | None = None
+        self._session_close_task: asyncio.Task[tuple[bool, list[BaseException]]] | None = None
+        self._worktree_release_task: asyncio.Task[None] | None = None
+        self._deferred_worktree_release: asyncio.Task[None] | None = None
         self._fallback_autosavers: dict[int, AutoSaveSubscriber] = {}
         self._scheduler_persistence_errors: list[Exception] = []
         # Bootstrap-owned resources whose process/persistence state must be

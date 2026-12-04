@@ -313,12 +313,19 @@ class AutoCompactShaper(_ReactiveHistoryShaper):
     def _cache_summary(self, key: str | None, segment: list[dict[str, Any]], summary: str) -> str:
         if not getattr(self.summarizer, "last_call_cacheable", True):
             return ""
+        self._store_summary(key, segment, summary)
+        return summary
+
+    def _restore_summary(self, segment: list[dict[str, Any]], summary: str) -> None:
+        if self.summarizer is not None and self._summary_cache_size:
+            self._store_summary(self._summary_cache_key(segment), segment, summary)
+
+    def _store_summary(self, key: str | None, segment: list[dict[str, Any]], summary: str) -> None:
         if key is not None and summary:
             self._summary_cache[key] = (len(segment), summary)
             self._summary_cache.move_to_end(key)
             while len(self._summary_cache) > self._summary_cache_size:
                 self._summary_cache.popitem(last=False)
-        return summary
 
     def shape(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         region = self._compact_region(messages)

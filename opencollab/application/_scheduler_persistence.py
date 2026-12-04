@@ -63,7 +63,9 @@ class SchedulerPersistenceMixin:
         save_path = getattr(session, "auto_save_path", None)
         if not save_path:
             return None
-        enqueue = getattr(session, "enqueue_auto_save", None)
+        enqueue = getattr(session, "enqueue_background_auto_save", None)
+        if not callable(enqueue):
+            enqueue = getattr(session, "enqueue_auto_save", None)
         try:
             if callable(enqueue):
                 return enqueue()
@@ -104,6 +106,12 @@ class SchedulerPersistenceMixin:
         return self._budget_committed()
 
     @property
+    def remaining_shared_budget_tokens(self) -> int | None:
+        if self._role_budgets:
+            return None
+        return max(0, self._max_budget_tokens - self.used_tokens)
+
+    @property
     def budget_exhausted(self) -> bool:
         """Whether aggregate team spend reached the shared cap.
 
@@ -118,7 +126,7 @@ class SchedulerPersistenceMixin:
                 self._session_used_tokens(aid) >= self._agent_cap(aid)
                 for aid in entries
             )
-        return self.used_tokens >= self._max_budget_tokens
+        return self.remaining_shared_budget_tokens == 0
 
     def _role_of(self, aid: int) -> str | None:
         if aid == 0 and self._entry_role is not None:

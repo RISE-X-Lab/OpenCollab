@@ -67,14 +67,16 @@ class ContextPressure:
         tokens = getattr(usage, "context_output_tokens", None)
         if tokens is None:
             tokens = getattr(usage, "output_tokens", None)
-        if self._measured(tokens, usage):
+        if self._measured(tokens, usage, output=True):
             # A Chat policy can omit reasoning that was part of the output.
             # Keep that smaller outbound projection when it is already known.
             self._weights[self._key(message)] = min(tokens + 64, max(1, self._estimate_message(message)))
 
     @staticmethod
-    def _measured(tokens: Any, usage: Any) -> bool:
-        estimated = getattr(usage, "context_tokens_estimated", None)
+    def _measured(tokens: Any, usage: Any, *, output: bool = False) -> bool:
+        estimated = getattr(usage, "context_output_tokens_estimated", None) if output else None
+        if estimated is None:
+            estimated = getattr(usage, "context_tokens_estimated", None)
         if estimated is None:
             estimated = getattr(usage, "estimated", True)
         return (

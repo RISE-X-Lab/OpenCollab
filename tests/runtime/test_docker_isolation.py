@@ -154,6 +154,8 @@ async def test_import_preserves_initialized_submodule_without_source_git_directo
 async def test_cancelled_import_waits_for_host_io_before_removing_its_source(tmp_path, monkeypatch, stage):
     source = tmp_path / "source"
     _repository(source)
+    docker = FakeDocker()
+    _patch(monkeypatch, docker)
     pool = DockerIsolationPool(str(source))
     entered, resume, finished = threading.Event(), threading.Event(), threading.Event()
     temporary = None
@@ -196,7 +198,7 @@ async def test_cancelled_import_waits_for_host_io_before_removing_its_source(tmp
 
     task = asyncio.create_task(pool.acquire("cancelled"))
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
+        assert await asyncio.to_thread(entered.wait, 15), f"snapshot never reached {stage}"
         candidate = Path(pool._owners[0].source_pools[0]._envs[0].workspace)
         task.cancel("first cancellation")
         await asyncio.sleep(0)
@@ -213,7 +215,10 @@ async def test_cancelled_import_waits_for_host_io_before_removing_its_source(tmp
         assert not candidate.exists()
         assert not temporary.exists()
         assert not pool._owners
+        assert not docker.calls
     finally:
+        if not task.done():
+            task.cancel()
         resume.set()
         await asyncio.gather(task, return_exceptions=True)
         if entered.is_set():

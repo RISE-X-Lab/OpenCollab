@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import time
+from types import SimpleNamespace
 
 import pytest
 
+from opencollab.domain.pending import RowStatus
 from opencollab.domain.session import SessionPhase
 from tests.support.scheduler_awaiting_test_support import (
     ScriptedSession,
@@ -48,3 +52,30 @@ async def test_suspended_followup_clears_the_previous_turn_answer():
     assert result == "followup child answer"
     assert scb.answer == result
     assert scheduler.table.get(1).answer == "child answer"
+
+
+@pytest.mark.asyncio
+async def test_child_checkpoint_failure_does_not_deliver_a_previous_turn_answer():
+    checkpoint_error = OSError(errno.ENOSPC, "report checkpoint failed")
+
+    async def fail_save(session):
+        session.state.set_phase(SessionPhase.DONE)
+        raise checkpoint_error
+
+    async def read_failed_child(session):
+        row = session.state.pending_events.rows["spawn-1"]
+        assert row.status is RowStatus.FAILED
+        assert row.result == row.error == f"Error: OSError: {checkpoint_error}"
+        return await resume_done(lambda _results: "handled failure")(session)
+
+    lead = ScriptedSession("lead", [
+        suspend_spawning([("coder", "review again", "spawn-1")]),
+        read_failed_child,
+    ])
+    child = ScriptedSession("coder", [fail_save])
+    child.state.append_message({"role": "assistant", "content": "Prior turn report."})
+    child.runner = SimpleNamespace(_completed_turn_output=(time.monotonic() - 1, "Prior turn report."))
+    child.persistence_errors = (checkpoint_error,)
+    scheduler, _events = build_scheduler(lead, [child])
+
+    assert await scheduler.run("review the new report") == "handled failure"

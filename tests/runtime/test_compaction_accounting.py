@@ -8,6 +8,7 @@ import json
 
 import pytest
 
+from opencollab import OpenCollab
 from opencollab.adapters.llm.types import LLMResponse, Usage
 from opencollab.adapters.trace import Tracer
 from opencollab.bootstrap import build_session
@@ -70,6 +71,7 @@ def test_summary_usage_and_native_trace_fields_are_recorded(local_environment_fa
     assert len(calls) == 2
     summary = next(row for row in calls if row["payload"].get("purpose") == "summary")
     assert summary["metrics"]["tokens"] == 7_600
+    assert not summary["payload"].get("late")
     assert summary["payload"]["usage"]["input_tokens"] == 7_598
     assert summary["payload"]["usage"]["cache_read_tokens"] == 20
     assert summary["payload"]["usage"]["raw_usage"] == {"provider_input": 7_598}
@@ -123,11 +125,47 @@ def test_successful_summary_cache_reuse_charges_once(local_environment_factory):
         second = await session.runner._shape_and_trace(session.messages)
         assert first == second
         assert session.used_tokens == 7_600
+        assert session.state.context_tokens == 7_598
         assert await session.run_loop() == "answer"
 
     asyncio.run(scenario())
     assert [call["summary"] for call in model.calls] == [True, False]
     assert session.used_tokens == 7_610
+
+async def test_autosave_keeps_settled_summary_usage_before_answer_starts(local_environment_factory, tmp_path):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class HeldAnswer(AccountingModel):
+        async def complete(self, messages, tools=None, **kwargs):
+            response = await super().complete(messages, tools, **kwargs)
+            if not self.calls[-1]["summary"]:
+                started.set()
+                await release.wait()
+            return response
+
+    path = tmp_path / "summary.json"
+    model = HeldAnswer()
+    session = build_session(
+        env=local_environment_factory(), agent=Agent(name="inventory", system_prompt="Count the inventory."),
+        llm=model, auto_save_path=str(path), max_budget_tokens=20_000,
+    )
+    session.messages = history()
+    session.save(str(path))
+    task = asyncio.create_task(session.run_loop())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        assert session.used_tokens == 7_600
+        saved = OpenCollab.read_session_snapshot(path)["session_state"]
+        assert (saved["used_tokens"], saved["context_tokens"]) == (7_600, 7_598)
+    finally:
+        release.set()
+        answer = await asyncio.wait_for(task, 5)
+        await session.aclose()
+
+    assert answer == "answer"
+    assert [call["summary"] for call in model.calls] == [True, False]
+    assert OpenCollab.read_session_snapshot(path)["session_state"]["used_tokens"] == 7_610
 
 def test_summary_overspend_stops_before_an_answer_request(local_environment_factory):
     model = AccountingModel(summary_tokens=40_000)
@@ -156,12 +194,18 @@ def test_disabled_history_compaction_has_only_answer_usage(local_environment_fac
 def test_late_summary_response_is_owned_and_charged_once(local_environment_factory, deadline):
     from opencollab.application.session_run import GenerationTimeoutError
 
+    request_started = asyncio.Event()
+    cancellation_received = asyncio.Event()
+    release_response = asyncio.Event()
+
     class LateModel(AccountingModel):
         async def complete(self, messages, tools=None, **kwargs):
+            request_started.set()
             try:
-                await asyncio.sleep(0.15)
+                await asyncio.Future()
             except asyncio.CancelledError:
-                await asyncio.sleep(0.02)
+                cancellation_received.set()
+                await release_response.wait()
             return await super().complete(messages, tools, **kwargs)
 
     model = LateModel()
@@ -172,16 +216,19 @@ def test_late_summary_response_is_owned_and_charged_once(local_environment_facto
 
     async def scenario():
         task = asyncio.create_task(session.run_loop())
-        if deadline is None:
-            await asyncio.sleep(0.01)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(task, 0.1)
-        else:
-            with pytest.raises(GenerationTimeoutError):
-                await asyncio.wait_for(task, 0.1)
-        assert session.pending_cleanup_tasks
-        await asyncio.wait_for(asyncio.gather(*session.pending_cleanup_tasks), 0.1)
+        try:
+            await asyncio.wait_for(request_started.wait(), 5)
+            if deadline is None:
+                task.cancel()
+            error = asyncio.CancelledError if deadline is None else GenerationTimeoutError
+            with pytest.raises(error):
+                await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(cancellation_received.wait(), 5)
+            assert session.pending_cleanup_tasks
+            assert session.used_tokens == 0
+        finally:
+            release_response.set()
+        await asyncio.wait_for(asyncio.gather(*session.pending_cleanup_tasks), 5)
 
     asyncio.run(scenario())
     assert [call["summary"] for call in model.calls] == [True]

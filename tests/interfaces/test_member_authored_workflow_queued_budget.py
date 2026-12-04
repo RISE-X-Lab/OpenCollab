@@ -14,8 +14,10 @@ from opencollab.application.scheduler import Scheduler
 from opencollab.bootstrap.authored_workflow import _Child
 from opencollab.bootstrap.session_factory import _team_budget_guard
 from opencollab.domain.scheduler import SessionControlBlock
-from tests.interfaces.test_member_authored_workflow import _manager, _serve_model
+from opencollab.sdk import OpenCollab
+from tests.interfaces.test_member_authored_workflow import _call, _manager, _serve_model
 from tests.support.paths import REPO_ROOT
+from tests.support.provider_sdk_http import completion_http_response, http_response, install_sdk_transport
 
 
 @pytest.mark.parametrize("first_tokens, parent_stop, child_escape", [
@@ -219,6 +221,128 @@ async def test_parallel_authored_children_share_fresh_parent_budget(
             for parent, _tool, _runtime in managers:
                 await parent.aclose()
             await environment.cleanup()
+
+
+@pytest.mark.parametrize("worker_tokens, independent", [
+    pytest.param(15_997, False, id="one-shared-token-left"),
+    pytest.param(16_098, True, id="independent-role-allowances"),
+])
+async def test_new_authored_request_respects_live_team_budget(tmp_path, monkeypatch, worker_tokens, independent):
+    monkeypatch.setenv("PYTHONPATH", str(REPO_ROOT))
+    monkeypatch.delenv("OPENCOLLAB_UNBOUNDED_LIMITS", raising=False)
+    monkeypatch.setenv("OPENCOLLAB_BUDGET_NUDGE_MODE", "off")
+    monkeypatch.setenv("OPENCOLLAB_WRITE_NUDGE_MODE", "off")
+    usage_path = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("OPENCOLLAB_API_USAGE_LOG", str(usage_path))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    team = tmp_path / "team.yaml"
+    team.write_text(
+        "entry: lead\ncontext: no_history_compaction\n"
+        + ("budget: {tokens: 10000}\n" if independent else "")
+        + "roles:\n"
+        "  lead:\n    model: lead-model\n    prompt: Coordinate inventory checks.\n"
+        "    tools: [message_agent, bash, manage_workflow]\n"
+        "  worker:\n    model: worker-model\n    prompt: Verify the inventory.\n    tools: []\n"
+        "topology:\n  lead: [worker]\n  worker: []\n",
+        encoding="utf-8",
+    )
+    (workspace / "authored.py").write_text('''import asyncio
+import json
+from pathlib import Path
+
+async def main(ctx, args):
+    first = await ctx.agent_run("Inventory preliminary.", tools=[])
+    Path("first-settled").touch()
+    while not Path("worker-settled").exists():
+        await asyncio.sleep(0.01)
+    second = await ctx.agent_run("Inventory follow-up.", tools=[])
+    outcome = {"first": first.output, "second": second.output, "status": second.status,
+               "reason": second.reason, "tokens": ctx.tokens_spent()}
+    Path("workflow-outcome.json").write_text(json.dumps(outcome))
+    return outcome
+''', encoding="utf-8")
+    spends_at_worker_settlement = []
+    release = Scheduler._release_leases
+    worker_settled = workspace / "worker-settled"
+
+    def settle_worker(scheduler, aid):
+        release(scheduler, aid)
+        if aid == 1 and not worker_settled.exists():
+            spends_at_worker_settlement.append(scheduler.used_tokens)
+            worker_settled.touch()
+
+    monkeypatch.setattr(Scheduler, "_release_leases", settle_worker)
+    follow_up_limits = []
+    collecting = asyncio.Event()
+
+    async def respond(request):
+        body = json.loads(request.content)
+        prompts = {row["content"] for row in body["messages"] if row["role"] == "user"}
+        tool_replies = {row["tool_call_id"]: row["content"] for row in body["messages"] if row["role"] == "tool"}
+        call = None
+        if body["model"] == "worker-model":
+            await collecting.wait()
+            while not (workspace / "first-settled").exists():
+                await asyncio.sleep(0.01)
+            content, tokens = "Worker checked inventory.", worker_tokens
+        elif "Inventory preliminary." in prompts:
+            content, tokens = "Preliminary inventory prepared.", 2_000
+        elif "Inventory follow-up." in prompts:
+            follow_up_limits.append(body["max_tokens"])
+            content, tokens = "Follow-up inventory prepared.", 7
+        elif "peer" not in tool_replies:
+            content, tokens = "", 1_000
+            call = _call("message_agent", {"to_aid": 1, "summary": "inventory", "content": "Review independently."})
+            call["id"] = "peer"
+        elif "launch" not in tool_replies:
+            content, tokens = "", 1_000
+            call = _call("manage_workflow", {"action": "launch", "source": "authored.py", "budget": 4_000,
+                                             "python": sys.executable})
+            call["id"] = "launch"
+        elif "collect" not in tool_replies:
+            content, tokens = "", 2
+            launched = json.loads(tool_replies["launch"])
+            call = _call("manage_workflow", {"action": "wait", "id": launched["id"]})
+            call["id"] = "collect"
+            collecting.set()
+        else:
+            content, tokens = "Team review complete.", 4
+        payload = completion_http_response(request, text=content).json()
+        payload["usage"] = {"prompt_tokens": tokens - 1, "completion_tokens": 1, "total_tokens": tokens}
+        if call is not None:
+            payload["choices"][0].update(
+                finish_reason="tool_calls", message={"role": "assistant", "content": None, "tool_calls": [call]},
+            )
+        return http_response(request, 200, json=payload)
+
+    install_sdk_transport(monkeypatch, "openai", respond)
+    client = OpenCollab(
+        workspace, model="lead-model", provider="openai", api_key=tmp_path.name,
+        base_url="https://fixture.invalid/v1",
+        config={"wire_protocol": "chat_completions", "llm_stream_chat": False, "max_output_tokens": 128},
+    )
+    result = await client.team(
+        "Review the inventory.", config=team, budget=None if independent else 20_000,
+        artifacts=tmp_path / "artifacts", prebuild_team=True, trace=False, use_worktrees=False,
+        allow_unisolated_shell=True, timeout=15,
+    )
+    outcome_path = workspace / "workflow-outcome.json"
+    assert outcome_path.exists(), (result.status, result.reason, result.error)
+    outcome = json.loads(outcome_path.read_text())
+    assert spends_at_worker_settlement == [worker_tokens + 4_002]
+    assert outcome["first"] == "Preliminary inventory prepared."
+    if independent:
+        assert follow_up_limits == [128]
+        assert outcome["status"] == "completed" and outcome["second"] == "Follow-up inventory prepared."
+        assert outcome["tokens"] == 2_007
+    else:
+        assert follow_up_limits == []
+        assert outcome["status"] == "stopped" and outcome["second"] == ""
+        assert "requires " in outcome["reason"] and " of 1 remaining tokens" in outcome["reason"]
+        assert outcome["tokens"] == 2_000
+    ledger = sum(json.loads(row)["usage"]["total_tokens"] for row in usage_path.read_text().splitlines())
+    assert result.tokens == ledger
 
 
 async def test_host_usage_and_stale_worker_reports_are_deduplicated(tmp_path):

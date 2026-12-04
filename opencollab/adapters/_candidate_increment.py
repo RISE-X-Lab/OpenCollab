@@ -4,16 +4,28 @@ from __future__ import annotations
 
 import posixpath
 import shlex
+from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from opencollab.adapters._candidate_adoption import _CHECK_PARENTS, _adoption_command, _adoption_transaction
+from opencollab.adapters._candidate_case_publish import (
+    _ancestors,
+    _case_identity,
+    _case_move,
+    _case_targets,
+    _current_spelling,
+    _normalized_case_patch,
+)
+from opencollab.adapters._candidate_casepaths import _case_key, _overlapping_worktree_names
 from opencollab.adapters._candidate_physical import _physical_git
 from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters._git_patch_bytes import _complete, _patch_temporary
 from opencollab.adapters.git_patch import _git_command_and_config_guard
 from opencollab.adapters.tools.base import host_write_locks
+from opencollab.application.async_timeout import await_owned_operation
+from opencollab.application.workflow_candidates import CandidateWorkspaceTrackingError
 from opencollab.patches import patch_paths
 
 
@@ -32,6 +44,18 @@ def _worktree_attributes(workspace: str, paths: Sequence[str]) -> set[str]:
         while (path := posixpath.dirname(path)) not in directories:
             directories.add(path)
     return {posixpath.join(workspace, path, ".gitattributes") for path in directories}
+
+
+def _preserved_alias_pairs(paths: Sequence[str], preserved: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    by_name: dict[str, list[str]] = defaultdict(list)
+    for path in preserved:
+        by_name[_case_key(path)].append(path)
+    pairs = set()
+    for ancestor in {name for path in paths for name in _ancestors(path)}:
+        for protected in by_name.get(_case_key(ancestor), ()):
+            if ancestor != protected:
+                pairs.add((ancestor, protected))
+    return tuple(sorted(pairs))
 
 
 @asynccontextmanager
@@ -108,7 +132,7 @@ async def _candidate_write_locks(
 async def _apply_increment(
     environment: Any, workspace: str, patch: str,
     preserve_paths: Sequence[str] = (), *, repository: bool = True, strict: bool = False,
-    physical_paths: Sequence[str] = (),
+    physical_paths: Sequence[str] = (), expected_revision: str | None = None,
 ) -> None:
     """Apply one complete increment atomically without changing the real index."""
     if not isinstance(patch, str) or not patch.strip():
@@ -116,6 +140,14 @@ async def _apply_increment(
     preserved = tuple(_safe_path(path) for path in preserve_paths)
     # Directory copies can sit below an unrelated Git worktree.
     git_prefix = "git" if repository else "GIT_DIR=/dev/null git"
+
+    async def check_revision() -> None:
+        current = _complete(await environment.exec_cmd(
+            f"git -C {shlex.quote(workspace)} rev-parse --verify HEAD", timeout=120,
+        ), "candidate source revision").strip()
+        if current != expected_revision:
+            raise CandidateWorkspaceTrackingError("source worktree changed during candidate adoption")
+
     async with _patch_temporary(
         environment, workspace, patch, prefix=".candidate-adopt-", suffix=".patch",
         cleanup_best_effort=True, repository=repository,
@@ -160,10 +192,20 @@ async def _apply_increment(
             environment, workspace, paths, repository=repository, in_place=bool(separator and not summary.strip()),
             read_attributes_file=read_attributes_file if configured_rules else None,
         ) as attributes_file:
+            if preserved and await _overlapping_worktree_names(
+                environment, workspace, _preserved_alias_pairs(paths, preserved),
+                repository=repository,
+            ):
+                raise ValueError("candidate patch overlaps a preserved path")
             command = repository_git
             if attributes_file is not None:
                 command += f" -c core.attributesFile={shlex.quote(attributes_file)}"
-            async with AsyncExitStack() as resources:
+            aliases = await _case_targets(environment, workspace, paths, repository=repository)
+            if aliases and physical_paths:
+                physical_paths = tuple(dict.fromkeys((
+                    *physical_paths, *(_current_spelling(path, aliases) for path in physical_paths),
+                )))
+            async with AsyncExitStack() as prepared, AsyncExitStack() as resources:
                 operation = "candidate adoption"
                 if physical_paths and repository:
                     if guard:
@@ -174,14 +216,43 @@ async def _apply_increment(
                         environment, workspace, physical_paths, strict=strict,
                     ))
                     operation = "physical candidate adoption"
+                apply_file, worktree_paths, moves = candidate_file, paths, ()
+                if aliases:
+                    apply_file, worktree_paths, moves = await prepared.enter_async_context(_normalized_case_patch(
+                        environment, workspace, command, candidate_file, paths, aliases,
+                        has_private_index=bool(physical_paths), repository=repository,
+                    ))
+                    # Renaming a directory also moves descendants outside the Git patch.
+                    moved_roots = tuple(_case_key(source) for source, _destination in moves)
+                    if any(
+                        keep == root or keep.startswith(root + "/") or root.startswith(keep + "/")
+                        for keep in map(_case_key, preserved) for root in moved_roots
+                    ):
+                        raise ValueError("candidate patch overlaps a preserved path")
                 # Let Git reject unsafe path aliases before a recursive backup can
                 # encounter repository metadata. Publication can still fail later.
-                check = f"{command} apply --check --binary --whitespace=nowarn -- {shlex.quote(candidate_file)}"
-                _complete(await environment.exec_cmd(check, timeout=120), operation)
+                if apply_file is not None:
+                    check = f"{command} apply --check --binary --whitespace=nowarn -- {shlex.quote(apply_file)}"
+                    _complete(await environment.exec_cmd(check, timeout=120), operation)
+
+                published_moves: list[tuple[str, str, str]] = []
+
+                async def publish_spelling() -> None:
+                    for source, destination in moves:
+                        identity = await _case_identity(environment, workspace, source)
+                        # The rename can complete before its command result is received.
+                        published_moves.append((source, destination, identity))
+                        await _case_move(environment, workspace, source, destination, identity)
+
+                async def restore_spelling() -> None:
+                    for source, destination, identity in reversed(published_moves):
+                        await _case_move(environment, workspace, destination, source, identity, restoring=True)
 
                 async def replay(
                     staged: str, git_directory: str | None, saved_attributes_file: str | None,
                 ) -> None:
+                    if apply_file is None:
+                        return
                     async with AsyncExitStack() as metadata:
                         replay_git = repository_git
                         if physical_paths and repository:
@@ -198,23 +269,31 @@ async def _apply_increment(
                         replay_git += f" -C {shlex.quote(staged)}"
                         _complete(await environment.exec_cmd(
                             f"{replay_git} apply --whitespace=nowarn --check --binary"
-                            f" -- {shlex.quote(candidate_file)}", timeout=120,
+                            f" -- {shlex.quote(apply_file)}", timeout=120,
                         ), "candidate recovery replay check")
                         # A failed replay still records the files Git was able to write.
                         result = await environment.exec_cmd(
                             f"{replay_git} apply --whitespace=nowarn --binary"
-                            f" -- {shlex.quote(candidate_file)}", timeout=120,
+                            f" -- {shlex.quote(apply_file)}", timeout=120,
                         )
                         _complete(result, "candidate recovery replay", allowed=(0, 128))
 
                 async with _adoption_transaction(
-                    environment, workspace, paths, repository=repository,
+                    environment, workspace, worktree_paths, repository=repository,
                     replay=replay, attributes_file=attributes_file,
+                    before_publication=check_revision if expected_revision is not None else None,
+                    restore_spelling=restore_spelling if moves else None,
                 ):
                     try:
-                        _complete(await environment.exec_cmd(
-                            f"{command} apply --binary --whitespace=nowarn -- {shlex.quote(candidate_file)}",
-                            timeout=120,
-                        ), operation)
+                        if apply_file is not None:
+                            _complete(await environment.exec_cmd(
+                                f"{command} apply --binary --whitespace=nowarn -- {shlex.quote(apply_file)}",
+                                timeout=120,
+                            ), operation)
+                        if moves:
+                            await await_owned_operation(publish_spelling(), propagate_cancellation=True)
+                        # A Git checkout can move HEAD while worktree-only apply is running.
+                        if expected_revision is not None:
+                            await check_revision()
                     finally:
                         await resources.aclose()

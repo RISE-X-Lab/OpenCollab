@@ -15,6 +15,12 @@ DEFAULT_RUNNER = "python -m pytest"
 _PYTEST_STYLE_RE = re.compile(r"\x1b\[[0-9;:]*m")
 _PYTEST_CAPTURE_RE = re.compile(r"-{2,} Captured (?:stdout|stderr|log) (?:setup|call|teardown) -{2,}")
 _PYTEST_SHORT_REPORT_RE = re.compile(r"={2,} short test summary info ={2,}")
+_PYTEST_PROGRESS_RE = re.compile(r"([.FEsxX]+)\s+\[\s*(?:(\d{1,3})%|([1-9]\d*)/([1-9]\d*))\]")
+_PYTEST_CLASSIC_FAILURE_RE = re.compile(r"[.sxX]*[FE][.FEsxX]*")
+_PYTEST_ITEM_FAILURE_RE = re.compile(
+    r" (?:FAILED|ERROR)(?:\s+\[\s*(?:\d{1,3}%|[1-9]\d*/[1-9]\d*)\])?$"
+)
+_PYTEST_FAILURE_LIMIT_RE = re.compile(r"!{2,} stopping after [1-9]\d* failures !{2,}")
 
 # Count tokens pytest prints in its final summary line, e.g.
 # "===== 1 failed, 2 passed, 1 skipped in 0.12s =====".
@@ -245,3 +251,34 @@ def _passed_report_tests(lines: list[str]) -> list[str]:
 def _passed_tests(output: str) -> list[str]:
     """Node IDs reported as PASSED by pytest."""
     return _passed_report_tests(_pytest_output_lines(output))
+
+
+def _pytest_has_failure_report(stdout: str, stderr: str, returncode: int) -> bool:
+    stdout_lines = _pytest_output_lines(stdout)
+    lines = stdout_lines + _pytest_output_lines(stderr)
+    summaries = _summary_lines(lines)
+    counts, _ = _parse_counts(summaries[-1] if summaries else None)
+    if counts.get("failed") or counts.get("error"):
+        return True
+    short_report = next(
+        (i for i in range(len(lines) - 1, -1, -1) if _PYTEST_SHORT_REPORT_RE.fullmatch(lines[i])),
+        len(lines),
+    )
+    if any(line.strip().startswith(("FAILED ", "ERROR ")) for line in lines[short_report + 1:]):
+        return True
+    if returncode == 1:
+        # The fail-fast banner can also accompany a collection interrupt.
+        if any(_PYTEST_FAILURE_LIMIT_RE.fullmatch(line.strip()) for line in lines):
+            return True
+        if any("::" in line and _PYTEST_ITEM_FAILURE_RE.search(line) for line in stdout_lines):
+            return True
+        # Live test output can precede the final run of classic progress markers.
+        last_stdout = next((line.strip() for line in reversed(stdout_lines) if line.strip()), "")
+        if _PYTEST_CLASSIC_FAILURE_RE.fullmatch(last_stdout):
+            return True
+    progress = [row.groups() for line in lines if (row := _PYTEST_PROGRESS_RE.fullmatch(line.strip()))]
+    if not progress:
+        return False
+    _, percentage, executed, total = progress[-1]
+    complete = percentage == "100" or (executed is not None and executed == total)
+    return complete and any("F" in marks or "E" in marks for marks, *_ in progress)

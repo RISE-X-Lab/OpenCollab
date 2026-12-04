@@ -178,27 +178,24 @@ async def cleanup(ctx, args):
     )}
     args["awaited_first"] = awaited_first
     args["answers"] = []
-    caller = asyncio.current_task()
-    ctx._active_call_tasks.add(caller)
     try:
-        assert await spec.fn(ctx, args) == "returned"
-        assert _import_state() != before
-        await asyncio.wait_for(args["following_started"].wait(), 5)
-        assert _import_state() != before
-        args["release_following"].set()
+        with ctx._own_workflow_call():
+            assert await spec.fn(ctx, args) == "returned"
+            assert _import_state() != before
+            await asyncio.wait_for(args["following_started"].wait(), 5)
+            assert _import_state() != before
+            args["release_following"].set()
 
-        async def wait_for_package_release():
-            while _import_state() != before:
-                await asyncio.sleep(0)
+            async def wait_for_package_release():
+                while _import_state() != before:
+                    await asyncio.sleep(0)
 
-        await asyncio.wait_for(wait_for_package_release(), 5)
-        assert args["answers"] == [42]
-        assert _import_state() == before
-        ctx._active_call_tasks.discard(caller)
+            await asyncio.wait_for(wait_for_package_release(), 5)
+            assert args["answers"] == [42]
+            assert _import_state() == before
         await asyncio.wait_for(ctx.wait_for_pending_cleanup(), 5)
         assert args["answers"] == [42]
         assert _import_state() == before
     finally:
         args["release_following"].set()
-        ctx._active_call_tasks.discard(caller)
         await ctx.wait_for_pending_cleanup()

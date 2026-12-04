@@ -1,20 +1,37 @@
 """Agent-facing tools and candidate execution for IO2Code tasks.
 
 Both tools run in the harness process. The agent's environment never holds
-the oracle or the held-out tests; candidate programs are executed inside the
-agent's own Docker container (``DockerCandidateRunner``), so model-written
-code never runs on the host and cannot see the benchmark checkout.
+the oracle or the held-out tests. Candidates run in Docker containers while
+the harness retains the test data and the benchmark checkout.
 """
 
 from __future__ import annotations
 
 import ast
+import asyncio
+import io
 import json
+import os
+import posixpath
+import shlex
+import stat
+import tarfile
+import tempfile
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
+from opencollab.adapters._docker_snapshot import (
+    _copy_artifact_to_host,
+    _open_docker_workspace_archive,
+)
+from opencollab.adapters._env_docker import DockerEnvironment
 from opencollab.adapters.tools.base import Tool
+from opencollab.application.ports import EnvironmentPort
+from opencollab.builtin_workflows.reconstruct import CANDIDATES_DIR, _is_evaluation_artifact, _open_evaluation_directory
+from opencollab.builtin_workflows.reconstruct._verification import CandidateEvaluationError, validate_evaluation_results
 
 from .tasks import Task, jsonable, outputs_match
 
@@ -22,9 +39,12 @@ MAX_QUERIES_PER_CALL = 20
 CANDIDATE_TIMEOUT_SECONDS = 30  # same as the paper's evaluator timeout
 MAX_REPORTED_FAILURES = 5
 RUNNER_DIR = ".oc_runner"  # inside the workspace: visible to the container, ignored by git
+_EVALUATION_STARTED = "OpenCollab candidate evaluator started"
 
-_RUNNER = r"""
-import json, sys, importlib.util
+_RUNNER = (
+    "import json, sys, importlib.util\n"
+    f"print({_EVALUATION_STARTED!r}, flush=True)\n"
+    r"""
 spec = importlib.util.spec_from_file_location("candidate", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = mod
@@ -55,6 +75,7 @@ for inp in json.load(open(sys.argv[3])):
         results.append({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 json.dump(results, open(sys.argv[4], "w"))
 """
+)
 
 
 class CandidateRunner(Protocol):
@@ -63,11 +84,43 @@ class CandidateRunner(Protocol):
     async def run(self, program: Path, function_name: str, inputs: list[Any]) -> list[dict[str, Any]]: ...
 
 
+def _candidate_command(workspace: str, python: str, program: str, function_name: str, runner: str) -> str:
+    command = shlex.join((
+        python, "-I", f"{runner}/runner.py", program, function_name, f"{runner}/in.json", f"{runner}/out.json",
+    ))
+    return f"cd {shlex.quote(workspace)} && {command}"
+
+
+def _execution_error(result: Any) -> str:
+    if getattr(result, "timed_out", False):
+        return "Timeout"
+    stdout = (result.stdout or "").removeprefix(f"{_EVALUATION_STARTED}\n")
+    report = (result.stderr or stdout).strip().splitlines()
+    return report[-1] if report else f"exit code {result.returncode}"
+
+
+def _failed_evaluation(result: Any, inputs: list[Any]) -> list[dict[str, Any]]:
+    error = _execution_error(result)
+    # A Docker or interpreter launch error can share a candidate's exit code.
+    if _EVALUATION_STARTED not in (result.stdout or "").splitlines():
+        raise CandidateEvaluationError(f"candidate evaluator did not start ({error})")
+    return [{"ok": False, "error": error} for _ in inputs]
+
+
+def _read_candidate_results(output: Path) -> list[dict[str, Any]]:
+    try:
+        return json.loads(output.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise CandidateEvaluationError("candidate evaluator did not produce a result file") from exc
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise CandidateEvaluationError("candidate evaluator produced invalid JSON results") from exc
+
+
 class DockerCandidateRunner:
     """Run candidates with the container's Python inside the agent's environment.
 
     The workspace is bind-mounted at ``/workspace``; runner script, inputs and
-    outputs go through ``<workspace>/.oc_runner`` so nothing is copied and the
+    outputs use a directory per call under ``<workspace>/.oc_runner``. The
     container never needs network or the benchmark checkout.
     """
 
@@ -83,28 +136,137 @@ class DockerCandidateRunner:
         rel = host_path.resolve().relative_to(self._workspace)
         return f"{self._cws}/{rel.as_posix()}"
 
+    def for_reconstruction(
+        self, candidate_file: str, create_environment: Callable[[str], EnvironmentPort],
+    ) -> CandidateRunner:
+        if PurePosixPath(candidate_file).name != candidate_file or candidate_file in {"", ".", ".."}:
+            raise ValueError("Reconstruction requires a workspace-root candidate filename")
+        return _ReconstructionCandidateRunner(self, candidate_file, create_environment)
+
     async def run(self, program: Path, function_name: str, inputs: list[Any]) -> list[dict[str, Any]]:
         if not program.is_file():
             return [{"ok": False, "error": f"{program.name} missing"} for _ in inputs]
-        rdir = self._workspace / RUNNER_DIR
-        rdir.mkdir(exist_ok=True)
-        (rdir / "runner.py").write_text(_RUNNER, encoding="utf-8")
-        (rdir / "in.json").write_text(json.dumps(inputs), encoding="utf-8")
-        out_file = rdir / "out.json"
-        out_file.unlink(missing_ok=True)
-        cmd = (
-            f"cd {self._cws} && {self._python} -I "
-            f"{self._cws}/{RUNNER_DIR}/runner.py {self._container_path(program)} {function_name} "
-            f"{self._cws}/{RUNNER_DIR}/in.json {self._cws}/{RUNNER_DIR}/out.json"
+        root = self._workspace / RUNNER_DIR
+        root.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="evaluation-", dir=root) as directory:
+            rdir = Path(directory)
+            rdir.chmod(stat.S_IMODE(root.stat().st_mode))
+            (rdir / "runner.py").write_text(_RUNNER, encoding="utf-8")
+            (rdir / "in.json").write_text(json.dumps(inputs), encoding="utf-8")
+            out_file = rdir / "out.json"
+            cmd = _candidate_command(
+                self._cws, self._python, self._container_path(program), function_name, self._container_path(rdir),
+            )
+            result = await self._env.exec_cmd(cmd, timeout=CANDIDATE_TIMEOUT_SECONDS)
+            if result.returncode != 0 or getattr(result, "timed_out", False):
+                return _failed_evaluation(result, inputs)
+            return _read_candidate_results(out_file)
+
+
+class _ReconstructionCandidateRunner:
+    def __init__(
+        self,
+        runner: DockerCandidateRunner,
+        candidate_file: str,
+        create_environment: Callable[[str], EnvironmentPort],
+    ) -> None:
+        self._live = runner
+        self._candidate_file = candidate_file
+        self._create_environment = create_environment
+
+    def _excluded(self, path: Path) -> bool:
+        relative = path.relative_to(self._live._workspace)
+        return (
+            relative.parts[0] in {RUNNER_DIR, CANDIDATES_DIR}
+            or _is_evaluation_artifact(path)
+            or (".git" in relative.parts and path.suffix == ".lock")
         )
-        result = await self._env.exec_cmd(cmd, timeout=CANDIDATE_TIMEOUT_SECONDS)
-        if getattr(result, "timed_out", False):
-            return [{"ok": False, "error": "Timeout"} for _ in inputs]
-        if result.returncode != 0 or not out_file.is_file():
-            err = (result.stderr or result.stdout or "").strip().splitlines()
-            msg = err[-1] if err else f"exit code {result.returncode}"
-            return [{"ok": False, "error": msg} for _ in inputs]
-        return json.loads(out_file.read_text(encoding="utf-8"))
+
+    def _needs_snapshot(self) -> bool:
+        workspace = PurePosixPath(self._live._cws)
+        for directory, folders, files in os.walk(self._live._workspace):
+            parent = Path(directory)
+            folders[:] = [name for name in folders if name != ".git" and not self._excluded(parent / name)]
+            for name in (*folders, *files):
+                path = parent / name
+                if not path.is_symlink() or self._excluded(path):
+                    continue
+                try:
+                    pointer = os.readlink(path)
+                except FileNotFoundError:
+                    continue
+                if not pointer.startswith("/"):
+                    continue
+                pointer = "/" + pointer.lstrip("/")
+                if (
+                    PurePosixPath(pointer).is_relative_to(workspace)
+                    or PurePosixPath(posixpath.normpath(pointer)).is_relative_to(workspace)
+                ):
+                    return True
+        return False
+
+    async def run(self, program: Path, function_name: str, inputs: list[Any]) -> list[dict[str, Any]]:
+        if not program.is_file() or not await asyncio.to_thread(self._needs_snapshot):
+            return await self._live.run(program, function_name, inputs)
+        return await self._run_snapshot(program, function_name, inputs)
+
+    async def run_archive(self, archive: Path, function_name: str, inputs: list[Any]) -> list[dict[str, Any]]:
+        if await asyncio.to_thread(self._needs_snapshot):
+            return await self._run_snapshot(archive, function_name, inputs)
+        workspace = self._live._workspace
+        async with _open_evaluation_directory(archive, workspace / self._candidate_file, workspace) as candidate:
+            return await self._live.run(candidate, function_name, inputs)
+
+    async def _run_snapshot(self, program: Path, function_name: str, inputs: list[Any]) -> list[dict[str, Any]]:
+        def add_runner(archive: tarfile.TarFile) -> None:
+            directory = tarfile.TarInfo(RUNNER_DIR)
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o700
+            archive.addfile(directory)
+            for name, data in (("runner.py", _RUNNER), ("in.json", json.dumps(inputs))):
+                payload = data.encode("utf-8")
+                member = tarfile.TarInfo(f"{RUNNER_DIR}/{name}")
+                member.size = len(payload)
+                member.mode = 0o600
+                archive.addfile(member, io.BytesIO(payload))
+
+        source = self._live._env
+        if not isinstance(source, DockerEnvironment):
+            raise TypeError("Reconstruction requires a Docker agent container")
+        image = f"opencollab-reconstruct:{uuid.uuid4().hex}"
+        environment = self._create_environment(image)
+        workspace = self._live._cws
+        if (
+            not isinstance(environment, DockerEnvironment) or environment.workspace != workspace
+            or environment is source
+            or environment._container_id is not None or environment._container_name is not None
+            or environment._image != image
+        ):
+            raise ValueError("Reconstruction requires a new owned Docker container at the original workspace path")
+        async with _open_docker_workspace_archive(
+            environment, self._live._workspace, program, PurePosixPath(self._candidate_file),
+            exclude=self._excluded, add_files=add_runner, source=source,
+        ):
+            return await self._run_private(environment, function_name, inputs)
+
+    async def _run_private(
+        self, environment: DockerEnvironment, function_name: str, inputs: list[Any],
+    ) -> list[dict[str, Any]]:
+        workspace = environment.workspace
+        cmd = _candidate_command(
+            workspace, self._live._python, f"{workspace}/{self._candidate_file}", function_name,
+            f"{workspace}/{RUNNER_DIR}",
+        )
+        result = await environment.exec_cmd(cmd, timeout=CANDIDATE_TIMEOUT_SECONDS)
+        if result.returncode == 0 and not getattr(result, "timed_out", False):
+            with tempfile.TemporaryDirectory(prefix="oc-reconstruct-result-") as directory:
+                output = Path(directory) / "out.json"
+                try:
+                    await _copy_artifact_to_host(environment, f"{workspace}/{RUNNER_DIR}/out.json", output)
+                except FileNotFoundError as exc:
+                    raise CandidateEvaluationError("candidate evaluator did not produce a result file") from exc
+                return _read_candidate_results(output)
+        return _failed_evaluation(result, inputs)
 
 
 class InProcessCandidateRunner:
@@ -248,10 +410,11 @@ class CheckCandidateTool(Tool):
         if not cases:
             return "No input/output pairs recorded yet."
         results = await self._runner.run(program, self._task.function_name, [c["input"] for c in cases])
+        validate_evaluation_results(results, len(cases))
         failures = []
         for case, res in zip(cases, results):
             if not res["ok"]:
-                failures.append(f"{case['input']!r}: expected {case['output']!r}, got {res['error']}")
+                failures.append(f"{case['input']!r}: expected {case['output']!r}, got {res.get('error')}")
             elif not outputs_match(res["output"], jsonable(case["output"])):
                 failures.append(f"{case['input']!r}: expected {case['output']!r}, got {res['output']!r}")
         passed = len(cases) - len(failures)

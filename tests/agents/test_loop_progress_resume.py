@@ -6,6 +6,7 @@ import asyncio
 import json
 import shlex
 import sys
+import threading
 
 import pytest
 
@@ -188,6 +189,53 @@ async def test_failed_reservation_save_prevents_the_extra_native_command(tmp_pat
         assert session.persistence_errors
         assert (tmp_path / "observed.txt").read_text() == "PASS\n"
     finally:
+        await environment.cleanup()
+
+async def test_saved_validation_reservation_survives_an_earlier_write_failure(tmp_path, monkeypatch):
+    writing, release = threading.Event(), threading.Event()
+    storage_error = OSError("earlier snapshot write failed")
+
+    class Store(SessionStore):
+        def append_snapshot_delta(self, path, **kwargs):
+            if not writing.is_set():
+                writing.set()
+                assert release.wait(5)
+                raise storage_error
+            return super().append_snapshot_delta(path, **kwargs)
+
+    environment = _RecordingEnvironment(tmp_path)
+    path = tmp_path / "validation.json"
+    session = Session(
+        agent=FakeAgent(tools=[BashTool(), FileWriteTool()]), llm=FakeLLMClient(),
+        env=environment, store=Store(), auto_save_path=str(path),
+    )
+    (tmp_path / "observed.txt").write_text("FAIL\n")
+    try:
+        for index in range(2):
+            await _execute(session, _read(f"prime-{index}"))
+        await _execute(session, _call("file_write", {
+            "path": "observed.txt", "mode": "create", "content": "PASS\n", "overwrite": True,
+        }, "edit"))
+        session.save(str(path))
+        subscriber = session._auto_save_subscriber
+        enqueue = subscriber._enqueue
+
+        def enqueue_and_release(*args, **kwargs):
+            owner = enqueue(*args, **kwargs)
+            if any(row.inflight_tool_call_id == "retest" for row in session.state.turn.loop_state.operations.values()):
+                release.set()
+            return owner
+
+        monkeypatch.setattr(subscriber, "_enqueue", enqueue_and_release)
+        session.enqueue_auto_save()
+        assert await asyncio.to_thread(writing.wait, 3)
+        result = await _execute(session, _read("retest"))
+        assert "PASS" in result.messages_to_append[0]["content"]
+        assert len(environment.commands) == 3
+        assert storage_error in session.persistence_errors
+    finally:
+        release.set()
+        await session.aclose()
         await environment.cleanup()
 
 async def test_cancel_after_reserved_dispatch_restores_prefix_and_never_reissues_it(tmp_path):

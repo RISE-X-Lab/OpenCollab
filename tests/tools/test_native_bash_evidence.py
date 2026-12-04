@@ -8,6 +8,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from click import unstyle
 
 from opencollab import OpenCollab
 from opencollab.adapters._env_base import ExecResult
@@ -301,6 +302,29 @@ async def test_real_pytest_pass_then_failure_and_arbitrary_native_shell(tmp_path
     finally:
         await env.cleanup()
 
+@pytest.mark.parametrize(("contents", "exit_code", "unconfirmed"), [
+    ("def test_first(): assert False\ndef test_second(): pass\n", 1, False),
+    ("import missing_collection_fixture\n", 2, True),
+])
+async def test_quiet_pytest_fail_fast_distinguishes_test_failure_from_collection_interrupt(
+    tmp_path, contents, exit_code, unconfirmed,
+):
+    (tmp_path / "test_example.py").write_text(contents)
+    env = local_environment(str(tmp_path))
+    await env.setup()
+    tool = evidence_tools("bash", headless=False)[0]
+    command = f"{shlex.quote(sys.executable)} -m pytest -qq --no-summary -x -p no:cacheprovider test_example.py"
+    try:
+        output = await tool.execute_with_runtime({"command": command}, runtime(env))
+        assert f"Exit code: {exit_code}" in output
+        assert "stopping after 1 failures" in output
+        record, = tool.verification_records
+        assert record["exit_code"] == exit_code
+        assert record["verified"] is False
+        assert record.get("failure_unconfirmed", False) is unconfirmed
+    finally:
+        await env.cleanup()
+
 @pytest.mark.parametrize("color", ["no", "yes"])
 async def test_real_pytest_same_names_keep_the_unrelated_directory_pass(tmp_path, color):
     for name in ("alpha", "beta"):
@@ -322,11 +346,12 @@ async def test_real_pytest_same_names_keep_the_unrelated_directory_pass(tmp_path
             "alpha/test_example.py", "alpha/test_example.py::test_case",
             "beta/test_example.py", "beta/test_example.py::test_case",
         }
-        output = await tool.execute_with_runtime({"command": f"cd alpha && RUN_MODE=fail {command}"}, runtime(env))
-        assert "Exit code: 1" in output and "1 failed" in output
+        output = await tool.execute_with_runtime({"command": f"cd alpha && RUN_MODE=fail {command} -qq"}, runtime(env))
+        assert "Exit code: 1" in output and "FAILED test_example.py::test_case" in unstyle(output)
         assert tool.verified_targets == {"beta/test_example.py", "beta/test_example.py::test_case"}
         assert [record["exit_code"] for record in tool.verification_records] == [0, 0, 1]
         assert [record["verified"] for record in tool.verification_records] == [True, True, False]
+        assert "failure_unconfirmed" not in tool.verification_records[-1]
     finally:
         await env.cleanup()
 

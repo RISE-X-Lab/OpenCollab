@@ -299,6 +299,7 @@ async def test_cli_run_passes_team_config_path_to_scheduler(monkeypatch, tmp_pat
     tracer = FakeTracer()
     install_cli_fakes(monkeypatch, object(), tracer)
     team_config = tmp_path / "custom-team.yaml"
+    team_config.write_text("roles:\n  custom:\n    prompt: Do work.\n", encoding="utf-8")
 
     def capture_build_scheduler(*args, **kwargs):
         captured.update(kwargs)
@@ -320,6 +321,7 @@ async def test_cli_run_passes_team_config_path_to_scheduler(monkeypatch, tmp_pat
         )
 
     assert captured["team_config_path"] == str(team_config)
+    assert captured["resolved_team_config"].entry == "custom"
     assert captured["allow_unisolated_child_shell"] is allow_child_shell
     assert captured["run_id"] == tracer.run_id
     assert tracer.closed is True
@@ -338,7 +340,7 @@ async def test_cli_one_shot_failure_still_cleans_scheduler_and_closes_tracer(
         def team_roster(self):
             return []
 
-        async def run_turn(self, aid, line, *, cancel_event=None):
+        async def run_turn(self, aid, line, *, cancel_event=None, on_accepted=None):
             assert aid == 0
             raise RuntimeError("scheduler failed")
 
@@ -379,9 +381,10 @@ async def test_cli_successful_one_shot_settles_then_cleans_up(monkeypatch, tmp_p
         def team_roster(self):
             return []
 
-        async def run_turn(self, aid, line, *, cancel_event=None):
+        async def run_turn(self, aid, line, *, cancel_event=None, on_accepted=None):
             assert (aid, line) == (0, "do work")
             assert isinstance(cancel_event, asyncio.Event)
+            on_accepted()
             events.append("run")
 
         def agent_step_count(self, aid):
@@ -398,21 +401,22 @@ async def test_cli_successful_one_shot_settles_then_cleans_up(monkeypatch, tmp_p
     tracer = FakeTracer()
     install_cli_fakes(monkeypatch, Scheduler(), tracer)
     monkeypatch.setattr(tui_mod, "TUI", LifecycleTUI)
-    monkeypatch.setattr(cli_main.sys.stdin, "isatty", lambda: False, raising=False)
 
-    await asyncio.wait_for(
-        cli_main._run(
-            str(tmp_path),
-            config(),
-            None,
-            True,
-            True,
-            False,
-            one_shot_prompt="do work",
-            hold_after_run=hold_after_run,
-        ),
-        timeout=5,
-    )
+    with open(os.devnull, encoding="utf-8") as stdin:
+        monkeypatch.setattr(cli_main.sys, "stdin", stdin)
+        await asyncio.wait_for(
+            cli_main._run(
+                str(tmp_path),
+                config(),
+                None,
+                True,
+                True,
+                False,
+                one_shot_prompt="do work",
+                hold_after_run=hold_after_run,
+            ),
+            timeout=5,
+        )
 
     assert events == ["run", "settle", "cleanup"]
     assert tracer.closed is True
@@ -445,7 +449,8 @@ async def test_one_shot_prints_the_answer_even_if_focus_wandered_to_a_teammate(
         def team_roster(self):
             return []
 
-        async def run_turn(self, aid, line, *, cancel_event=None):
+        async def run_turn(self, aid, line, *, cancel_event=None, on_accepted=None):
+            on_accepted()
             tui = holder["tui"]
             tui.event_handler(
                 SessionRuntimeEvent("text_delta", {"content": "an early lead line", "aid": 0})
@@ -508,8 +513,9 @@ async def test_cli_warns_when_event_log_persistence_is_degraded(
         def team_roster(self):
             return []
 
-        async def run_turn(self, aid, line, *, cancel_event=None):
+        async def run_turn(self, aid, line, *, cancel_event=None, on_accepted=None):
             assert (aid, line) == (0, "do work")
+            on_accepted()
 
         def agent_step_count(self, aid):
             return 0
@@ -551,8 +557,9 @@ async def test_cli_double_cancel_waits_for_cleanup_then_closes_tracer(
         def team_roster(self):
             return []
 
-        async def run_turn(self, aid, line, *, cancel_event=None):
+        async def run_turn(self, aid, line, *, cancel_event=None, on_accepted=None):
             assert aid == 0
+            on_accepted()
             run_started.set()
             await asyncio.Event().wait()
 
@@ -658,7 +665,7 @@ async def test_cli_trajectory_print_failure_does_not_mask_primary_error(
         def team_roster(self):
             return []
 
-        async def run_turn(self, aid, line, *, cancel_event=None):
+        async def run_turn(self, aid, line, *, cancel_event=None, on_accepted=None):
             assert aid == 0
             raise RuntimeError("primary scheduler failure")
 
