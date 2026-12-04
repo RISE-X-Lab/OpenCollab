@@ -300,6 +300,21 @@ class WorkflowCandidatesMixin:
             )
         return candidate
 
+    async def _close_candidate_agent_session(self, session: Any, budget_lease: _BudgetLease) -> None:
+        errors: list[BaseException] = []
+        await close_session_resources((session,), timeout=None, errors=errors)
+        enqueue = getattr(session, "enqueue_auto_save", None)
+        if callable(enqueue):
+            try:
+                enqueue()
+            except Exception as exc:
+                errors.append(exc)
+        await _wait_for_candidate_cleanup(budget_lease)
+        if errors:
+            self._candidate_session_close_failed = True
+            detail = "; ".join(f"{type(error).__name__}: {error}" for error in errors)
+            raise RuntimeError(f"candidate agent cleanup failed: {detail}") from errors[0]
+
     async def candidate_agent(
         self,
         prompt: str,
@@ -326,9 +341,19 @@ class WorkflowCandidatesMixin:
             self._raise_if_environment_revoked()
             lease = await self._candidate_workspace.acquire(label)
             token = None
+            session = None
             candidate: CandidateRun | None = None
             failure: BaseException | None = None
             preserve_lease = False
+
+            async def wait_owned(owner: Awaitable[Any]) -> None:
+                nonlocal failure
+                try:
+                    await await_owned_operation(owner, propagate_cancellation=True)
+                except asyncio.CancelledError as exc:
+                    if failure is None:
+                        failure = exc
+
             try:
                 self._raise_if_environment_revoked()
                 candidate_tools = tools or ()
@@ -353,6 +378,7 @@ class WorkflowCandidatesMixin:
                     thinking=thinking,
                     env=lease.environment,
                 )
+                self._candidate_owned_session_ids.add(id(session))
                 self._track_session(session)
                 deadline = self._timeout_deadline(timeout)
                 try:
@@ -424,18 +450,51 @@ class WorkflowCandidatesMixin:
                 if token is not None:
                     self._active_budget_lease.reset(token)
                 cleanup_task = asyncio.create_task(_wait_for_candidate_cleanup(budget_lease))
+                await wait_owned(cleanup_task)
+                cleanup_quiesced = not cleanup_task.cancelled() and cleanup_task.exception() is None
+            if session is not None:
+                recovery_required = preserve_lease
+                deferred = False
+
+                async def close_before_release() -> None:
+                    try:
+                        await self._close_candidate_agent_session(session, budget_lease)
+                    finally:
+                        if deferred:
+                            if not recovery_required:
+                                await lease.cleanup()
+                            elif callable(inspect.getattr_static(lease, "close_execution", None)):
+                                await lease.close_execution()
+
+                close_task = asyncio.create_task(close_before_release())
                 try:
-                    await await_owned_operation(
-                        cleanup_task,
-                        propagate_cancellation=True,
-                    )
-                except asyncio.CancelledError as exc:
-                    if failure is None:
+                    close_timeout = self._candidate_cleanup_timeout
+                    if close_timeout is not None:
+                        await wait_owned(asyncio.wait({close_task}, timeout=close_timeout))
+                        deferred = not close_task.done()
+                    if deferred:
+                        preserve_lease = True
+                        cleanup_quiesced = False
+                        self._deferred_candidate_cleanups.add(close_task)
+                        close_task.add_done_callback(consume_task_result)
+                        if not isinstance(failure, asyncio.CancelledError):
+                            raise TimeoutError("candidate agent cleanup exceeded its deadline")
+                    else:
+                        await wait_owned(close_task)
+                        if close_task.cancelled():
+                            raise RuntimeError("candidate agent cleanup was cancelled")
+                        close_task.result()
+                except Exception as exc:
+                    if not deferred:
+                        self._deferred_candidate_cleanups.add(close_task)
+                    detail = f"{type(exc).__name__}: {exc}"
+                    self._record_agent_failure(f"{label}:cleanup", exc)
+                    if failure is not None:
+                        add_exception_note(failure, detail)
+                    elif candidate is not None:
+                        candidate = replace(candidate, lifecycle_errors=(*candidate.lifecycle_errors, detail))
+                    else:
                         failure = exc
-                finally:
-                    cleanup_quiesced = (
-                        cleanup_task.done() and not cleanup_task.cancelled() and cleanup_task.exception() is None
-                    )
             return await self._finish_candidate_run(
                 lease, candidate, failure, label=label, preserve_lease=preserve_lease,
                 cleanup_quiesced=cleanup_quiesced,
