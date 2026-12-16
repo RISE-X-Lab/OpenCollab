@@ -145,3 +145,48 @@ async def test_thinking_tool_continuation_replays_reasoning_through_session(
     tool_result = next(message for message in wire.calls[1]["messages"] if message["role"] == "tool")
     assert "x = 1" in tool_result["content"]
     assert all(stream.closed for stream in wire.streams)
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("answer", [None, "   ", "same text"])
+async def test_only_rescued_text_is_removed_from_thinking_replay(
+    local_environment_factory, tmp_path, stream, answer,
+):
+    reasoning = "same text"
+    first = [
+        chunk(delta={"reasoning_content": reasoning}),
+        chunk(delta={"content": answer}),
+        chunk(finish_reason="stop"), usage_chunk(USAGE),
+    ] if stream else completion(answer, [], "stop", reasoning)
+    second = [
+        chunk(delta={"content": "done"}), chunk(finish_reason="stop"), usage_chunk(USAGE),
+    ] if stream else completion("done", [], "stop")
+    wire = FakeClient([first, second])
+    session = await session_with_wire(
+        tmp_path, wire, stream=stream, tools=[], thinking=True,
+        local_environment_factory=local_environment_factory,
+    )
+
+    assert await session.run_loop() == reasoning
+    await session.add_user_message("continue")
+    assert await session.run_loop() == "done"
+    replay = next(m for m in wire.calls[1]["messages"] if m["role"] == "assistant")
+    assert replay == {
+        "role": "assistant", "content": (answer or "").strip(), "reasoning_content": reasoning,
+    }
+    stored = next(m for m in session.state.messages if m["role"] == "assistant")
+    assert stored["content"] == stored["reasoning_content"] == reasoning
+
+def test_rescue_survives_strict_replay_and_history_edits():
+    from opencollab.adapters.llm.openai_provider import _normalize_request_messages
+
+    message = {
+        "role": "assistant", "content": "text", "reasoning_content": "text",
+        "provider_state": {"chat_content_from_reasoning": True},
+    }
+    assert _normalize_request_messages([message], keep_reasoning_content=False) == [
+        {"role": "assistant", "content": "text"}
+    ]
+    message["content"] = "summary"
+    assert _normalize_request_messages([message]) == [
+        {"role": "assistant", "content": "summary", "reasoning_content": "text"}
+    ]
