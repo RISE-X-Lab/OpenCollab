@@ -205,6 +205,15 @@ def _normalize_request_messages(
             for key, value in message.items()
             if key in allowed
         }
+        # A rescued answer is display text. Send it only once, retaining the
+        # native thinking field when supported and any later edits to history.
+        state = message.get("provider_state")
+        if (
+            isinstance(state, dict) and state.get("chat_content_from_reasoning")
+            and item.get("role") == "assistant" and not item.get("tool_calls")
+            and item.get("reasoning_content") == item.get("content")
+        ):
+            item["content"] = ""
         if item.get("content") is None:
             item["content"] = ""
         if item.get("role") == "assistant" and item.get("tool_calls") and item.get("content") == "":
