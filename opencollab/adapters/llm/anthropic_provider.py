@@ -13,7 +13,7 @@ import re
 from typing import Any, Callable
 
 from opencollab.adapters.llm._attempt_usage import _combine_attempt_usage
-from opencollab.adapters.llm.first_token import NOT_STREAMED, begin_attempt
+from opencollab.adapters.llm.first_token import NOT_STREAMED, begin_attempt, mark_request_id
 from opencollab.adapters.llm.retry import RetryTimeBudget, with_retry
 from opencollab.adapters.llm.tool_contracts import (
     NormalizedToolChoice,
@@ -419,6 +419,7 @@ async def complete_anthropic(
             begin_attempt(streamed=False, unavailable_reason=NOT_STREAMED)
             create = client.messages.create
             resp = await create(**_sdk_sampling_kwargs(create, kwargs))
+            mark_request_id(resp)
             return _parse_response(resp)
         except BaseException as exc:
             usage = _parse_usage(resp.usage) if resp is not None else getattr(exc, "usage", None)

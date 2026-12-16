@@ -9,6 +9,7 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import Awaitable
 from contextlib import AsyncExitStack
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -78,11 +79,27 @@ async def _record_api_usage_async(**kwargs: Any) -> None:
         return
 
 
+async def _await_completion(operation: Awaitable[LLMResponse], timeout: float | None) -> LLMResponse:
+    if timeout is None:
+        return await operation
+    task = asyncio.ensure_future(operation)
+    try:
+        return await asyncio.wait_for(task, timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        if not task.cancelled():
+            raise  # The provider raised its own timeout.
+        error = asyncio.TimeoutError(f"completion deadline exceeded after {timeout:g}s")
+        error.usage = getattr(exc.__cause__, "usage", None)
+        raise error from exc
+
+
 class LLMClient:
     """Client for OpenAI-compatible endpoints and native Anthropic requests.
 
     Set ``provider="anthropic"`` for the Anthropic SDK path, which converts
-    OpenAI-format history per request.
+    OpenAI-format history per request. Optional ``completion_timeout`` bounds
+    provider work and retry sleeps after admission. Cancellation cleanup
+    and usage settlement can take additional time.
     """
 
     supports_request_revalidation = _NATIVE_COMPLETION_CAPABILITY
@@ -110,6 +127,7 @@ class LLMClient:
         auth_token: str | None = None,
         request_pool: str | None = None,
         request_capacity: int | None = None,
+        completion_timeout: float | None = None,
     ):
         if context_window is not None and (
             isinstance(context_window, bool)
@@ -138,6 +156,11 @@ class LLMClient:
         self.model = model
         self.provider = provider
         self.max_retries = max(0, max_retries)
+        if completion_timeout is not None and (
+            isinstance(completion_timeout, bool) or not math.isfinite(completion_timeout) or completion_timeout <= 0
+        ):
+            raise ValueError("completion_timeout must be a finite positive number or None")
+        self.completion_timeout = completion_timeout
         self.request_timeout = request_timeout
         self.wire_protocol = normalize_wire_protocol(wire_protocol)
         self.supports_response_session_identity = self.wire_protocol == RESPONSES
@@ -393,7 +416,7 @@ class LLMClient:
                     if on_admitted is not None:
                         on_admitted()
                     if self._anthropic:
-                        response = await complete_anthropic(
+                        operation = complete_anthropic(
                             self._anthropic,
                             self.model,
                             messages,
@@ -411,7 +434,7 @@ class LLMClient:
                             on_attempt_usage=on_attempt_usage,
                         )
                     elif self.wire_protocol == RESPONSES:
-                        response = await complete_responses(
+                        operation = complete_responses(
                             self._openai,
                             self.model,
                             messages,
@@ -438,7 +461,7 @@ class LLMClient:
                             on_attempt_usage=on_attempt_usage,
                         )
                     else:
-                        response = await complete_openai(
+                        operation = complete_openai(
                             self._openai,
                             self.model,
                             messages,
@@ -458,6 +481,7 @@ class LLMClient:
                             first_event_timeout=self.first_event_timeout,
                             stream_idle_timeout=self.stream_idle_timeout,
                         )
+                    response = await _await_completion(operation, self.completion_timeout)
                 except BaseException as exc:
                     provider_error = exc
                     raise

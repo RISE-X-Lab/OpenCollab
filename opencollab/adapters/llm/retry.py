@@ -15,6 +15,7 @@ from functools import wraps
 from typing import Any, ParamSpec, TypeVar
 
 from opencollab.adapters.llm.errors import TransientProviderError, is_context_overflow_error
+from opencollab.adapters.llm.first_token import record_failure
 
 # HTTP statuses worth retrying: timeouts, conflicts, rate limits, server errors.
 RETRYABLE_STATUS_CODES = {408, 409, 429, 500, 502, 503, 504, 529}
@@ -157,14 +158,18 @@ async def with_retry(
             elapsed = time.monotonic() - started
             if on_failure is not None:
                 on_failure(e)
+            status = _http_status_of(e)
             if not isinstance(e, Exception) or not is_retryable_error(e):
+                record_failure(e, elapsed, status, "not_retryable")
                 raise
             retry_time_available = retry_time_budget is None or retry_time_budget.consume(
                 elapsed
             )
             if max_retries is not None and attempt >= max_retries:
+                record_failure(e, elapsed, status, "retry_limit")
                 raise
             if not retry_time_available:
+                record_failure(e, elapsed, status, "time_budget")
                 raise
 
             retry_after = extract_retry_after_seconds(e)
@@ -174,7 +179,10 @@ async def with_retry(
             )
             delay = max(0.0, base + random.uniform(0.0, RETRY_JITTER_MAX_SECONDS))
             if retry_time_budget is not None and not retry_time_budget.consume(delay):
+                record_failure(e, elapsed, status, "time_budget")
                 raise
+            decision = "retry_after" if retry_after is not None else "exponential_backoff"
+            record_failure(e, elapsed, status, decision, delay)
             await asyncio.sleep(delay)
             attempt += 1
 

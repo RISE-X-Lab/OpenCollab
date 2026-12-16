@@ -20,7 +20,13 @@ from opencollab.adapters.llm._responses_output import (
     _semantic_output_item as _semantic_output_item,
 )
 from opencollab.adapters.llm.errors import TransientProviderError
-from opencollab.adapters.llm.first_token import NOT_STREAMED, RESPONSES_STREAM, begin_attempt, mark_first_token
+from opencollab.adapters.llm.first_token import (
+    NOT_STREAMED,
+    RESPONSES_STREAM,
+    begin_attempt,
+    mark_first_token,
+    mark_request_id,
+)
 from opencollab.adapters.llm.openai_provider import _FRAMEWORK_CONTROLLED_THINKING_FIELDS, _thinking_request_params
 from opencollab.adapters.llm.responses_errors import (
     _TRANSIENT_RESPONSE_CODES,
@@ -506,6 +512,7 @@ async def _create_and_consume_stream(
             f"Responses first-event timeout {detail}"
         ) from exc
 
+    mark_request_id(event_stream)
     remaining = None if deadline is None else deadline - loop.time()
     if remaining is not None and remaining <= 0:
         close = getattr(event_stream, "close", None)
@@ -742,6 +749,7 @@ async def complete_responses(
                 kwargs["stream"] = False
                 begin_attempt(streamed=False, unavailable_reason=NOT_STREAMED)
                 terminal = await client.responses.create(**kwargs)
+                mark_request_id(terminal)
                 _check_instructions_echo(terminal, kwargs)
                 return parse_responses_response(
                     terminal,

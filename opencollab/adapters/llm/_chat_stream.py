@@ -14,7 +14,7 @@ from opencollab.adapters.llm._chat_response import (
     _reported_chat_usage,
 )
 from opencollab.adapters.llm.errors import StreamedUsageUnavailableError, TransientProviderError
-from opencollab.adapters.llm.first_token import CHAT_STREAM, begin_attempt, mark_first_token
+from opencollab.adapters.llm.first_token import CHAT_STREAM, begin_attempt, mark_first_token, mark_request_id
 from opencollab.adapters.llm.types import LLMResponse
 
 # Streaming request fields stay framework-controlled so ``extra_body``
@@ -338,6 +338,7 @@ async def _create_and_consume_chat_stream(
         raise TransientProviderError(f"chat completion first-chunk timeout {detail}") from exc
 
     # Opening the stream spends part of the first-chunk allowance; charge it.
+    mark_request_id(event_stream)
     remaining = None if deadline is None else deadline - loop.time()
     if remaining is not None and remaining <= 0:
         await _close_stream(event_stream)

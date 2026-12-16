@@ -11,11 +11,12 @@ unavailable reasons.
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 NOT_STREAMED = "response_not_streamed"
@@ -37,6 +38,8 @@ TRANSPORT_TIMING_KEYS: tuple[str, ...] = (
     "first_token_at",
     "attempt_s",
     "attempts",
+    "request_id",
+    "failed_attempts",
 )
 
 @dataclass
@@ -52,6 +55,9 @@ class FirstTokenTimer:
     _first_token_monotonic: float | None = None
     _first_token_wall: float | None = None
 
+    request_id: str | None = None
+    failed_attempts: list[dict[str, Any]] = field(default_factory=list)
+
     def begin_attempt(self, *, streamed: bool, unavailable_reason: str | None) -> None:
         """One provider request is about to go out; forget the previous one.
 
@@ -59,6 +65,7 @@ class FirstTokenTimer:
         broke: that number would describe a response nobody received.
         """
         self.attempts += 1
+        self.request_id = None
         self.streamed = streamed
         self.unavailable_reason = unavailable_reason
         self.source = None
@@ -104,6 +111,8 @@ class FirstTokenTimer:
             ),
             "attempt_s": attempt_s,
             "attempts": self.attempts,
+            "request_id": self.request_id,
+            "failed_attempts": list(self.failed_attempts),
         }
 
 _CURRENT: ContextVar[FirstTokenTimer | None] = ContextVar(
@@ -126,6 +135,37 @@ def begin_attempt(*, streamed: bool, unavailable_reason: str | None = None) -> N
     if timer is not None:
         timer.begin_attempt(streamed=streamed, unavailable_reason=unavailable_reason)
 
+def mark_request_id(result: Any) -> None:
+    """Read only the SDK request identifier or its HTTP header."""
+    timer = _CURRENT.get()
+    if timer is None:
+        return
+    value = getattr(result, "_request_id", None) or getattr(result, "request_id", None)
+    if not value:
+        headers = getattr(getattr(result, "response", None), "headers", None)
+        if headers:
+            value = headers.get("x-request-id") or headers.get("request-id")
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:/+-]{1,200}", value):
+        timer.request_id = value
+
+def record_failure(
+    error: BaseException, elapsed: float, status: int | None, decision: str, backoff: float = 0.0,
+) -> None:
+    """Keep retry decisions without copying exception messages or response bodies."""
+    timer = _CURRENT.get()
+    if timer is None:
+        return
+    mark_request_id(error)
+    timer.failed_attempts.append({
+        "attempt": timer.attempts,
+        "elapsed_s": round(elapsed, 4),
+        "error_type": type(error).__name__,
+        "status_code": status,
+        "request_id": timer.request_id,
+        "decision": decision,
+        "planned_backoff_s": round(backoff, 4),
+    })
+
 def mark_first_token(source: str) -> None:
     """Stamp the arrival of the current attempt's first chunk or event."""
     timer = _CURRENT.get()
@@ -141,5 +181,7 @@ __all__ = [
     "FirstTokenTimer",
     "begin_attempt",
     "mark_first_token",
+    "mark_request_id",
+    "record_failure",
     "recording",
 ]
