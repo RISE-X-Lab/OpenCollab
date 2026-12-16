@@ -24,6 +24,9 @@ class TransientProviderError(RuntimeError):
 class TransientEmptyOutputError(TransientProviderError):
     """A provider completed a request without usable model output."""
 
+class ReasoningLoopError(RuntimeError):
+    """The caller opted to stop a reasoning loop. Repeating the request can incur the same cost."""
+
 class StreamedUsageUnavailableError(RuntimeError):
     """A completed chat stream carried no usable token accounting.
 

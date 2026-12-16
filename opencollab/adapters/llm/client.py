@@ -82,7 +82,10 @@ class LLMClient:
     """Client for OpenAI-compatible endpoints and native Anthropic requests.
 
     Set ``provider="anthropic"`` for the Anthropic SDK path, which converts
-    OpenAI-format history per request.
+    OpenAI-format history per request. For streamed Chat, an optional
+    ``reasoning_marker_limit`` stops consecutive identical closing markers
+    in reasoning before an answer or tool call begins. Closing the stream
+    early can prevent the provider from reporting usage.
     """
 
     supports_request_revalidation = _NATIVE_COMPLETION_CAPABILITY
@@ -110,6 +113,7 @@ class LLMClient:
         auth_token: str | None = None,
         request_pool: str | None = None,
         request_capacity: int | None = None,
+        reasoning_marker_limit: int | None = None,
     ):
         if context_window is not None and (
             isinstance(context_window, bool)
@@ -146,6 +150,11 @@ class LLMClient:
         )
         self.first_event_timeout = first_event_timeout
         self.stream_idle_timeout = stream_idle_timeout
+        if reasoning_marker_limit is not None and (
+            not isinstance(reasoning_marker_limit, int) or reasoning_marker_limit < 2
+        ):
+            raise ValueError("reasoning_marker_limit must be an integer of at least 2 or None")
+        self.reasoning_marker_limit = reasoning_marker_limit
         self.stream_chat = bool(stream_chat)
         self.provider_error_time_budget = provider_error_time_budget
         self._retry_budget_explicit = provider_retry_budget is not None
@@ -455,6 +464,7 @@ class LLMClient:
                             before_attempt=prepare_attempt,
                             on_attempt_usage=on_attempt_usage,
                             stream=self.stream_chat,
+                            reasoning_marker_limit=self.reasoning_marker_limit,
                             first_event_timeout=self.first_event_timeout,
                             stream_idle_timeout=self.stream_idle_timeout,
                         )

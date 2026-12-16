@@ -231,6 +231,7 @@ async def complete_openai(
     stream_idle_timeout: float | None = 180.0,
     before_attempt: Callable[[], int | None] | None = None,
     on_attempt_usage: Callable[[Usage], None] | None = None,
+    reasoning_marker_limit: int | None = None,
 ) -> LLMResponse:
     """Single-shot completion against an OpenAI-compatible endpoint.
 
@@ -274,7 +275,7 @@ async def complete_openai(
                 resp = await client.chat.completions.create(**kwargs)
                 return _parse_response(resp, kwargs["messages"], kwargs.get("tools"))
             state = await _create_and_consume_chat_stream(
-                client, kwargs, first_event_timeout, stream_idle_timeout
+                client, kwargs, first_event_timeout, stream_idle_timeout, reasoning_marker_limit
             )
             return _stream_state_to_response(
                 state, kwargs["messages"], kwargs.get("tools")
