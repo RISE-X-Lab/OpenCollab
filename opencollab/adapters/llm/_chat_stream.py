@@ -13,7 +13,7 @@ from opencollab.adapters.llm._chat_response import (
     _normalize_tool_arguments,
     _reported_chat_usage,
 )
-from opencollab.adapters.llm.errors import StreamedUsageUnavailableError, TransientProviderError
+from opencollab.adapters.llm.errors import ReasoningLoopError, StreamedUsageUnavailableError, TransientProviderError
 from opencollab.adapters.llm.first_token import CHAT_STREAM, begin_attempt, mark_first_token
 from opencollab.adapters.llm.types import LLMResponse
 
@@ -39,6 +39,29 @@ class _ToolCallSlot:
     argument_parts: list[str] = field(default_factory=list)
 
 @dataclass
+class _ReasoningMarkers:
+    limit: int
+    partial: str = ""
+    previous: str = ""
+    count: int = 0
+
+    def feed(self, piece: str) -> None:
+        # Only complete, standalone lines count. Keep at most one marker
+        # plus CR and one overflow character across provider chunks.
+        lines = piece.split("\n")
+        lines[0] = self.partial + lines[0]
+        self.partial = lines.pop()[:len("</thinking>") + 2]
+        for line in lines:
+            marker = line.removesuffix("\r")
+            if marker not in ("</think>", "</thinking>"):
+                self.count = 0
+                continue
+            self.count = self.count + 1 if marker == self.previous else 1
+            self.previous = marker
+            if self.count >= self.limit:
+                raise ReasoningLoopError(f"stopped after {self.count} repeated reasoning marker lines")
+
+@dataclass
 class _ChatStreamState:
     content_parts: list[str] = field(default_factory=list)
     refusal_parts: list[str] = field(default_factory=list)
@@ -49,6 +72,7 @@ class _ChatStreamState:
     usage_object: Any = None
     provider_model: str | None = None
     chunk_count: int = 0
+    markers: _ReasoningMarkers | None = None
 
 @dataclass
 class _UsageCarrier:
@@ -66,6 +90,8 @@ def _absorb_reasoning_delta(delta: Any, state: _ChatStreamState) -> None:
         piece = getattr(delta, name, None)
         if isinstance(piece, str) and piece:
             state.reasoning_field = name
+            if state.markers is not None:
+                state.markers.feed(piece)
             state.reasoning_parts.append(piece)
             return
 
@@ -147,6 +173,8 @@ def _absorb_chunk(chunk: Any, state: _ChatStreamState) -> None:
         if isinstance(refusal, str) and refusal:
             state.refusal_parts.append(refusal)
 
+        if text or refusal or state.finish_reason or getattr(delta, "tool_calls", None):
+            state.markers = None
         _absorb_reasoning_delta(delta, state)
 
         for call_delta in getattr(delta, "tool_calls", None) or ():
@@ -273,7 +301,8 @@ async def _close_stream(stream: Any) -> None:
         logging.getLogger(__name__).debug("chat stream close failed", exc_info=True)
 
 async def _consume_chat_stream(
-    stream: Any, first_chunk_timeout: float | None, idle_timeout: float | None
+    stream: Any, first_chunk_timeout: float | None, idle_timeout: float | None,
+    reasoning_marker_limit: int | None = None,
 ) -> _ChatStreamState:
     """Drain one chat-completion stream into an aggregate state.
 
@@ -283,6 +312,8 @@ async def _consume_chat_stream(
     is unchanged and still bounds the whole call.
     """
     state = _ChatStreamState()
+    if reasoning_marker_limit is not None:
+        state.markers = _ReasoningMarkers(reasoning_marker_limit)
     try:
         await _drain_chat_stream(stream, state, first_chunk_timeout, idle_timeout)
     except BaseException as exc:
@@ -321,6 +352,7 @@ async def _create_and_consume_chat_stream(
     kwargs: dict[str, Any],
     first_chunk_timeout: float | None,
     idle_timeout: float | None,
+    reasoning_marker_limit: int | None = None,
 ) -> _ChatStreamState:
     loop = asyncio.get_running_loop()
     deadline = None if first_chunk_timeout is None else loop.time() + first_chunk_timeout
@@ -344,4 +376,4 @@ async def _create_and_consume_chat_stream(
         raise TransientProviderError(
             f"chat completion first-chunk timeout after {first_chunk_timeout:g}s"
         )
-    return await _consume_chat_stream(event_stream, remaining, idle_timeout)
+    return await _consume_chat_stream(event_stream, remaining, idle_timeout, reasoning_marker_limit)
