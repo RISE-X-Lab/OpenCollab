@@ -89,7 +89,13 @@ async def _await_completion(operation: Awaitable[LLMResponse], timeout: float | 
         if not task.cancelled():
             raise  # The provider raised its own timeout.
         error = asyncio.TimeoutError(f"completion deadline exceeded after {timeout:g}s")
-        error.usage = getattr(exc.__cause__, "usage", None)
+        cancellation = exc.__cause__
+        error.usage = getattr(cancellation, "usage", None)
+        # Python 3.10 can wrap the original cancellation in a second CancelledError.
+        if error.usage is None and isinstance(cancellation, asyncio.CancelledError):
+            original = cancellation.__context__
+            if isinstance(original, asyncio.CancelledError):
+                error.usage = getattr(original, "usage", None)
         raise error from exc
 
 

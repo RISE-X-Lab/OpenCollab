@@ -65,6 +65,7 @@ async def test_retry_stops_before_unaffordable_sleep(budget, retries, decision):
 async def test_completion_deadline_covers_provider_and_backoff(monkeypatch, during_backoff):
     calls = []
     records = []
+    settled = []
     usage = Usage(input_tokens=12, output_tokens=4)
 
     async def record(**kwargs):
@@ -86,9 +87,10 @@ async def test_completion_deadline_covers_provider_and_backoff(monkeypatch, duri
     async with LLMClient(model=MODEL, api_key=__name__, max_retries=30, completion_timeout=0.05) as client:
         monkeypatch.setattr(client._openai, "chat", SimpleNamespace(completions=SimpleNamespace(create=create)))
         with pytest.raises(asyncio.TimeoutError, match="completion deadline") as caught:
-            await asyncio.wait_for(client.complete(MESSAGES), timeout=2)
+            await asyncio.wait_for(client.complete(MESSAGES, on_usage=settled.append), timeout=2)
     assert len(calls) == len(records) == 1
     assert caught.value.usage.total_tokens == 16
+    assert settled == [caught.value.usage]
     assert records[0]["error"] is caught.value
     assert records[0]["transport_timing"]["attempts"] == 1
 
