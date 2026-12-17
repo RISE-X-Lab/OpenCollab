@@ -20,6 +20,7 @@ from opencollab.adapters.llm._chat_stream import (
 from opencollab.adapters.llm.first_token import (
     NOT_STREAMED,
     begin_attempt,
+    mark_request_id,
 )
 from opencollab.adapters.llm.retry import RetryTimeBudget, with_retry
 from opencollab.adapters.llm.tool_contracts import (
@@ -272,6 +273,7 @@ async def complete_openai(
             if not stream:
                 begin_attempt(streamed=False, unavailable_reason=NOT_STREAMED)
                 resp = await client.chat.completions.create(**kwargs)
+                mark_request_id(resp)
                 return _parse_response(resp, kwargs["messages"], kwargs.get("tools"))
             state = await _create_and_consume_chat_stream(
                 client, kwargs, first_event_timeout, stream_idle_timeout
