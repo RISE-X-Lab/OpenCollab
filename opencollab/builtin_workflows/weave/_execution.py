@@ -306,6 +306,23 @@ def _verification_mode(command: str) -> bool:
         or token.startswith("--collect-only=") for tokens in segments for token in tokens
     )
 
+def _passed_pytest_nodes(output: str) -> tuple[str, ...]:
+    """Extract unique passing pytest node IDs from `-rap` summary lines."""
+    nodes: list[str] = []
+    seen: set[str] = set()
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("PASSED "):
+            continue
+        node = line.removeprefix("PASSED ").strip()
+        if " - " in node:
+            node = node.split(" - ", 1)[0].strip()
+        if node and node not in seen:
+            seen.add(node)
+            nodes.append(node)
+    return tuple(nodes)
+
+
 async def _verify_commands(ctx: Any, commands: Sequence[Any], seconds: float | None) -> dict[str, Any]:
     deadline = math.inf if seconds is None else time.monotonic() + seconds
     checks = []
@@ -334,6 +351,11 @@ async def _verify_commands(ctx: Any, commands: Sequence[Any], seconds: float | N
             if records:
                 row["ok"] = completed and all(record.get("verified") is True for record in records)
             requires_test_evidence = tool.requires_test_evidence(command)
+            if records and requires_test_evidence and not truncated and not getattr(result, "timed_out", False):
+                combined_output = result.stdout + ("\n" + result.stderr if result.stderr else "")
+                passed_nodes = _passed_pytest_nodes(combined_output)
+                if passed_nodes:
+                    row["passed_nodes"] = list(passed_nodes)
             if not records and (expected is None or requires_test_evidence):
                 row["reason"] = ("pytest command requires per-target test evidence from a supported invocation"
                                  if requires_test_evidence else
