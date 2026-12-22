@@ -866,3 +866,119 @@ async def test_cancelled_writer_settles_before_return_without_later_group_or_che
         if not running.done():
             running.cancel()
         await asyncio.gather(running, return_exceptions=True)
+
+
+async def test_pytest_node_level_progress_allows_incremental_repair_to_complete(tmp_path):
+    (tmp_path / "test_calc.py").write_text(
+        "from calc import a, b, c, d\n"
+        "def test_a(): assert a() == 1\n"
+        "def test_b(): assert b() == 2\n"
+        "def test_c(): assert c() == 3\n"
+        "def test_d(): assert d() == 4\n",
+        encoding="utf-8",
+    )
+    revisions = [
+        "a=lambda:1\nb=lambda:0\nc=lambda:0\nd=lambda:0\n",
+        "a=lambda:1\nb=lambda:2\nc=lambda:0\nd=lambda:0\n",
+        "a=lambda:1\nb=lambda:2\nc=lambda:3\nd=lambda:0\n",
+        "a=lambda:1\nb=lambda:2\nc=lambda:3\nd=lambda:4\n",
+    ]
+
+    class SequenceModel:
+        def __init__(self):
+            self.idx = -1
+
+        async def complete(self, messages, tools=None, **kwargs):
+            if any(m["role"] == "tool" for m in messages):
+                return LLMResponse(content="saved", usage=Usage(4, 2), finish_reason="stop")
+            self.idx += 1
+            return LLMResponse(tool_calls=[{
+                "id": f"w-{self.idx}", "type": "function", "function": {
+                    "name": "file_write", "arguments": json.dumps({
+                        "path": "calc.py", "mode": "create", "overwrite": True,
+                        "content": revisions[min(self.idx, len(revisions) - 1)],
+                    }),
+                },
+            }], usage=Usage(4, 2), finish_reason="tool_calls")
+
+    cmd = f"{shlex.quote(sys.executable)} -B -m pytest -p no:cacheprovider test_calc.py -q"
+    adapter = WeaveAdapter(
+        check_commands=[cmd],
+        tools=list(builtin_tools("file_read", "file_write", headless=False)),
+    )
+
+    async def flow(ctx, _args):
+        return await run_weave(
+            ctx,
+            [WeaveGroup("calc", "implement calc.py")],
+            config=_config(max_repair_rounds=3, stagnant_round_limit=2),
+            adapter=adapter,
+        )
+
+    res = await _client(tmp_path).workflow(
+        flow, llm=SequenceModel(), budget=20_000, limit_mode="explicit", trace=False,
+    )
+    assert res.ok, res.reason
+    assert res.output["delivery_ok"] is True, (
+        res.output["repair_stop_reason"],
+        res.output["repair_rounds"],
+        res.output["verification"],
+    )
+    assert res.output["repair_stop_reason"] == "passed"
+    assert len(res.output["repair_rounds"]) == 3
+    assert [r["observable_progress"] for r in res.output["repair_rounds"]] == [True, True, True]
+
+
+async def test_pytest_oscillation_still_triggers_stagnant_stop(tmp_path):
+    (tmp_path / "test_calc.py").write_text(
+        "from calc import a, b\n"
+        "def test_a(): assert a() == 1\n"
+        "def test_b(): assert b() == 2\n",
+        encoding="utf-8",
+    )
+    revisions = [
+        "a=lambda:1\nb=lambda:0\n",
+        "a=lambda:0\nb=lambda:2\n",
+        "a=lambda:1\nb=lambda:0\n",
+        "a=lambda:0\nb=lambda:2\n",
+    ]
+
+    class SequenceModel:
+        def __init__(self):
+            self.idx = -1
+
+        async def complete(self, messages, tools=None, **kwargs):
+            if any(m["role"] == "tool" for m in messages):
+                return LLMResponse(content="saved", usage=Usage(4, 2), finish_reason="stop")
+            self.idx += 1
+            return LLMResponse(tool_calls=[{
+                "id": f"w-{self.idx}", "type": "function", "function": {
+                    "name": "file_write", "arguments": json.dumps({
+                        "path": "calc.py", "mode": "create", "overwrite": True,
+                        "content": revisions[min(self.idx, len(revisions) - 1)],
+                    }),
+                },
+            }], usage=Usage(4, 2), finish_reason="tool_calls")
+
+    cmd = f"{shlex.quote(sys.executable)} -B -m pytest -p no:cacheprovider test_calc.py -q"
+    adapter = WeaveAdapter(
+        check_commands=[cmd],
+        tools=list(builtin_tools("file_read", "file_write", headless=False)),
+    )
+
+    async def flow(ctx, _args):
+        return await run_weave(
+            ctx,
+            [WeaveGroup("calc", "implement calc.py")],
+            config=_config(max_repair_rounds=3, stagnant_round_limit=2),
+            adapter=adapter,
+        )
+
+    res = await _client(tmp_path).workflow(
+        flow, llm=SequenceModel(), budget=20_000, limit_mode="explicit", trace=False,
+    )
+    assert res.ok, res.reason
+    assert res.output["delivery_ok"] is False
+    assert res.output["repair_stop_reason"] == "rounds_without_observable_progress"
+    assert len(res.output["repair_rounds"]) == 2
+

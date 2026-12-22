@@ -229,6 +229,18 @@ class WeaveAdapter:
                      seconds: float | None) -> WeaveCheck:
         report = await _verify_commands(ctx, self.check_commands, seconds)
         rows = report["checks"]
+        markers: list[str] = []
+        seen_markers: set[str] = set()
+        for row in rows:
+            if row["ok"] and row["command"] not in seen_markers:
+                seen_markers.add(row["command"])
+                markers.append(row["command"])
+            if row["executed"]:
+                for node in row.get("passed_nodes", ()):
+                    marker = f"{row['command']}::{node}"
+                    if marker not in seen_markers:
+                        seen_markers.add(marker)
+                        markers.append(marker)
         return WeaveCheck(
             report["ok"], report["executed"], report,
             tuple(row["command"] for row in rows if row["executed"] and not row["ok"] and (
@@ -236,11 +248,15 @@ class WeaveAdapter:
                     row.get("exit_code") != 5 or not row.get("test_records")
                 ))
             )),
-            tuple(row["command"] for row in rows if row["ok"]),
+            tuple(markers),
         )
 
     def improved(self, before: WeaveCheck, after: WeaveCheck) -> bool:
-        return after.passed or bool(set(after.progress_markers) - set(before.progress_markers))
+        if after.passed:
+            return True
+        before_markers = set(before.progress_markers)
+        after_markers = set(after.progress_markers)
+        return bool(after_markers - before_markers) and len(after_markers) > len(before_markers)
 
     def save_state(self, data: dict[str, Any]) -> None:
         pass
