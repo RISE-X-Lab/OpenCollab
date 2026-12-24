@@ -15,7 +15,7 @@ from typing import Any
 
 from opencollab.application._session_run_shared import _FILTERED_OUTPUT_REASON, _last_assistant_answer
 from opencollab.application.ports import ProviderTerminalEventError
-from opencollab.application.scheduler_types import LaunchSpec
+from opencollab.application.scheduler_types import LaunchSpec, QueuedTeammateMessage
 from opencollab.domain.identity import role_collision_key, validate_role_identity
 from opencollab.domain.pending import PendingRowError, RowStatus
 from opencollab.domain.scheduler import SessionControlBlock
@@ -290,10 +290,13 @@ class LifecycleMixin:
             self._release_turn_lease(aid)
 
     def _start_agent_task(
-        self, aid: int, session: Any, *, resumed: bool = False
+        self, aid: int, session: Any, *, resumed: bool = False,
+        inbox_batch: list[QueuedTeammateMessage] | None = None,
     ) -> asyncio.Task[None]:
         """Start and track one driver, reaping its references when it settles."""
-        task = asyncio.create_task(self._drive_agent(aid, session, resumed=resumed))
+        task = asyncio.create_task(
+            self._drive_agent(aid, session, resumed=resumed, inbox_batch=inbox_batch)
+        )
         self._tasks[aid] = task
         task.add_done_callback(
             lambda finished, owned_aid=aid: self._agent_task_done(
@@ -388,7 +391,10 @@ class LifecycleMixin:
                 finally:
                     self._turn_waiters.discard(parent_aid)
 
-    async def _drive_agent(self, aid: int, session: Any, *, resumed: bool = False) -> None:
+    async def _drive_agent(
+        self, aid: int, session: Any, *, resumed: bool = False,
+        inbox_batch: list[QueuedTeammateMessage] | None = None,
+    ) -> None:
         """Run a session's loop once and finalize.
 
         The loop returns either suspended on ``AWAITING_EVENTS`` (the session
@@ -427,6 +433,8 @@ class LifecycleMixin:
                             self._events.agent_spawned(aid, None, scb.agent.name, initial_task)
                         )
                     await self.snapshot_delivery_tree("turn_start", aid=aid)
+                    if inbox_batch:
+                        await self._extend_inbox_turn(aid, session, inbox_batch)
                     result = (
                         await session.run_loop(cancel_event)
                         if cancel_event is not None
