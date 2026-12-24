@@ -474,6 +474,10 @@ class MessagingMixin:
             + "\n</teammate-messages>"
         )
 
+    @classmethod
+    def _render_delivery(cls, messages: list[QueuedTeammateMessage]) -> str:
+        return messages[0].xml if len(messages) == 1 else cls._format_teammate_message_batch(messages)
+
     @staticmethod
     def _encoded_size(value: str) -> int:
         return len(value.encode("utf-8"))
@@ -490,11 +494,7 @@ class MessagingMixin:
         batch: list[QueuedTeammateMessage] = []
         for message in inbox:
             candidate = [*batch, message]
-            delivery = (
-                candidate[0].xml
-                if len(candidate) == 1
-                else cls._format_teammate_message_batch(candidate)
-            )
+            delivery = cls._render_delivery(candidate)
             if cls._encoded_size(delivery) > MAX_TEAMMATE_DELIVERY_BYTES:
                 break
             batch = candidate
@@ -522,19 +522,10 @@ class MessagingMixin:
             if stopped is not None and stopped.state.phase in {SessionPhase.STOPPED, SessionPhase.ERROR}:
                 await self.notify_unanswered_senders(aid, stopped.state.terminal_reason or stopped.state.phase.value)
 
-    async def _drain_message_inbox_locked(
-        self,
-        aid: int,
-        *,
-        allow_current_task: bool = False,
+    def _reject_invalid_routes(
+        self, aid: int, session: Any, inbox: list[QueuedTeammateMessage]
     ) -> list[object]:
-        inbox = self._message_inbox.get(aid)
-        if not inbox:
-            return []
-        session = self._sessions.get(aid)
-        scb = self.table.get(aid)
-        if session is None or scb is None:
-            return []
+        """Recheck pending routes under the target lock, including notices from restarted peers."""
         events = []
         retained = []
         rejected = False
@@ -571,6 +562,22 @@ class MessagingMixin:
         if rejected:
             inbox[:] = retained
             self._autosave_session(aid)
+        return events
+
+    async def _drain_message_inbox_locked(
+        self,
+        aid: int,
+        *,
+        allow_current_task: bool = False,
+    ) -> list[object]:
+        inbox = self._message_inbox.get(aid)
+        if not inbox:
+            return []
+        session = self._sessions.get(aid)
+        scb = self.table.get(aid)
+        if session is None or scb is None:
+            return []
+        events = self._reject_invalid_routes(aid, session, inbox)
         if not inbox:
             return events
         cancel_event = self._turn_cancel_events.get(aid)
@@ -610,17 +617,44 @@ class MessagingMixin:
         if not self._reserve_message_budget(aid):
             return events
 
-        delivery = (
-            messages[0].xml
-            if len(messages) == 1
-            else self._format_teammate_message_batch(messages)
-        )
-        await self._append_user_turn_txn(aid, session, delivery, prior_lease)
+        await self._append_user_turn_txn(aid, session, self._render_delivery(messages), prior_lease)
+        self._commit_inbox_prefix(aid, session, messages)
+        if self._shutting_down:
+            self._release_turn_lease(aid)
+            return events
 
-        # Commit the durable dequeue immediately after the history append. A
-        # shutdown may stop the follow-on driver, but it must never leave the
-        # already-appended message in a sidecar that restore would re-deliver.
-        del inbox[: len(messages)]
+        if self._prebuild_team:
+            self._start_agent_task(aid, session, inbox_batch=messages)
+        else:
+            self._start_agent_task(aid, session)
+        return events + self._delivery_events(messages)
+
+    async def _extend_inbox_turn(
+        self, aid: int, session: Any, original: list[QueuedTeammateMessage]
+    ) -> None:
+        """Include arrivals during the gate wait without acquiring another turn lease."""
+        async with self._locks[aid]:
+            inbox = self._message_inbox.get(aid)
+            cancel = self._turn_cancel_events.get(aid)
+            if (
+                not inbox or self._shutting_down or aid in self._cancelled_turn_inbox_holds
+                or (cancel is not None and cancel.is_set())
+            ):
+                return
+            events = self._reject_invalid_routes(aid, session, inbox)
+            batch = self._bounded_message_batch([*original, *inbox])
+            extra = batch[len(original):]
+            if extra and session.state.update_queued_user_turn(
+                self._render_delivery(original), self._render_delivery(batch)
+            ):
+                self._commit_inbox_prefix(aid, session, extra)
+                events.extend(self._delivery_events(extra))
+        for event in events:
+            await self._safe_emit_scheduler_event(event)
+
+    def _commit_inbox_prefix(self, aid: int, session: Any, messages: list[QueuedTeammateMessage]) -> None:
+        # No await between updating history and removing the durable sidecar entries.
+        del self._message_inbox[aid][:len(messages)]
         for message in messages:
             if message.message_id:
                 session.state.discard_pending_user_message_id(message.message_id)
@@ -628,19 +662,10 @@ class MessagingMixin:
                 session.state.discard_pending_user_message(message.xml)
         self._autosave_session(aid)
 
-        if self._shutting_down:
-            self._release_turn_lease(aid)
-            return events
-
-        self._start_agent_task(aid, session)
-        return events + [
-            (
-                self._events.agent_message_delivered(
-                    message.from_aid,
-                    message.to_aid,
-                    message.summary,
-                    len(message.content),
-                )
+    def _delivery_events(self, messages: list[QueuedTeammateMessage]) -> list[object]:
+        return [
+            self._events.agent_message_delivered(
+                message.from_aid, message.to_aid, message.summary, len(message.content),
             )
             for message in messages
         ]

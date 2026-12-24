@@ -287,6 +287,24 @@ class SessionState:
         self.append_message({"role": "user", "content": content})
         pending["message_index"] = len(self.messages) - 1
 
+    def update_queued_user_turn(self, expected: str, content: str) -> bool:
+        """Update only an unclaimed turn, keeping its restore marker and transcript in sync."""
+        pending = self.pending_external_user_turn
+        if (
+            not pending
+            or pending.get("status") != "queued"
+            or pending.get("content") != expected
+            or not self.messages
+            or pending.get("message_index") != len(self.messages) - 1
+        ):
+            return False
+        last = self.messages[-1]
+        if last.get("role") != "user" or last.get("content") != expected:
+            return False
+        self.messages[-1] = {**last, "content": content}
+        pending["content"] = content
+        return True
+
     def consume_queued_external_user_turn(self) -> None:
         """Mark a queued external turn as claimed by the current runner."""
         if self.pending_external_user_turn is not None:
